@@ -14,9 +14,16 @@ public sealed partial class FiefdomSystem
     public const string CustomLinePrefix = "custom|";
 
     /// <summary>
+    /// Squad tag key Fiefdom writes on lent squads so they can be matched back to their saved <see cref="LentSquad"/> record across save and load
+    /// (MeitouClient assigns squad ids anew on every load).
+    /// </summary>
+    const string LentTagKey = "fiefdom:lent";
+
+    /// <summary>
     /// Saved record of a squad currently lent to a Fiefdom town by another code mod, including the squad's original state to restore on recall.
     /// </summary>
     sealed record LentSquad(
+        int LentKey,
         int SquadId,
         string TownKey,
         string HomeSite,
@@ -31,9 +38,19 @@ public sealed partial class FiefdomSystem
         string? OrigHome);
 
     /// <summary>
-    /// Squads currently lent to Fiefdom towns by other mods, keyed by squad id (saved in format 17).
+    /// Squads currently lent to Fiefdom towns by other mods, keyed by live squad id (saved in format 17).
     /// </summary>
     readonly SortedDictionary<int, LentSquad> _lent = [];
+
+    /// <summary>
+    /// Saved lent squads waiting for <see cref="ReattachLent"/> in <see cref="Ready"/> to match them to their loaded squads.
+    /// </summary>
+    List<LentSquad>? _loadedLent;
+
+    /// <summary>
+    /// Next unique key assigned to a lent squad (saved in format 17).
+    /// </summary>
+    int _nextLentKey = 1;
 
     /// <summary>
     /// Whether <paramref name="squadId"/> is currently lent to a Fiefdom town.
@@ -103,7 +120,9 @@ public sealed partial class FiefdomSystem
             homeSite = picked.Site;
         }
 
+        int lentKey = _nextLentKey++;
         var lent = new LentSquad(
+            LentKey: lentKey,
             SquadId: squad.Id,
             TownKey: key,
             HomeSite: homeSite.Id,
@@ -119,6 +138,7 @@ public sealed partial class FiefdomSystem
         _lent[squad.Id] = lent;
 
         squad.ModTags[ModId] = (role == LendRole.Guards ? GuardTag : HomeTag) + homeSite.Id;
+        squad.ModTags[LentTagKey] = lentKey.ToString();
         string package = role == LendRole.Guards ? (gateDuty ? GatePackage : PatrolPackage) : ResidentPackage;
         List<SimCommand> ai = [new SetSquadAutonomy(squad.Id, true, Independent: true, Owner: ModId) { Tick = world.Tick }];
         if (_data.Db.Find(package) is not null) ai.Add(new ChangeAi(squad.Id, package) { Tick = world.Tick });
@@ -172,6 +192,7 @@ public sealed partial class FiefdomSystem
             }
 
             squad.ModTags.Remove(ModId);
+            squad.ModTags.Remove(LentTagKey);
             if (_ai is not null)
             {
                 List<SimCommand> ai = [new SetSquadAutonomy(squad.Id, lent.OrigAutonomous, Independent: lent.OrigIndependent, Owner: lent.OrigOwner) { Tick = world.Tick }];
@@ -228,13 +249,33 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
+    /// Matches saved lent squads back to their live squad ids after a load (since MeitouClient assigns squad ids anew on load).
+    /// </summary>
+    void ReattachLent(World world)
+    {
+        if (_loadedLent is null) return;
+        _lent.Clear();
+        var byKey = _loadedLent.ToDictionary(l => l.LentKey);
+        foreach (var squad in SquadManagement.PlayerSquads(world))
+        {
+            if (squad.Dead || !squad.ModTags.TryGetValue(LentTagKey, out string? tag) || !int.TryParse(tag, out int key)) continue;
+            if (!byKey.TryGetValue(key, out var lent)) continue;
+            _lent[squad.Id] = lent with { SquadId = squad.Id };
+            _nextLentKey = Math.Max(_nextLentKey, key + 1);
+        }
+        _loadedLent = null;
+    }
+
+    /// <summary>
     /// Writes lent squads into Fiefdom's save stream (format 17).
     /// </summary>
     void WriteLent(BinaryWriter w)
     {
+        w.Write(_nextLentKey);
         w.Write(_lent.Count);
         foreach (var l in _lent.Values)
         {
+            w.Write(l.LentKey);
             w.Write(l.SquadId);
             w.Write(l.TownKey);
             w.Write(l.HomeSite);
@@ -255,8 +296,11 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void ReadLent(BinaryReader r)
     {
+        _nextLentKey = Math.Max(1, r.ReadInt32());
+        _loadedLent = [];
         for (int n = r.ReadInt32(); n > 0; n--)
         {
+            int lentKey = r.ReadInt32();
             int squadId = r.ReadInt32();
             string townKey = r.ReadString();
             string homeSite = r.ReadString();
@@ -269,11 +313,11 @@ public sealed partial class FiefdomSystem
             string origOwner = r.ReadString();
             string origPkg = r.ReadString();
             string origHome = r.ReadString();
-            _lent[squadId] = new LentSquad(
-                squadId, townKey, homeSite, role, lenderId, pays, canLeave, origAuto, origIndep,
+            _loadedLent.Add(new LentSquad(
+                lentKey, squadId, townKey, homeSite, role, lenderId, pays, canLeave, origAuto, origIndep,
                 origOwner.Length > 0 ? origOwner : null,
                 origPkg.Length > 0 ? origPkg : null,
-                origHome.Length > 0 ? origHome : null);
+                origHome.Length > 0 ? origHome : null));
         }
     }
 
@@ -282,9 +326,11 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void HashLent(ref StateHasher hasher)
     {
+        hasher.Add(_nextLentKey + 899);
         foreach (var l in _lent.Values)
         {
-            hasher.Add(l.SquadId + 900);
+            hasher.Add(l.LentKey + 900);
+            hasher.Add(l.SquadId + 901);
             hasher.Add(Rng.StableHash(l.TownKey));
             hasher.Add(Rng.StableHash(l.HomeSite));
             hasher.Add((int)l.Role);

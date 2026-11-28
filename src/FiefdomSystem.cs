@@ -438,6 +438,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
         _trips.Clear();
         _rounds.Clear();
         _reattach = true;
+        ReattachLent(world);
         BuildStores(world);
     }
 
@@ -594,6 +595,8 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
         _shops.Clear();
         _playerCutToday.Clear();
         _lent.Clear();
+        _loadedLent = null;
+        _nextLentKey = 1;
         _adoptJobs = false;
         _paidDay = -1;
         _serial = 0;
