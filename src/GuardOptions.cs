@@ -5,11 +5,12 @@ using Meitou.Simulation.Factions;
 namespace Fiefdom;
 
 /// <summary>
-/// Guard squads' own squad AI options: guards do not sit on residents' chairs when idle, go to bed in residents' beds when injured, or put
-/// what they carry into the town's storage, whatever the player's AI tab says; they keep feeding animals, sharing food, and healing, helping
-/// and rescuing allies. Uses the game's per-squad options (<c>SetSquadOptions</c>, MeitouClient 0.22.2-nightly.20261124 on), found by
-/// reflection so the mod still loads on an older game, where guards follow the player's options as before. A squad given options keeps them
-/// in the save, so this runs once per guard squad: when it is made, and for squads from older saves the first time they are seen.
+/// Town squads' own squad AI options (guards, residents and merchants): townspeople do not sit on private chairs when idle, go to bed in
+/// other squads' beds when injured, or ditch what they carry into general storage, whatever the player's AI tab says; they keep feeding
+/// animals, sharing food, and healing, helping and rescuing allies. Uses the game's per-squad options (<c>SetSquadOptions</c>, MeitouClient
+/// 0.22.2-nightly.20261124 on), found by reflection so the mod still loads on an older game, where squads follow the player's options as
+/// before. A squad given options keeps them in the save, so this runs once per town squad: when it is made, and for squads from older saves
+/// the first time they are seen.
 /// </summary>
 static class GuardOptions
 {

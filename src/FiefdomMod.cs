@@ -22,8 +22,8 @@ public sealed class FiefdomMod : IMod
         context.AddSettings(FiefdomSettings.Current);
         Placement.Register(context);
         context.Log(GuardOptions.Available
-            ? "guard squads get their own squad options"
-            : "this game has no per-squad options: guards follow the player's AI tab");
+            ? "town squads get their own squad options"
+            : "this game has no per-squad options: town squads follow the player's AI tab");
         SortBuildings(context.Data);
         string settlers = SettlerData.Load(context.Data, context.Log);
         string catalog = ShopCatalog.Load(context.Data, context.Log);

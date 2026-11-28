@@ -149,12 +149,6 @@ public sealed partial class FiefdomSystem
     const string HomeTag = "home:";
 
     /// <summary>
-    /// The pull score's pace: one group every this many game hours at a pull of 100, slower as the pull falls, none below
-    /// <see cref="NoArrivalsBelow"/>.
-    /// </summary>
-    const double HoursAtFullPull = 72;
-
-    /// <summary>
     /// No settlers come while the pull is below this.
     /// </summary>
     const int NoArrivalsBelow = 20;
@@ -1069,7 +1063,9 @@ public sealed partial class FiefdomSystem
         }
         if (double.IsNaN(state.NextArrival))
         {
-            state.NextArrival = now + Interval(pull, state.Pace);
+            ulong roll = Rng.Hash(world.Seed, ((ulong)(uint)town.Number << 32) | (ulong)(uint)(_serial + 1), RollPurpose, 0x5E71);
+            double spread = 0.75 + 0.5 * Rng.Float(roll);
+            state.NextArrival = now + Interval(pull, state.Pace) * spread;
             return;
         }
         if (now < state.NextArrival) return;
@@ -1078,10 +1074,10 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// The game hours between groups at a pull and pace.
+    /// The base game hours between settler groups at a pull and pace, before the random arrival spread.
     /// </summary>
     static double Interval(int pull, ArrivalPace pace) =>
-        HoursAtFullPull * 100 / Math.Max(pull, 1) * pace switch { ArrivalPace.Slow => 2, ArrivalPace.Fast => 0.5, _ => 1 };
+        Math.Max(12, FiefdomSettings.Current.SettlerHours) * 100.0 / Math.Max(pull, 1) * pace switch { ArrivalPace.Slow => 2, ArrivalPace.Fast => 0.5, _ => 1 };
 
     /// <summary>
     /// The region a town stands in.
@@ -1246,6 +1242,7 @@ public sealed partial class FiefdomSystem
             if (squad.Dead || squad.Faction != world.Player.Faction || !squad.ModTags.TryGetValue(ModId, out string? tag)) continue;
             if (!tag.StartsWith(HomeTag, StringComparison.Ordinal) || homes.Find(h => h.Site.Id == tag[HomeTag.Length..]) is not { } home) continue;
             home.Squad = squad;
+            GiveTownSquadOptions(world, squad, "resident");
         }
         // Count living residents assigned to each home (including merchants temporarily living in their own shop squad) so organic beds stay reserved.
         foreach (var (id, r) in _residents)
@@ -1283,6 +1280,7 @@ public sealed partial class FiefdomSystem
         ai.Add(new SetSquadHome(squad.Id, home.Site.Id) { Tick = world.Tick });
         _ai.Inputs(world, ai);
         _player.Inputs(world, [new SetSquadUncounted(squad.Id, true, ModId) { Tick = world.Tick }, new SetSquadPurse(squad.Id, true, ModId) { Tick = world.Tick }]);
+        GiveTownSquadOptions(world, squad, "resident");
         home.Squad = squad;
         home.Members = 0;
         return squad;
@@ -1310,7 +1308,13 @@ public sealed partial class FiefdomSystem
                 commands.Add(new SetSquadAutonomy(squad.Id, true, Independent: true, Owner: ModId) { Tick = world.Tick });
                 Log($"{squad.Name}: no longer led by the player");
             }
-            if (tag.StartsWith(GuardTag, StringComparison.Ordinal)) KeepGuardsJobsOn(world, squad);
+            if (tag.StartsWith(GuardTag, StringComparison.Ordinal))
+            {
+                KeepGuardsJobsOn(world, squad);
+                GiveTownSquadOptions(world, squad, "guard");
+            }
+            else if (tag.StartsWith(HomeTag, StringComparison.Ordinal)) GiveTownSquadOptions(world, squad, "resident");
+            else if (tag.StartsWith(ShopTag, StringComparison.Ordinal)) GiveTownSquadOptions(world, squad, "merchant");
             if (want is null || current.Id == want || _data.Db.Find(want) is null) continue;
             commands.Add(new ChangeAi(squad.Id, want) { Tick = world.Tick });
             Log($"{squad.Name}: package {current.Id} changed to {want}");

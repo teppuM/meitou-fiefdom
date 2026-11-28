@@ -66,9 +66,20 @@ public sealed partial class FiefdomSystem
     static bool IsFirstAidKit(ItemInstance item) => TownReserve.IsFirstAidKit(item);
 
     /// <summary>
-    /// The first aid kits a town keeps in stock for its guards: two for each guard (a basic kit is used up after a patient or two).
+    /// The first aid kits a town keeps in stock for its guards and residents: two for each guard, or at least two when a town has residents and
+    /// no guards yet (so a resident can grab a kit if someone is downed).
     /// </summary>
-    int KitReserve(string key) => 2 * _residents.Count(r => r.Value.Town == key && IsGuard(r.Key));
+    int KitReserve(string key)
+    {
+        int guards = 0, residents = 0;
+        foreach (var (id, r) in _residents)
+        {
+            if (r.Town != key) continue;
+            residents++;
+            if (IsGuard(id)) guards++;
+        }
+        return guards > 0 ? 2 * guards : (residents > 0 ? 2 : 0);
+    }
 
     /// <summary>
     /// The serial part of the guards' first aid: the kit job and kit fetches, then sending guards to patients.
@@ -101,7 +112,8 @@ public sealed partial class FiefdomSystem
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive
                 || table.Cold(slot) is not { IsPlayer: true, Medical.Dead: false } cold) continue;
 
-            if (!IsGuard(id))
+            bool guard = IsGuard(id);
+            if (!guard && !_kitTrips.ContainsKey(id))
             {
                 DropKitJob(world, c, slot, cold);
                 continue;
@@ -117,6 +129,7 @@ public sealed partial class FiefdomSystem
 
             if (!_kitTrips.TryGetValue(id, out var boxId))
             {
+                if (!guard) continue;
                 if (inv.Items.Any(IsFirstAidKit) || cold.Medical is not { Incapacitated: false } || cold.InCombat
                     || table.Next[slot].Task == (byte)CharacterTask.Sleep || _pay.TryGetValue(id, out var pay) && pay.Unpaid > 0) continue;
                 if (!InTown(table.Next[slot].Position, town)) continue;
@@ -166,7 +179,7 @@ public sealed partial class FiefdomSystem
             EndKitTrip(world, slot, id);
         }
 
-        foreach (var id in _kitTrips.Keys.Where(k => !_residents.ContainsKey(k) || !IsGuard(k)).ToList())
+        foreach (var id in _kitTrips.Keys.Where(k => !_residents.ContainsKey(k)).ToList())
         {
             _kitTrips.Remove(id);
             _kitWalking.Remove(id);
@@ -236,19 +249,33 @@ public sealed partial class FiefdomSystem
         foreach (var (patient, until) in _treatRetry.ToList())
             if (until <= world.Tick) _treatRetry.Remove(patient);
 
-        var free = new List<(ulong Id, CharacterId C, Vector3 At)>();
+        var freeGuards = new List<(ulong Id, CharacterId C, Vector3 At)>();
+        var freeResidents = new List<(ulong Id, CharacterId C, Vector3 At)>();
+        var kitFetchers = new List<(ulong Id, int Slot, Vector3 At, CharacterCold Cold)>();
+        bool residentFetchingKit = false;
         foreach (var (id, resident) in _residents)
         {
-            if (resident.Town != key || !IsGuard(id) || _treating.ContainsKey(id) || _kitTrips.ContainsKey(id)) continue;
-            if (_pay.TryGetValue(id, out var pay) && pay.Unpaid > 0) continue;
+            if (resident.Town != key) continue;
+            bool guard = IsGuard(id);
+            if (!guard && _kitTrips.ContainsKey(id)) residentFetchingKit = true;
+            if (_treating.ContainsKey(id) || _kitTrips.ContainsKey(id)) continue;
+            if (guard && _pay.TryGetValue(id, out var pay) && pay.Unpaid > 0) continue;
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive
                 || table.Cold(slot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold) continue;
-            if (cold.InCombat || cold.Inventory is not { } inv || !inv.Items.Any(IsFirstAidKit) || PlayerOrders.Holds(world, slot)) continue;
+            if (cold.InCombat || cold.Inventory is not { } inv || PlayerOrders.Holds(world, slot)) continue;
             var at = table.Next[slot].Position;
-            if (InTown(at, town)) free.Add((id, c, at));
+            if (!InTown(at, town)) continue;
+            if (inv.Items.Any(IsFirstAidKit))
+            {
+                if (guard) freeGuards.Add((id, c, at));
+                else freeResidents.Add((id, c, at));
+            }
+            else if (!guard && table.Next[slot].Task != (byte)CharacterTask.Sleep)
+            {
+                kitFetchers.Add((id, slot, at, cold));
+            }
         }
-        if (free.Count == 0) return;
 
         var busy = new HashSet<ulong>(_treating.Values.Select(v => v.Patient));
         var patients = new List<(ulong Id, CharacterId C, Vector3 At, string Name)>();
@@ -260,27 +287,69 @@ public sealed partial class FiefdomSystem
             if (!FirstAidSystem.NeedsFirstAid(world, pc)) continue;
             patients.Add((pid, table.IdOf(s), table.Next[s].Position, pc.Name));
         }
+        if (patients.Count == 0) return;
         patients.Sort((a, b) => a.Id.CompareTo(b.Id));
 
+        bool untreated = false;
         foreach (var patient in patients)
         {
-            if (free.Count == 0) break;
+            var pool = freeGuards.Count > 0 ? freeGuards : freeResidents;
+            if (pool.Count == 0)
+            {
+                untreated = true;
+                break;
+            }
             int best = 0;
-            for (int i = 1; i < free.Count; i++)
-                if (Vector3.DistanceSquared(free[i].At, patient.At) < Vector3.DistanceSquared(free[best].At, patient.At)) best = i;
-            var guard = free[best];
-            var check = SendToPatient(world, guard.C, patient.C, patient.At);
-            Log($"{_residents[guard.Id].Name}: sent to bandage {patient.Name}: {check.Verdict}{(check.Why is { } why ? $" ({why})" : "")}");
+            for (int i = 1; i < pool.Count; i++)
+                if (Vector3.DistanceSquared(pool[i].At, patient.At) < Vector3.DistanceSquared(pool[best].At, patient.At)) best = i;
+            var medic = pool[best];
+            var check = SendToPatient(world, medic.C, patient.C, patient.At);
+            Log($"{_residents[medic.Id].Name}: sent to bandage {patient.Name}: {check.Verdict}{(check.Why is { } why ? $" ({why})" : "")}");
             if (check.Verdict == OrderVerdict.Run)
             {
-                free.RemoveAt(best);
-                _treating[guard.Id] = (patient.Id, world.Tick);
+                pool.RemoveAt(best);
+                _treating[medic.Id] = (patient.Id, world.Tick);
                 continue;
             }
 
-            // Refused: the patient waits a while, and a blocked order is cleared so it does not hold the guard.
+            // Refused: the patient waits a while, and a blocked order is cleared so it does not hold the medic.
             _treatRetry[patient.Id] = world.Tick + TreatRetryTicks;
-            if (check.Verdict == OrderVerdict.Blocked) world.Commands.Enqueue(new StopCommand([guard.C]) { Tick = world.Tick + 1 });
+            if (check.Verdict == OrderVerdict.Blocked) world.Commands.Enqueue(new StopCommand([medic.C]) { Tick = world.Tick + 1 });
+        }
+
+        // If someone still needs first aid and no guard or resident carries a kit, send one awake resident to grab a kit from town stock.
+        if (untreated && !residentFetchingKit && kitFetchers.Count > 0)
+        {
+            var box = TownStock(world, town.Number).FirstOrDefault(b => b.Stock.Items.Any(IsFirstAidKit));
+            if (box.Site is not null && box.Stock.Items.FirstOrDefault(IsFirstAidKit) is { } sample)
+            {
+                var one = sample.Quantity == 1 ? sample : sample.WithQuantity(1);
+                kitFetchers.Sort((a, b) => a.Id.CompareTo(b.Id));
+                int best = -1;
+                float bestDist = float.MaxValue;
+                for (int i = 0; i < kitFetchers.Count; i++)
+                {
+                    if (kitFetchers[i].Cold.Inventory is not { } inv || !inv.HasRoomIn(Carried, one)) continue;
+                    float d = Vector3.DistanceSquared(kitFetchers[i].At, box.Site.Position);
+                    if (d < bestDist)
+                    {
+                        bestDist = d;
+                        best = i;
+                    }
+                }
+                if (best >= 0)
+                {
+                    var chosen = kitFetchers[best];
+                    if (!chosen.Cold.Jobs.Any(j => j.Type == (TaskType)KitRow))
+                    {
+                        chosen.Cold.Jobs.Add(new PermaJob((TaskType)KitRow, ""));
+                        chosen.Cold.Orders |= CharacterOrders.Jobs;
+                    }
+                    _kitTrips[chosen.Id] = box.Site.Id;
+                    Log($"{chosen.Cold.Name}: fetching a first aid kit from town stock {box.Site.Id} to bandage a townsperson");
+                    DecisionSystem.Request(world, chosen.Slot);
+                }
+            }
         }
     }
 

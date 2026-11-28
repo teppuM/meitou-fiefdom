@@ -256,6 +256,7 @@ public sealed partial class FiefdomSystem : IChooserOwner
                 new SetSquadUncounted(squad.Id, true, ModId) { Tick = world.Tick },
                 new SetSquadPurse(squad.Id, true, ModId) { Tick = world.Tick },
             ]);
+            GiveTownSquadOptions(world, squad, "merchant");
             Log($"{town.Name}: merchant squad {squad.Id} made for counter {counter.Id}");
         }
 

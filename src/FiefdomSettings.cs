@@ -32,6 +32,12 @@ public sealed class FiefdomSettings
     public int GuardWagePerDay { get; set; } = 100;
 
     /// <summary>
+    /// Base game hours between settler groups at a full pull of 100 (default 72, three game days), before pace and a random spread.
+    /// </summary>
+    [Setting("Settlers: base hours between groups", Hint = "Base game hours between settler groups at full pull (100), before Slow/Normal/Fast pace and a random spread (plus or minus 25%). Default 72 (3 game days).", Min = 12, Max = 240, Step = 6)]
+    public int SettlerHours { get; set; } = 72;
+
+    /// <summary>
     /// How often visitors come to a town open to the public.
     /// </summary>
     [Setting("Visitors: hours between groups", Hint = "While a town is open to the public, a group from the region comes to shop and sit about for a few hours about this often. 0: no visitors.", Min = 0, Max = 96, Step = 6)]
