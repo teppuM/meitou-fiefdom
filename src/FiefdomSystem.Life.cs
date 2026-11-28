@@ -268,15 +268,15 @@ public sealed partial class FiefdomSystem
         var mustered = new List<CharacterId>();
         foreach (var house in Guardhouses(world, town))
         {
-            if (house.Squad is not { } squad) continue;
-            foreach (var m in squad.Members)
-            {
-                if (!charTable.TryResolveNext(m, out int s) || !charTable.Next[s].Alive) continue;
-                if (charTable.Cold(s) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold) continue;
-                if (cold.InCombat || charTable.Next[s].Task == (byte)CharacterTask.Treat) continue;
-                world.GiveOrder(m, TaskType.MoveCusOrdered, point: rally);
-                mustered.Add(m);
-            }
+            foreach (var squad in house.Squads)
+                foreach (var m in squad.Members)
+                {
+                    if (!charTable.TryResolveNext(m, out int s) || !charTable.Next[s].Alive) continue;
+                    if (charTable.Cold(s) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold) continue;
+                    if (cold.InCombat || charTable.Next[s].Task == (byte)CharacterTask.Treat) continue;
+                    world.GiveOrder(m, TaskType.MoveCusOrdered, point: rally);
+                    mustered.Add(m);
+                }
         }
         if (mustered.Count == 0) return;
 
@@ -307,11 +307,12 @@ public sealed partial class FiefdomSystem
         var guards = new List<CharacterId>();
         foreach (var house in Guardhouses(world, town))
         {
-            if (house.Gate || house.Squad is not { } squad) continue;
-            foreach (var m in squad.Members)
-                if (!_hunts.ContainsKey(m) && table.TryResolveNext(m, out int g) && table.Next[g].Alive
-                    && table.Cold(g) is { InCombat: false, Medical.Incapacitated: false })
-                    guards.Add(m);
+            if (house.Gate) continue;
+            foreach (var squad in house.Squads)
+                foreach (var m in squad.Members)
+                    if (!_hunts.ContainsKey(m) && table.TryResolveNext(m, out int g) && table.Next[g].Alive
+                        && table.Cold(g) is { InCombat: false, Medical.Incapacitated: false })
+                        guards.Add(m);
         }
         if (guards.Count == 0) return;
         foreach (var g in guards) _hunts[g] = id;
@@ -331,7 +332,7 @@ public sealed partial class FiefdomSystem
         var table = world.Characters;
         var centre = Centre(town);
         float reach = town.Radius + HuntBeyond;
-        var guards = Guardhouses(world, town).Where(h => h.Squad is not null).SelectMany(h => h.Squad!.Members).ToHashSet();
+        var guards = Guardhouses(world, town).SelectMany(h => h.Squads).SelectMany(s => s.Members).ToHashSet();
         foreach (var (guard, target) in _hunts.ToList())
         {
             if (!guards.Contains(guard)) continue;

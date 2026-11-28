@@ -51,6 +51,7 @@ public sealed partial class FiefdomSystem
         {
             if (squad.Dead || squad.Faction != world.Player.Faction || !squad.OwnPurse) continue;
             if (!squad.ModTags.TryGetValue(ModId, out string? tag) || !tag.StartsWith(HomeTag, StringComparison.Ordinal)) continue;
+            if (_lent.TryGetValue(squad.Id, out var lent) && !lent.FiefdomPaysWages) continue;
 
             int living = squad.Members.Count(m => table.IsAlive(m) && table.TryResolveNext(m, out int s) && table.Cold(s) is { LastingId.IsNone: false } c
                 && _residents.ContainsKey(c.LastingId.Value) && !HasRole(c.LastingId.Value));
@@ -87,7 +88,7 @@ public sealed partial class FiefdomSystem
                 _starvingSince[id] = now;
                 continue;
             }
-            if (now - since < limit || _player is null) continue;
+            if (now - since < limit || _player is null || !CanLeaveOrEvict(world, id)) continue;
 
             _player.Inputs(world, [new DismissCommand(c) { Tick = world.Tick }]);
             if (table.Cold(slot) is { IsPlayer: true }) continue;

@@ -217,9 +217,10 @@ public sealed partial class FiefdomSystem
             bool touched = false;
             foreach (var house in Guardhouses(world, town))
             {
-                if (house.Squad is not { } squad) continue;
+                if (house.Squads.Count == 0) continue;
                 var armories = ArmoriesOf(world, house.Site);
                 var housePos = new Vector2(house.Site.Position.X, house.Site.Position.Z);
+                foreach (var squad in house.Squads)
                 foreach (var member in squad.Members)
                 {
                     if (!table.TryResolveNext(member, out int slot) || !table.Next[slot].Alive) continue;
@@ -417,10 +418,11 @@ public sealed partial class FiefdomSystem
 
         foreach (var (house, armories) in perHouse)
         {
-            if (armories.Count == 0 || house.Squad is not { } squad) continue;
+            if (armories.Count == 0 || house.Squads.Count == 0) continue;
             foreach (var (slotName, record) in uniform)
             {
                 int missing = 0;
+                foreach (var squad in house.Squads)
                 foreach (var member in squad.Members)
                 {
                     if (!table.TryResolveNext(member, out int slot) || !table.Next[slot].Alive) continue;

@@ -1,0 +1,318 @@
+using Meitou.Data.Gameplay.Ai;
+using Meitou.Simulation;
+using Meitou.Simulation.Ai;
+using Meitou.Simulation.Construction;
+using Meitou.Simulation.Factions;
+
+namespace Fiefdom;
+
+public sealed partial class FiefdomSystem
+{
+    /// <summary>
+    /// Line key prefix for town-wide custom job kinds registered via <see cref="FiefdomApi.RegisterJobKind"/>.
+    /// </summary>
+    public const string CustomLinePrefix = "custom|";
+
+    /// <summary>
+    /// Saved record of a squad currently lent to a Fiefdom town by another code mod, including the squad's original state to restore on recall.
+    /// </summary>
+    sealed record LentSquad(
+        int SquadId,
+        string TownKey,
+        string HomeSite,
+        LendRole Role,
+        string LenderId,
+        bool FiefdomPaysWages,
+        bool CanLeaveOrBeEvicted,
+        bool OrigAutonomous,
+        bool OrigIndependent,
+        string? OrigOwner,
+        string? OrigPackage,
+        string? OrigHome);
+
+    /// <summary>
+    /// Squads currently lent to Fiefdom towns by other mods, keyed by squad id (saved in format 17).
+    /// </summary>
+    readonly SortedDictionary<int, LentSquad> _lent = [];
+
+    /// <summary>
+    /// Whether <paramref name="squadId"/> is currently lent to a Fiefdom town.
+    /// </summary>
+    internal bool IsLentSquad(int squadId) => _lent.ContainsKey(squadId);
+
+    /// <summary>
+    /// The lent squad record for <paramref name="lastingId"/> if their current squad is lent to Fiefdom; null otherwise.
+    /// </summary>
+    LentSquad? LentOf(World world, ulong lastingId)
+    {
+        if (_lent.Count == 0) return null;
+        var c = world.LastingIds.Find(new LastingId(lastingId));
+        if (c.IsNone || !world.Characters.TryResolveNext(c, out int slot) || world.Characters.Cold(slot) is not { } cold) return null;
+        return _lent.GetValueOrDefault(cold.SquadId);
+    }
+
+    /// <summary>
+    /// Whether Fiefdom should pay wages or outside income for <paramref name="lastingId"/> (true for Fiefdom's own residents and for lent squads
+    /// whose terms ask Fiefdom to pay).
+    /// </summary>
+    bool ShouldFiefdomPay(World world, ulong lastingId) => LentOf(world, lastingId)?.FiefdomPaysWages ?? true;
+
+    /// <summary>
+    /// Whether <paramref name="lastingId"/> may leave the town or be evicted (true for Fiefdom's own residents and for lent squads whose terms
+    /// allow leaving or eviction).
+    /// </summary>
+    bool CanLeaveOrEvict(World world, ulong lastingId) => LentOf(world, lastingId)?.CanLeaveOrBeEvicted ?? true;
+
+    /// <summary>
+    /// Lends an existing player-faction squad to a Fiefdom town as residents or guards. While lent, Fiefdom runs the squad (home and beds, posts
+    /// or guard duty, porters, bandaging, packages and squad options) under <paramref name="terms"/>.
+    /// </summary>
+    internal bool LendSquad(World world, int squadId, int townNumber, LendRole role, LendTerms terms)
+    {
+        if (_ai is null || _player is null || _lent.ContainsKey(squadId)) return false;
+        if (world.Squads.Find(squadId) is not { Dead: false } squad || squad.Faction != world.Player.Faction) return false;
+        if (world.Buildings.FindTown(townNumber) is not { } town || !IsFiefdom(world, town) || KeyOf(town) is not { } key) return false;
+
+        BuildSite? homeSite = null;
+        bool gateDuty = false;
+        if (role == LendRole.Guards)
+        {
+            var houses = Guardhouses(world, town);
+            var picked = !string.IsNullOrEmpty(terms.PreferredBuildingId)
+                ? houses.Find(h => h.Site.Id == terms.PreferredBuildingId)
+                : houses.FirstOrDefault(h => h.Free > 0) ?? houses.FirstOrDefault();
+            if (picked is null)
+            {
+                Log($"{town.Name}: cannot lend guard squad {squadId} from {terms.LenderId}: no guardhouse available");
+                return false;
+            }
+            homeSite = picked.Site;
+            gateDuty = picked.Gate;
+        }
+        else
+        {
+            var homes = Homes(world, town);
+            var picked = !string.IsNullOrEmpty(terms.PreferredBuildingId)
+                ? homes.Find(h => h.Site.Id == terms.PreferredBuildingId)
+                : homes.FirstOrDefault(h => h.Free > 0) ?? homes.FirstOrDefault();
+            if (picked is null)
+            {
+                Log($"{town.Name}: cannot lend resident squad {squadId} from {terms.LenderId}: no home available");
+                return false;
+            }
+            homeSite = picked.Site;
+        }
+
+        var lent = new LentSquad(
+            SquadId: squad.Id,
+            TownKey: key,
+            HomeSite: homeSite.Id,
+            Role: role,
+            LenderId: terms.LenderId,
+            FiefdomPaysWages: terms.FiefdomPaysWages,
+            CanLeaveOrBeEvicted: terms.CanLeaveOrBeEvicted,
+            OrigAutonomous: squad.Autonomous,
+            OrigIndependent: squad.Independent,
+            OrigOwner: squad.AutonomyOwner,
+            OrigPackage: squad.Ai?.Current?.Id,
+            OrigHome: squad.AssignedHome);
+        _lent[squad.Id] = lent;
+
+        squad.ModTags[ModId] = (role == LendRole.Guards ? GuardTag : HomeTag) + homeSite.Id;
+        string package = role == LendRole.Guards ? (gateDuty ? GatePackage : PatrolPackage) : ResidentPackage;
+        List<SimCommand> ai = [new SetSquadAutonomy(squad.Id, true, Independent: true, Owner: ModId) { Tick = world.Tick }];
+        if (_data.Db.Find(package) is not null) ai.Add(new ChangeAi(squad.Id, package) { Tick = world.Tick });
+        ai.Add(new SetSquadHome(squad.Id, homeSite.Id) { Tick = world.Tick });
+        _ai.Inputs(world, ai);
+        GiveTownSquadOptions(world, squad, role == LendRole.Guards ? "lent guard" : "lent resident");
+
+        int added = 0;
+        var table = world.Characters;
+        foreach (var m in squad.Members)
+        {
+            if (!table.TryResolveNext(m, out int slot) || !table.Next[slot].Alive) continue;
+            if (table.Cold(slot) is not { IsPlayer: true, Medical.Dead: false, LastingId.IsNone: false } cold) continue;
+            if (SquadRegistry.IsAnimal(cold)) continue;
+            _residents[cold.LastingId.Value] = new Resident(key, homeSite.Id, world.GameHours, cold.Name, FromPlayer: false);
+            added++;
+        }
+
+        TownOf(key).Tell(world.GameHours, $"{squad.Name} ({added}) joined the town on loan as {(role == LendRole.Guards ? "guards" : "residents")}");
+        Log($"{town.Name}: lent squad {squad.Id} ({squad.Name}, {added} members) from {terms.LenderId} as {role} at {homeSite.Name} ({homeSite.Id})");
+        _dirty = true;
+        return true;
+    }
+
+    /// <summary>
+    /// Hands a lent squad back to its lender, clearing Fiefdom's jobs, tags and resident entries, restoring its original autonomy, package and
+    /// home, and notifying the lender's registered <see cref="ILendCallbacks"/>.
+    /// </summary>
+    internal bool TakeBackSquad(World world, int squadId, string reason = "recalled")
+    {
+        if (!_lent.Remove(squadId, out var lent)) return false;
+
+        var squad = world.Squads.Find(squadId);
+        var table = world.Characters;
+        if (squad is not null)
+        {
+            foreach (var m in squad.Members)
+            {
+                if (!table.TryResolveNext(m, out int slot) || table.Cold(slot) is not { LastingId.IsNone: false } cold) continue;
+                ulong id = cold.LastingId.Value;
+                if (lent.Role == LendRole.Guards) HandInGuardUniform(world, cold, lent.HomeSite, lent.TownKey);
+                _holders.Remove(id);
+                _runners.Remove(id);
+                _pay.Remove(id);
+                _starvingSince.Remove(id);
+                _treating.Remove(id);
+                _kitTrips.Remove(id);
+                _kitWalking.Remove(id);
+                DropGiven(world, id);
+                _residents.Remove(id);
+            }
+
+            squad.ModTags.Remove(ModId);
+            if (_ai is not null)
+            {
+                List<SimCommand> ai = [new SetSquadAutonomy(squad.Id, lent.OrigAutonomous, Independent: lent.OrigIndependent, Owner: lent.OrigOwner) { Tick = world.Tick }];
+                if (lent.OrigPackage is { Length: > 0 } pkg && _data.Db.Find(pkg) is not null)
+                    ai.Add(new ChangeAi(squad.Id, pkg) { Tick = world.Tick });
+                if (lent.OrigHome is { Length: > 0 } home)
+                    ai.Add(new SetSquadHome(squad.Id, home) { Tick = world.Tick });
+                _ai.Inputs(world, ai);
+            }
+        }
+
+        Log($"lent squad {squadId} (lender {lent.LenderId}) returned from town {lent.TownKey}: {reason}");
+        NotifySquadReturned(world, lent, reason);
+        _dirty = true;
+        return true;
+    }
+
+    /// <summary>
+    /// Returns every lent squad belonging to <paramref name="townKey"/> (for example, when the town stops being a Fiefdom town).
+    /// </summary>
+    void ReturnLentForTown(World world, string townKey, string reason)
+    {
+        foreach (int id in _lent.Values.Where(l => l.TownKey == townKey).Select(l => l.SquadId).ToList())
+            TakeBackSquad(world, id, reason);
+    }
+
+    /// <summary>
+    /// Returns every lent squad housed in <paramref name="siteId"/> (for example, when its guardhouse or home is destroyed).
+    /// </summary>
+    void ReturnLentForBuilding(World world, string siteId, string reason)
+    {
+        foreach (int id in _lent.Values.Where(l => l.HomeSite == siteId).Select(l => l.SquadId).ToList())
+            TakeBackSquad(world, id, reason);
+    }
+
+    /// <summary>
+    /// Guarded notification to a lender when one of its lent squad's members dies.
+    /// </summary>
+    void NotifyLentMemberDied(World world, int squadId, ulong lastingId, string townKey)
+    {
+        if (!_lent.TryGetValue(squadId, out var lent) || FiefdomApi.FindLender(lent.LenderId) is not { } cb) return;
+        try { cb.OnLentMemberDied(world, squadId, lastingId, townKey); }
+        catch (Exception ex) { Log($"lender {lent.LenderId} OnLentMemberDied threw: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// Guarded notification to a lender after a lent squad is handed back.
+    /// </summary>
+    static void NotifySquadReturned(World world, LentSquad lent, string reason)
+    {
+        if (FiefdomApi.FindLender(lent.LenderId) is not { } cb) return;
+        try { cb.OnSquadReturned(world, lent.SquadId, lent.TownKey, reason); }
+        catch (Exception ex) { Log($"lender {lent.LenderId} OnSquadReturned threw: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// Writes lent squads into Fiefdom's save stream (format 17).
+    /// </summary>
+    void WriteLent(BinaryWriter w)
+    {
+        w.Write(_lent.Count);
+        foreach (var l in _lent.Values)
+        {
+            w.Write(l.SquadId);
+            w.Write(l.TownKey);
+            w.Write(l.HomeSite);
+            w.Write((byte)l.Role);
+            w.Write(l.LenderId);
+            w.Write(l.FiefdomPaysWages);
+            w.Write(l.CanLeaveOrBeEvicted);
+            w.Write(l.OrigAutonomous);
+            w.Write(l.OrigIndependent);
+            w.Write(l.OrigOwner ?? "");
+            w.Write(l.OrigPackage ?? "");
+            w.Write(l.OrigHome ?? "");
+        }
+    }
+
+    /// <summary>
+    /// Reads lent squads from Fiefdom's save stream (format 17).
+    /// </summary>
+    void ReadLent(BinaryReader r)
+    {
+        for (int n = r.ReadInt32(); n > 0; n--)
+        {
+            int squadId = r.ReadInt32();
+            string townKey = r.ReadString();
+            string homeSite = r.ReadString();
+            var role = (LendRole)r.ReadByte();
+            string lenderId = r.ReadString();
+            bool pays = r.ReadBoolean();
+            bool canLeave = r.ReadBoolean();
+            bool origAuto = r.ReadBoolean();
+            bool origIndep = r.ReadBoolean();
+            string origOwner = r.ReadString();
+            string origPkg = r.ReadString();
+            string origHome = r.ReadString();
+            _lent[squadId] = new LentSquad(
+                squadId, townKey, homeSite, role, lenderId, pays, canLeave, origAuto, origIndep,
+                origOwner.Length > 0 ? origOwner : null,
+                origPkg.Length > 0 ? origPkg : null,
+                origHome.Length > 0 ? origHome : null);
+        }
+    }
+
+    /// <summary>
+    /// Hashes lent squads into the deterministic state hash.
+    /// </summary>
+    void HashLent(ref StateHasher hasher)
+    {
+        foreach (var l in _lent.Values)
+        {
+            hasher.Add(l.SquadId + 900);
+            hasher.Add(Rng.StableHash(l.TownKey));
+            hasher.Add(Rng.StableHash(l.HomeSite));
+            hasher.Add((int)l.Role);
+            hasher.Add(Rng.StableHash(l.LenderId));
+            hasher.Add(l.FiefdomPaysWages);
+            hasher.Add(l.CanLeaveOrBeEvicted);
+        }
+    }
+
+    /// <summary>
+    /// Line key for a town-wide custom job kind.
+    /// </summary>
+    static string TownCustomLineKey(string kindId, string townKey) => CustomLinePrefix + kindId + "|" + townKey;
+
+    /// <summary>
+    /// Parses a town-wide custom line key (<c>custom|kindId|townKey</c>); returns the kind id or null.
+    /// </summary>
+    static string? ParseTownCustomKind(string line, string townKey)
+    {
+        if (!line.StartsWith(CustomLinePrefix, StringComparison.Ordinal)) return null;
+        string suffix = "|" + townKey;
+        if (!line.EndsWith(suffix, StringComparison.Ordinal)) return null;
+        return line[CustomLinePrefix.Length..^suffix.Length];
+    }
+
+    /// <summary>
+    /// The wage per shift worked for <paramref name="holder"/>: its custom job kind's wage (0 allowed) when it has one, else the global setting.
+    /// </summary>
+    static long ShiftWageOf(PostHolder holder) =>
+        FiefdomApi.FindJobKind(holder.CustomKind)?.WagePerShift ?? FiefdomSettings.Current.WagePerShift;
+}

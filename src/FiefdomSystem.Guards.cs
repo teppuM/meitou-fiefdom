@@ -52,14 +52,15 @@ public sealed record ReleaseGuard(CharacterId Character) : SettlerCommand;
 public sealed record AppointCaptain(int Town, CharacterId Character) : SettlerCommand;
 
 /// <summary>
-/// One guardhouse of a town: its building, its beds, its duty and the guard squad living there.
+/// One guardhouse of a town: its building, its beds, its duty and the guard squads living there (Fiefdom's own plus any lent guard squads).
 /// </summary>
 sealed class Guardhouse
 {
     public required BuildSite Site { get; init; }
     public required int Beds { get; init; }
     public required bool Gate { get; init; }
-    public Squad? Squad { get; set; }
+    public Squad? OwnSquad { get; set; }
+    public List<Squad> Squads { get; } = [];
     public int Members { get; set; }
     public int BedUsers { get; set; }
     public int Free => Math.Max(0, Beds - BedUsers);
@@ -105,7 +106,7 @@ public sealed partial class FiefdomSystem
 
         var rules = _rules.GetValueOrDefault(site.Id);
         bool guards = (rules & BuildingRule.Guards) != 0;
-        if (guards && command.Living != Living.Guards && GuardSquadOf(world, site.Id) is { } squad && LivingIn(world, squad) > 0)
+        if (guards && command.Living != Living.Guards && GuardSquadsOf(world, site.Id).Any(s => LivingIn(world, s) > 0))
         {
             world.Post($"Guards still live in the {site.Name}: take them off in the Fiefdom window's Work tab first.");
             return;
@@ -149,9 +150,22 @@ public sealed partial class FiefdomSystem
     static Squad? HomeSquadOf(World world, string site) => TaggedSquad(world, HomeTag + site);
 
     /// <summary>
-    /// The guard squad the mod made for a guardhouse, if any.
+    /// Every living guard squad housed in a guardhouse (Fiefdom's own plus any lent guard squads), sorted deterministically by squad id.
     /// </summary>
-    static Squad? GuardSquadOf(World world, string site) => TaggedSquad(world, GuardTag + site);
+    static List<Squad> GuardSquadsOf(World world, string site)
+    {
+        string tag = GuardTag + site;
+        var list = new List<Squad>();
+        foreach (var squad in world.Squads.All)
+            if (!squad.Dead && squad.Faction == world.Player.Faction && squad.ModTags.TryGetValue(ModId, out string? t) && t == tag) list.Add(squad);
+        list.Sort(static (a, b) => a.Id.CompareTo(b.Id));
+        return list;
+    }
+
+    /// <summary>
+    /// Fiefdom's own (non-lent) guard squad for a guardhouse, if any.
+    /// </summary>
+    Squad? GuardSquadOf(World world, string site) => GuardSquadsOf(world, site).FirstOrDefault(s => !IsLentSquad(s.Id));
 
     /// <summary>
     /// The living squad of the player's faction carrying the mod's tag <paramref name="tag"/>.
@@ -174,12 +188,13 @@ public sealed partial class FiefdomSystem
             if ((rules & BuildingRule.Guards) == 0 || world.Buildings.Find(id) is not { Complete: true, Destroyed: false, Ruined: false } site) continue;
             if (TownOf(world, site) != town.Number) continue;
             var house = new Guardhouse { Site = site, Beds = BedsIn(world, id), Gate = (rules & BuildingRule.GateDuty) != 0 };
-            if (GuardSquadOf(world, id) is { } squad)
+            foreach (var squad in GuardSquadsOf(world, id))
             {
-                house.Squad = squad;
-                house.Members = LivingIn(world, squad);
-                house.BedUsers = LivingBedUsersIn(world, squad);
-                GiveTownSquadOptions(world, squad, "guard");
+                house.Squads.Add(squad);
+                if (house.OwnSquad is null && !IsLentSquad(squad.Id)) house.OwnSquad = squad;
+                house.Members += LivingIn(world, squad);
+                house.BedUsers += LivingBedUsersIn(world, squad);
+                GiveTownSquadOptions(world, squad, IsLentSquad(squad.Id) ? "lent guard" : "guard");
             }
             houses.Add(house);
         }
@@ -222,7 +237,7 @@ public sealed partial class FiefdomSystem
     /// </summary>
     Squad? GuardSquad(World world, PlayerTown town, Guardhouse house)
     {
-        if (house.Squad is { } known) return known;
+        if (house.OwnSquad is { } known) return known;
         if (_ai is null || _player is null) return null;
 
         var squad = SquadManagement.NewSquad(world, _data.Db, house.Site.Position, "Fiefdom");
@@ -236,8 +251,8 @@ public sealed partial class FiefdomSystem
         _ai.Inputs(world, ai);
         _player.Inputs(world, [new SetSquadUncounted(squad.Id, true, ModId) { Tick = world.Tick }, new SetSquadPurse(squad.Id, true, ModId) { Tick = world.Tick }]);
         GiveTownSquadOptions(world, squad, "guard");
-        house.Squad = squad;
-        house.Members = 0;
+        house.OwnSquad = squad;
+        house.Squads.Add(squad);
         Log($"{town.Name}: guard squad {squad.Id} made for the {house.Site.Name} ({house.Site.Id}), {(house.Gate ? "gates" : "patrol")}");
         return squad;
     }
@@ -328,7 +343,7 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void Release(World world, PlayerTown town, ulong id)
     {
-        if (_player is null) return;
+        if (_player is null || !CanLeaveOrEvict(world, id)) return;
         var r = _residents[id];
         var c = world.LastingIds.Find(new LastingId(id));
         if (c.IsNone) return;
@@ -362,8 +377,9 @@ public sealed partial class FiefdomSystem
         var rules = _rules[site.Id];
         _rules[site.Id] = duty.Gate ? rules | BuildingRule.GateDuty : rules & ~BuildingRule.GateDuty;
         string package = duty.Gate ? GatePackage : PatrolPackage;
-        if (GuardSquadOf(world, site.Id) is { } squad && _ai is not null && _data.Db.Find(package) is not null)
-            _ai.Inputs(world, [new ChangeAi(squad.Id, package) { Tick = world.Tick }]);
+        if (_ai is not null && _data.Db.Find(package) is not null)
+            foreach (var squad in GuardSquadsOf(world, site.Id))
+                _ai.Inputs(world, [new ChangeAi(squad.Id, package) { Tick = world.Tick }]);
         if (world.Buildings.FindTown(TownOf(world, site)) is { } town && KeyOf(town) is { } key)
             TownOf(key).Tell(world.GameHours, $"The guards of the {site.Name} now {(duty.Gate ? "watch the gates" : "patrol the town")}");
         _dirty = true;
@@ -379,7 +395,7 @@ public sealed partial class FiefdomSystem
         var table = world.Characters;
         foreach (var (id, r) in _residents.ToList())
         {
-            if (!IsGuard(id)) continue;
+            if (!IsGuard(id) || !ShouldFiefdomPay(world, id)) continue;
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || table.Cold(slot) is not { IsPlayer: true } cold) continue;
             var pay = PayOf(id);
@@ -396,7 +412,7 @@ public sealed partial class FiefdomSystem
             }
             pay.Unpaid++;
             _lastBill[r.Town] = (bill.Paid, bill.Unpaid + 1);
-            if (pay.Unpaid >= 3)
+            if (pay.Unpaid >= 3 && CanLeaveOrEvict(world, id))
             {
                 TownOf(r.Town).Tell(world.GameHours, $"{r.Name} left the guards and the town: unpaid three days running");
                 Log($"{r.Name}: guard unpaid three days, leaving");
@@ -473,7 +489,7 @@ public sealed partial class FiefdomSystem
 
             foreach (var house in houses)
             {
-                if (house.Gate || house.Squad is not { } squad) continue;
+                if (house.Gate || house.Squads.Count == 0) continue;
                 var hours = HoursOf(state.Key, GuardLine + house.Site.Id);
 
                 var freeBeds = new List<Fixture>();
@@ -487,8 +503,10 @@ public sealed partial class FiefdomSystem
                     freeBeds.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Id, b.Id));
                 }
                 int bedCursor = 0;
+                int memberIdx = 0;
 
-                for (int idx = 0; idx < squad.Members.Count; idx++)
+                foreach (var squad in house.Squads)
+                for (int idx = 0; idx < squad.Members.Count; idx++, memberIdx++)
                 {
                     var m = squad.Members[idx];
                     if (!table.TryResolveNext(m, out int slot) || !table.Next[slot].Alive) continue;
@@ -501,7 +519,7 @@ public sealed partial class FiefdomSystem
                     {
                         Hours.Day => isDay,
                         Hours.Night => !isDay,
-                        Hours.TwoShifts => (idx % 2 == 0) == isDay,
+                        Hours.TwoShifts => (memberIdx % 2 == 0) == isDay,
                         _ => true,
                     };
 
@@ -544,12 +562,21 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void CheckGuards(World world)
     {
+        foreach (var lent in _lent.Values.ToList())
+        {
+            bool ok = world.Buildings.Find(lent.HomeSite) is { Complete: true, Destroyed: false, Ruined: false }
+                && (lent.Role == LendRole.Guards
+                    ? (_rules.GetValueOrDefault(lent.HomeSite) & BuildingRule.Guards) != 0
+                    : (_rules.GetValueOrDefault(lent.HomeSite) & BuildingRule.Residents) != 0);
+            if (!ok) ReturnLentForBuilding(world, lent.HomeSite, "building gone");
+        }
+
         var table = world.Characters;
         foreach (var (id, r) in _residents.ToList())
         {
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || table.Cold(slot) is not { IsPlayer: true } cold) continue;
-            if (GuardSquadOf(world, r.Home) is not { } squad || cold.SquadId != squad.Id) continue;
+            if (!GuardSquadsOf(world, r.Home).Any(s => s.Id == cold.SquadId)) continue;
             bool standing = world.Buildings.Find(r.Home) is { Complete: true, Destroyed: false, Ruined: false } && IsGuard(id);
             if (!standing && FindTown(world, r.Town) is { } town) Release(world, town, id);
         }

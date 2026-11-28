@@ -681,7 +681,8 @@ sealed class FiefdomUi : IUiExtension
         foreach (int i in shownLines.Skip(s_workPage * LinesPerPage).Take(LinesPerPage))
         {
             var line = town.Lines[i];
-            sheet.Cells(($"work-line-{i}", $"{line.Name}, {line.Where}", null, 4.6f, false),
+            string lineLabel = line.CustomWage is { } cw ? $"{line.Name}, {line.Where} ({cw} cats)" : $"{line.Name}, {line.Where}";
+            sheet.Cells(($"work-line-{i}", lineLabel, null, 4.6f, false),
                 line.Kind == PostKind.Guard ? ($"work-hours-{i}", line.Gate ? "Gates" : "Patrol", $"duty:{i}", 2.1f, line.Gate)
                     : line.Kind == PostKind.Runner ? ($"work-hours-{i}", "Day and night", null, 2.1f, false)
                     : ($"work-hours-{i}", HoursName(line.Hours), $"hours:{i}", 2.1f, line.Hours != Hours.DayAndNight),

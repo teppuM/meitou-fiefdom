@@ -41,6 +41,9 @@ public enum PostKind : byte
 
     /// <summary>A building another code mod offers one of its jobs on, for people (the game's job offers): the holder gets that job there.</summary>
     Offer,
+
+    /// <summary>A custom work post kind registered by another code mod via <see cref="FiefdomApi.RegisterJobKind"/>.</summary>
+    Custom,
 }
 
 /// <summary>
@@ -56,10 +59,10 @@ public enum Hours : byte
 }
 
 /// <summary>
-/// A resident's post: the town, the furniture's building id, the shift, and the offered job when the post is another mod's job on that building
-/// (0 for the furniture's own job: operating a machine, a turret, a counter).
+/// A resident's post: the town, the furniture's building id (empty for town-wide custom jobs), the shift, the offered job when the post is
+/// another mod's job on that building (0 for the furniture's own job), and the custom job kind id when registered via <see cref="FiefdomApi"/>.
 /// </summary>
-public sealed record PostHolder(string Town, string Site, Shift Shift, int Offer = 0);
+public sealed record PostHolder(string Town, string Site, Shift Shift, int Offer = 0, string? CustomKind = null);
 
 /// <summary>
 /// A job Fiefdom put on a townsperson's job list: its type and building. Fiefdom only ever takes off the jobs it gave, so a job the player or
@@ -175,7 +178,6 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void PayWages(World world)
     {
-        long wage = FiefdomSettings.Current.WagePerShift;
         var table = world.Characters;
         _lastBill.Clear();
         foreach (var (id, holder) in _holders.ToList())
@@ -183,7 +185,14 @@ public sealed partial class FiefdomSystem
             var pay = PayOf(id);
             int shifts = (pay.Worked & 1) + (pay.Worked >> 1 & 1);
             pay.Worked = 0;
-            if (IsMerchant(world, holder))
+            if (IsMerchant(world, holder) || !ShouldFiefdomPay(world, id))
+            {
+                pay.Unpaid = 0;
+                continue;
+            }
+
+            long wage = ShiftWageOf(holder);
+            if (wage <= 0)
             {
                 pay.Unpaid = 0;
                 continue;
@@ -209,7 +218,7 @@ public sealed partial class FiefdomSystem
             {
                 pay.Unpaid++;
                 _lastBill[holder.Town] = (bill.Paid, bill.Unpaid + 1);
-                if (pay.Unpaid >= 3)
+                if (pay.Unpaid >= 3 && CanLeaveOrEvict(world, id))
                 {
                     TownOf(holder.Town).Tell(world.GameHours, $"{name} left the town: unpaid three days running");
                     Log($"{name}: unpaid three days, leaving");
@@ -246,7 +255,7 @@ public sealed partial class FiefdomSystem
     /// offered job for another mod's work (0 for the furniture's own), and the kind of work its holder also covers elsewhere in town while on
     /// shift (null for none; see <see cref="CoverOf"/>).
     /// </summary>
-    public readonly record struct WorkPost(BuildSite Site, PostKind Kind, int Places, int Offer = 0, string? Cover = null)
+    public readonly record struct WorkPost(BuildSite Site, PostKind Kind, int Places, int Offer = 0, string? Cover = null, string? CustomKind = null)
     {
         /// <summary>
         /// The order that gives a holder of this post its job on the building.
@@ -255,7 +264,7 @@ public sealed partial class FiefdomSystem
         {
             PostKind.Turret => TaskType.UseTurret,
             PostKind.Counter => (TaskType)MerchantRow,
-            PostKind.Offer => (TaskType)Offer,
+            PostKind.Offer or PostKind.Custom => (TaskType)Offer,
             _ => TaskType.OperateMachinery,
         };
 
@@ -267,15 +276,16 @@ public sealed partial class FiefdomSystem
         /// <summary>
         /// Whether <paramref name="holder"/> holds this post.
         /// </summary>
-        public bool HeldBy(PostHolder holder) => holder.Site == Site.Id && holder.Offer == Offer;
+        public bool HeldBy(PostHolder holder) => holder.Site == Site.Id && holder.Offer == Offer && holder.CustomKind == CustomKind;
     }
 
     /// <summary>
     /// A post's line of work: each shop counter is its own line (<see cref="ShopLine"/> + its building id) so every shop has its own category,
     /// surplus setting and merchant; other furniture of the same kind in one building shares a line; another mod's job on it is a line of its own.
     /// </summary>
-    static string LineOf(BuildSite site, int offer = 0) =>
-        offer != 0 ? $"{site.Parent ?? ""}|{site.Name}: {CaptionOf(offer)}"
+    static string LineOf(BuildSite site, int offer = 0, string? customKind = null) =>
+        customKind is not null ? $"{site.Parent ?? ""}|custom:{customKind}|{site.Name}"
+        : offer != 0 ? $"{site.Parent ?? ""}|{site.Name}: {CaptionOf(offer)}"
         : CounterRecords.Contains(site.Record) ? ShopLine + site.Id
         : $"{site.Parent ?? ""}|{site.Name}";
 
@@ -287,12 +297,14 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// The line of work of a post.
     /// </summary>
-    static string LineOf(WorkPost post) => LineOf(post.Site, post.Offer);
+    static string LineOf(WorkPost post) => LineOf(post.Site, post.Offer, post.CustomKind);
 
     /// <summary>
     /// The line of work a holder's post belongs to, or null when its building is gone.
     /// </summary>
-    static string? LineOf(World world, PostHolder holder) => world.Buildings.Find(holder.Site) is { } site ? LineOf(site, holder.Offer) : null;
+    static string? LineOf(World world, PostHolder holder) =>
+        holder.Site.Length == 0 && holder.CustomKind is not null ? TownCustomLineKey(holder.CustomKind, holder.Town)
+        : world.Buildings.Find(holder.Site) is { } site ? LineOf(site, holder.Offer, holder.CustomKind) : null;
 
     /// <summary>
     /// The kind of work a machine's holder covers beyond their own post: any farm for a farmer (every crop is its own machine type), else the
@@ -304,7 +316,7 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// The hours a line keeps.
     /// </summary>
-    Hours HoursOf(string town, string line) => _lineHours.GetValueOrDefault(town + "#" + line, Hours.DayAndNight);
+    Hours HoursOf(string town, string line, Hours fallback = Hours.DayAndNight) => _lineHours.GetValueOrDefault(town + "#" + line, fallback);
 
     /// <summary>
     /// The shift a new worker on a post of a line with <paramref name="hours"/> takes, or null when the post is full for those hours.
@@ -323,18 +335,49 @@ public sealed partial class FiefdomSystem
     /// </summary>
     bool AddToLine(World world, PlayerTown town, string key, string line, ulong id, bool tell = true)
     {
-        var hours = HoursOf(key, line);
+        if (ParseTownCustomKind(line, key) is { } kindId && FiefdomApi.FindJobKind(kindId) is { IsTownWide: true } kind)
+        {
+            var chours = HoursOf(key, line, kind.DefaultHours);
+            int cap = Math.Max(0, kind.TownPlaces!(ResidentsOf(key)));
+            Shift? shift = chours switch
+            {
+                Hours.Day => CountTownCustom(key, kindId, Shift.Day, id) < cap ? Shift.Day : null,
+                Hours.Night => CountTownCustom(key, kindId, Shift.Night, id) < cap ? Shift.Night : null,
+                Hours.TwoShifts => CountTownCustom(key, kindId, Shift.Day, id) < cap ? Shift.Day
+                    : CountTownCustom(key, kindId, Shift.Night, id) < cap ? Shift.Night : null,
+                _ => CountTownCustom(key, kindId, Shift.Always, id) < cap ? Shift.Always : null,
+            };
+            if (shift is not { } s) return false;
+            DropGiven(world, id);
+            _holders[id] = new PostHolder(key, "", s, (int)kind.Task, kindId);
+            if (tell) TownOf(key).Tell(world.GameHours, $"{_residents[id].Name} took the post: {kind.DisplayName} ({Names.Of(s)})");
+            Log($"{town.Name}: {_residents[id].Name} on custom job {kind.DisplayName} ({kindId}), {Names.Of(s)}");
+            _dirty = true;
+            return true;
+        }
+
         foreach (var post in PostsOf(world, town.Number))
         {
-            if (LineOf(post) != line || FreeShift(post, hours, id) is not { } shift) continue;
+            if (LineOf(post) != line) continue;
+            var fallback = FiefdomApi.FindJobKind(post.CustomKind)?.DefaultHours ?? Hours.DayAndNight;
+            var hours = HoursOf(key, line, fallback);
+            if (FreeShift(post, hours, id) is not { } shift) continue;
             DropGiven(world, id);
-            _holders[id] = new PostHolder(key, post.Site.Id, shift, post.Offer);
+            _holders[id] = new PostHolder(key, post.Site.Id, shift, post.Offer, post.CustomKind);
             if (tell) TownOf(key).Tell(world.GameHours, $"{_residents[id].Name} took the post at the {NameOf(post)} ({Names.Of(shift)})");
             Log($"{town.Name}: {_residents[id].Name} on the {NameOf(post)} ({post.Site.Id}), {Names.Of(shift)}");
             _dirty = true;
             return true;
         }
         return false;
+    }
+
+    int CountTownCustom(string townKey, string kindId, Shift shift, ulong except = 0)
+    {
+        int count = 0;
+        foreach (var (id, h) in _holders)
+            if (id != except && h.Town == townKey && h.Site.Length == 0 && h.CustomKind == kindId && Overlap(shift, h.Shift)) count++;
+        return count;
     }
 
     /// <summary>
@@ -426,13 +469,29 @@ public sealed partial class FiefdomSystem
         }
 
         var offers = JobOffers.All();
-        if (offers.Count == 0) yield break;
-
-        foreach (var site in world.Buildings.All)
+        var customKinds = FiefdomApi.JobKinds;
+        if (offers.Count > 0 || customKinds.Any(k => !k.IsTownWide))
         {
-            if (!site.Complete || site.Owner != world.Player.Faction || !JobOffers.OnAny(site.Record) || TownOf(world, site) != town) continue;
-            foreach (var offer in offers)
-                if (offer.Buildings.Contains(site.Record)) yield return new WorkPost(site, PostKind.Offer, 1, offer.Type);
+            foreach (var site in world.Buildings.All)
+            {
+                if (!site.Complete || site.Owner != world.Player.Faction || TownOf(world, site) != town) continue;
+                if (offers.Count > 0 && JobOffers.OnAny(site.Record))
+                {
+                    foreach (var offer in offers)
+                        if (offer.Buildings.Contains(site.Record)) yield return new WorkPost(site, PostKind.Offer, 1, offer.Type);
+                }
+                if (customKinds.Count > 0)
+                {
+                    int? fn = world.Machines.Find(site.Id)?.Data.Function;
+                    foreach (var kind in customKinds)
+                    {
+                        if (kind.IsTownWide) continue;
+                        bool match = (kind.BuildingRecords is { Count: > 0 } recs && recs.Contains(site.Record))
+                            || (kind.BuildingFunction is { } wantFn && fn == wantFn);
+                        if (match) yield return new WorkPost(site, PostKind.Custom, Math.Max(1, kind.PlacesPerSite), (int)kind.Task, CustomKind: kind.Id);
+                    }
+                }
+            }
         }
     }
 
@@ -457,23 +516,27 @@ public sealed partial class FiefdomSystem
     /// The post at <paramref name="site"/> in town <paramref name="town"/> giving offered job <paramref name="offer"/> (0 for the furniture's own
     /// job), if it is one.
     /// </summary>
-    WorkPost? PostAt(World world, int town, string site, int offer = 0)
+    WorkPost? PostAt(World world, int town, string site, int offer = 0, string? customKind = null)
     {
         foreach (var post in PostsOf(world, town))
-            if (post.Site.Id == site && post.Offer == offer) return post;
+            if (post.Site.Id == site && post.Offer == offer && post.CustomKind == customKind) return post;
         return null;
     }
 
     /// <summary>
     /// A post's name for the news: the furniture's, with another mod's job named after it.
     /// </summary>
-    static string NameOf(WorkPost post) => post.Offer != 0 ? $"{post.Site.Name} ({CaptionOf(post.Offer)})" : post.Site.Name;
+    static string NameOf(WorkPost post) =>
+        post.CustomKind is not null && FiefdomApi.FindJobKind(post.CustomKind) is { } kind ? $"{post.Site.Name} ({kind.DisplayName})"
+        : post.Offer != 0 ? $"{post.Site.Name} ({CaptionOf(post.Offer)})" : post.Site.Name;
 
     /// <summary>
     /// The name of a holder's post for the news, or "building" when it is gone.
     /// </summary>
     static string NameOfPost(World world, PostHolder holder) =>
-        holder.Offer != 0 ? $"{NameOfSite(world, holder.Site)} ({CaptionOf(holder.Offer)})" : NameOfSite(world, holder.Site);
+        holder.CustomKind is not null && FiefdomApi.FindJobKind(holder.CustomKind) is { } kind
+            ? (holder.Site.Length == 0 ? kind.DisplayName : $"{NameOfSite(world, holder.Site)} ({kind.DisplayName})")
+        : holder.Offer != 0 ? $"{NameOfSite(world, holder.Site)} ({CaptionOf(holder.Offer)})" : NameOfSite(world, holder.Site);
 
     /// <summary>
     /// Whether a shift is working at <paramref name="hours"/> (game hours).
@@ -653,7 +716,34 @@ public sealed partial class FiefdomSystem
         var cold = !c.IsNone && table.TryResolveNext(c, out int slot) ? table.Cold(slot) : null;
         bool resident = _residents.TryGetValue(id, out var r) && r.Town == holder.Town && cold is { IsPlayer: true, Medical.Dead: false };
         var town = live.GetValueOrDefault(holder.Town);
-        if (!resident || town is null || PostAt(world, town.Number, holder.Site, holder.Offer) is not { } post)
+        if (!resident || town is null)
+        {
+            LosePost(world, id, holder, resident ? r : null, town);
+            return;
+        }
+
+        // Town-wide custom job (no furniture site): keep the registered TaskType on shift and drop it off shift.
+        if (holder.Site.Length == 0 && holder.CustomKind is not null)
+        {
+            if (FiefdomApi.FindJobKind(holder.CustomKind) is not { IsTownWide: true } kind)
+            {
+                LosePost(world, id, holder, r, town);
+                return;
+            }
+            double cnow = world.GameHours;
+            var cpay = PayOf(id);
+            bool chungry = TooHungry(cold!, cpay, r!.Name);
+            bool con = OnShift(holder.Shift, cnow) && !chungry && cpay.Unpaid == 0;
+            var cjob = new GivenJob(PermaJobs.JobOf(kind.Task) ?? kind.Task, "");
+            bool chad = Has(cold!, cjob);
+            if (con && chad) cpay.Worked |= (byte)(OnShift(Shift.Day, cnow) ? 1 : 2);
+            _wanted.Clear();
+            if (con) _wanted.Add((cjob, kind.Task));
+            KeepJobs(world, id, c, cold!);
+            return;
+        }
+
+        if (PostAt(world, town.Number, holder.Site, holder.Offer, holder.CustomKind) is not { } post)
         {
             LosePost(world, id, holder, resident ? r : null, town);
             return;

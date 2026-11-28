@@ -137,6 +137,11 @@ public sealed record WorkLine(string Key, string Name, string Where, PostKind Ki
     /// For a shop counter line: how many item stacks currently sit in the merchant's shop stock.
     /// </summary>
     public int StockCount { get; init; }
+
+    /// <summary>
+    /// For a custom registered job kind: its per-shift wage (0 allowed); null when using the town's standard wage.
+    /// </summary>
+    public long? CustomWage { get; init; }
 }
 
 /// <summary>
@@ -331,7 +336,7 @@ public sealed partial class FiefdomSystem
             var holders = new List<HolderLine>();
             foreach (var (id, h) in _holders)
             {
-                if (h.Town != state.Key || h.Offer != posts[0].Offer || !sites.Contains(h.Site)) continue;
+                if (h.Town != state.Key || h.Offer != posts[0].Offer || h.CustomKind != posts[0].CustomKind || !sites.Contains(h.Site)) continue;
                 var c = world.LastingIds.Find(new LastingId(id));
                 var pay = _pay.GetValueOrDefault(id);
                 if (!c.IsNone) holders.Add(new HolderLine(c, _residents.TryGetValue(id, out var r) ? r.Name : "someone", h.Shift, pay?.Eating ?? false, pay?.Unpaid > 0));
@@ -351,8 +356,13 @@ public sealed partial class FiefdomSystem
             }
             else
             {
+                var custom = FiefdomApi.FindJobKind(posts[0].CustomKind);
                 string name = posts.Count > 1 ? $"{NameOf(posts[0])} x{posts.Count}" : NameOf(posts[0]);
-                lines.Add(new WorkLine(group.Key, name, where, posts[0].Kind, posts.Sum(p => p.Places), HoursOf(state.Key, group.Key), holders, sites, Goods.None));
+                lines.Add(new WorkLine(group.Key, name, where, posts[0].Kind, posts.Sum(p => p.Places),
+                    HoursOf(state.Key, group.Key, custom?.DefaultHours ?? Hours.DayAndNight), holders, sites, Goods.None)
+                {
+                    CustomWage = custom?.WagePerShift,
+                });
             }
         }
         var runners = new List<HolderLine>();
@@ -364,23 +374,43 @@ public sealed partial class FiefdomSystem
         }
         lines.Add(new WorkLine(RunnerLine + state.Key, "Porters", "around town", PostKind.Runner, RunnerPlaces(state.Key), Hours.DayAndNight,
             runners, [], Goods.None));
+        int residentCount = ResidentsOf(state.Key);
+        foreach (var kind in FiefdomApi.JobKinds)
+        {
+            if (!kind.IsTownWide) continue;
+            string lineKey = TownCustomLineKey(kind.Id, state.Key);
+            var cholders = new List<HolderLine>();
+            foreach (var (id, h) in _holders)
+            {
+                if (h.Town != state.Key || h.Site.Length != 0 || h.CustomKind != kind.Id) continue;
+                var c = world.LastingIds.Find(new LastingId(id));
+                var pay = _pay.GetValueOrDefault(id);
+                if (!c.IsNone) cholders.Add(new HolderLine(c, _residents.TryGetValue(id, out var r) ? r.Name : "someone", h.Shift, pay?.Eating ?? false, pay?.Unpaid > 0));
+            }
+            lines.Add(new WorkLine(lineKey, kind.DisplayName, "around town", PostKind.Custom, Math.Max(0, kind.TownPlaces!(residentCount)),
+                HoursOf(state.Key, lineKey, kind.DefaultHours), cholders, [], Goods.None)
+            {
+                CustomWage = kind.WagePerShift,
+            });
+        }
         foreach (var house in Guardhouses(world, town))
         {
             var holders = new List<HolderLine>();
             string guardKey = GuardLine + house.Site.Id;
             var guardHours = house.Gate ? Hours.DayAndNight : HoursOf(state.Key, guardKey);
-            if (house.Squad is { } squad)
-                for (int idx = 0; idx < squad.Members.Count; idx++)
+            int memberIdx = 0;
+            foreach (var squad in house.Squads)
+                for (int idx = 0; idx < squad.Members.Count; idx++, memberIdx++)
                 {
                     var m = squad.Members[idx];
                     if (!world.Characters.TryResolveNext(m, out int slot) || !world.Characters.Next[slot].Alive
                         || world.Characters.Cold(slot) is not { LastingId.IsNone: false } cold || !_residents.TryGetValue(cold.LastingId.Value, out var r)) continue;
-                    // The shift as StepGuardPatrols assigns it: with two shifts, alternate squad members by their place in the squad.
+                    // The shift as StepGuardPatrols assigns it: with two shifts, alternate squad members by their place in the guardhouse.
                     var shift = guardHours switch
                     {
                         Hours.Day => Shift.Day,
                         Hours.Night => Shift.Night,
-                        Hours.TwoShifts => idx % 2 == 0 ? Shift.Day : Shift.Night,
+                        Hours.TwoShifts => memberIdx % 2 == 0 ? Shift.Day : Shift.Night,
                         _ => Shift.Always,
                     };
                     holders.Add(new HolderLine(m, r.Name, shift, false, _pay.GetValueOrDefault(cold.LastingId.Value)?.Unpaid > 0));

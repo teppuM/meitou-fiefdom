@@ -66,9 +66,9 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
 
     /// <summary>
     /// The save data's format number (1: purposes and marks; 2: also towns, groups, residents and the serial counter; 3: also the day residents
-    /// were last paid, who is starving since when, and each town's hungry leavings; 4: rules in place of purposes, what each counter sells and the residents' posts; 5: also the goods each merchant carries for their counter; 6: also each line's hours and each worker's pay record; 7: also the food runners and each town's policies; 8: also when visitors are next due and which groups visit; 9: also whether visitors have shopped; 10: also each post's offered job and the jobs Fiefdom gave each townsperson; 11: also what each merchant is owed of the takings and what each town's merchants kept today; 12: also per-counter merchant shop state, trickle timers, BuySurplus flag and player sales cut today; 13: also whether each resident came from the player's squad; 14: also whether visiting groups stayed the night at an inn and when they leave; 15: also each town's guard captain; 16: also each town's guard uniform).
+    /// were last paid, who is starving since when, and each town's hungry leavings; 4: rules in place of purposes, what each counter sells and the residents' posts; 5: also the goods each merchant carries for their counter; 6: also each line's hours and each worker's pay record; 7: also the food runners and each town's policies; 8: also when visitors are next due and which groups visit; 9: also whether visitors have shopped; 10: also each post's offered job and the jobs Fiefdom gave each townsperson; 11: also what each merchant is owed of the takings and what each town's merchants kept today; 12: also per-counter merchant shop state, trickle timers, BuySurplus flag and player sales cut today; 13: also whether each resident came from the player's squad; 14: also whether visiting groups stayed the night at an inn and when they leave; 15: also each town's guard captain; 16: also each town's guard uniform; 17: also custom job kind ids on post holders and lent squads from other mods).
     /// </summary>
-    const int SaveVersion = 16;
+    const int SaveVersion = 17;
 
     /// <summary>
     /// How often, in ticks, the view is rebuilt when nothing the system knows of has changed.
@@ -215,6 +215,12 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
                 case SetFactionRelation r:
                     Apply(world, r);
                     break;
+                case LendSquadCommand lend:
+                    LendSquad(world, lend.SquadId, lend.Town, lend.Role, lend.Terms);
+                    break;
+                case TakeBackSquadCommand back:
+                    TakeBackSquad(world, back.SquadId, back.Reason);
+                    break;
             }
         }
     }
@@ -249,6 +255,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
         string key = KeyOf(town) ?? NewKey();
         bool was = IsFiefdom(world, town);
         town.ModTags[ModId] = (command.On ? OnPrefix : OffPrefix) + key;
+        if (!command.On && was) ReturnLentForTown(world, key, "town turned off");
         if (command.On != was) TownOf(key).Tell(world.GameHours, command.On ? "became a Fiefdom town" : "stopped being a Fiefdom town");
         _dirty = true;
     }
@@ -422,6 +429,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
     /// </summary>
     public void Ready(World world, bool fromSave)
     {
+        FiefdomApi.Bind(world, this);
         _dirty = true;
         _platoons.Clear();
         _walking.Clear();
@@ -499,6 +507,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
             w.Write(h.Site);
             w.Write((byte)h.Shift);
             w.Write(h.Offer);
+            w.Write(h.CustomKind ?? "");
         }
         w.Write(_lineHours.Count);
         foreach (var (line, hours) in _lineHours)
@@ -556,6 +565,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
             w.Write(key);
             w.Write(cats);
         }
+        WriteLent(w);
     }
 
     /// <summary>
@@ -583,6 +593,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
         _sharesToday.Clear();
         _shops.Clear();
         _playerCutToday.Clear();
+        _lent.Clear();
         _adoptJobs = false;
         _paidDay = -1;
         _serial = 0;
@@ -631,7 +642,15 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
                 _carrying[id] = goods;
             }
             for (int n = r.ReadInt32(); n > 0; n--)
-                _holders[r.ReadUInt64()] = new PostHolder(r.ReadString(), r.ReadString(), (Shift)r.ReadByte(), version >= 10 ? r.ReadInt32() : 0);
+            {
+                ulong id = r.ReadUInt64();
+                string town = r.ReadString();
+                string site = r.ReadString();
+                var shift = (Shift)r.ReadByte();
+                int offer = version >= 10 ? r.ReadInt32() : 0;
+                string? custom = version >= 17 ? (r.ReadString() is { Length: > 0 } ck ? ck : null) : null;
+                _holders[id] = new PostHolder(town, site, shift, offer, custom);
+            }
         }
         if (version >= 6)
         {
@@ -653,6 +672,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
                 _shops[r.ReadString()] = new ShopState { BuySurplus = r.ReadBoolean(), NextTrickle = r.ReadDouble(), TrickleSeq = r.ReadInt32() };
             for (int n = r.ReadInt32(); n > 0; n--) _playerCutToday[r.ReadString()] = r.ReadInt64();
         }
+        if (version >= 17) ReadLent(r);
         _dirty = true;
     }
 
@@ -728,6 +748,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
             hasher.Add(Rng.StableHash(h.Site));
             hasher.Add((int)h.Shift);
             hasher.Add(h.Offer);
+            if (h.CustomKind is not null) hasher.Add(Rng.StableHash(h.CustomKind) + 17);
         }
         foreach (var (line, hours) in _lineHours)
         {
@@ -773,6 +794,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
             hasher.Add(Rng.StableHash(key));
             hasher.Add(cats + 800);
         }
+        HashLent(ref hasher);
     }
 
     #endregion

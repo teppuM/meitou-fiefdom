@@ -578,6 +578,7 @@ public sealed partial class FiefdomSystem
         var table = world.Characters;
         foreach (var (id, key) in _runners.ToList())
         {
+            if (!ShouldFiefdomPay(world, id)) continue;
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || table.Cold(slot) is not { IsPlayer: true } cold || wage <= 0) continue;
             var pay = PayOf(id);
@@ -594,7 +595,7 @@ public sealed partial class FiefdomSystem
             }
             pay.Unpaid++;
             _lastBill[key] = (bill.Paid, bill.Unpaid + 1);
-            if (pay.Unpaid >= 3)
+            if (pay.Unpaid >= 3 && CanLeaveOrEvict(world, id))
             {
                 TownOf(key).Tell(world.GameHours, $"{name} left the town: unpaid three days running");
                 StopRunner(world, id);

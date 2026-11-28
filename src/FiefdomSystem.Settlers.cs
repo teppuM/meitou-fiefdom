@@ -473,6 +473,11 @@ public sealed partial class FiefdomSystem
         var table = world.Characters;
         if (_player is null || !table.TryResolveNext(character, out int slot) || table.Cold(slot) is not { IsPlayer: true } cold) return;
         if (cold.LastingId.IsNone || !_residents.TryGetValue(cold.LastingId.Value, out var resident)) return;
+        if (!CanLeaveOrEvict(world, cold.LastingId.Value))
+        {
+            world.Post($"{cold.Name} is on loan from another mod and cannot be evicted.");
+            return;
+        }
 
         if (IsGuard(cold.LastingId.Value)) HandInGuardUniform(world, cold, resident.Home, resident.Town);
         _player.Inputs(world, [new DismissCommand(character) { Tick = world.Tick }]);
@@ -1550,6 +1555,7 @@ public sealed partial class FiefdomSystem
             string killer = !death.Killer.IsNone && world.Characters.TryResolveNext(death.Killer, out int ks) && world.Characters.Cold(ks) is { } kc
                 ? $"{kc.Name} of faction {death.KillerFaction}" : death.KillerFaction >= 0 ? $"faction {death.KillerFaction}" : "no one";
             Log($"{r.Name} died: {death.Cause}, killed by {killer}");
+            NotifyLentMemberDied(world, cold.SquadId, id, r.Town);
             var state = TownOf(r.Town);
             state.Tell(now, $"{r.Name} died");
             if (death.KillerFaction >= 0 && death.KillerFaction != world.Player.Faction) state.Killings.Add(now);
