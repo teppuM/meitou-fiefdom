@@ -89,6 +89,12 @@ public sealed record PlanBeds(int Town, string Bed, int Count) : SettlerCommand;
 public sealed record PlanGuardBeds(int Town) : SettlerCommand;
 
 /// <summary>
+/// For testing: plans one piece of furniture of record <paramref name="Record"/> in every guardhouse of the town, <paramref name="Offset"/> from
+/// its middle (an armory chest, say), for the selection to build.
+/// </summary>
+public sealed record PlanGuardFurniture(int Town, string Record, Vector3 Offset) : SettlerCommand;
+
+/// <summary>
 /// For testing: the town's next visitors are due now (they come once the town is open to the public).
 /// </summary>
 public sealed record BringVisitors(int Town) : SettlerCommand;
@@ -286,15 +292,20 @@ public sealed partial class FiefdomSystem
             SetRaceBlocked c => c.Town,
             SetAttackOnSight a => a.Town,
             AppointSteward c => c.Town,
+            AppointCaptain c => c.Town,
+            SetUniform c => c.Town,
+            StockTownUniform c => c.Town,
             SettleMember c => c.Town,
             BringSettlers c => c.Town,
             PlanBeds c => c.Town,
             PlanGuardBeds c => c.Town,
+            PlanGuardFurniture c => c.Town,
             BringVisitors c => c.Town,
             LogMinds c => c.Town,
             TakePosts c => c.Town,
             PlanFurniture c => c.Town,
             FillTownStock c => c.Town,
+            FillTownShops c => c.Town,
             _ => -1,
         };
         if (world.Buildings.FindTown(number) is not { } town || !IsFiefdom(world, town) || KeyOf(town) is not { } key) return null;
@@ -330,6 +341,15 @@ public sealed partial class FiefdomSystem
             case AppointSteward appoint:
                 Appoint(world, town, state, appoint.Character, now);
                 break;
+            case AppointCaptain appoint:
+                AppointGuardCaptain(world, town, state, appoint.Character, now);
+                break;
+            case SetUniform uniform:
+                ApplySetUniform(world, town, state, uniform.From, now);
+                break;
+            case StockTownUniform stockUniform:
+                ApplyStockUniform(world, town, state, stockUniform.Where);
+                break;
             case SettleMember settle:
                 Settle(world, town, state, settle.Character);
                 break;
@@ -359,6 +379,13 @@ public sealed partial class FiefdomSystem
                 _construction.Inputs(world, [new Meitou.Simulation.Construction.PlaceBuildings(beds) { Tick = world.Tick }]);
                 Log($"{town.Name}: planned {beds.Count} beds in its guardhouses (testing)");
                 break;
+            case PlanGuardFurniture plan when _construction is not null && _data.Db.Find(plan.Record) is not null:
+                var pieces = new List<Meitou.Simulation.Construction.PlannedBuilding>();
+                foreach (var house in Guardhouses(world, town))
+                    pieces.Add(Plans.Make(plan.Record, house.Site.Position + plan.Offset, Quaternion.Identity, 0, house.Site.Id));
+                _construction.Inputs(world, [new Meitou.Simulation.Construction.PlaceBuildings(pieces) { Tick = world.Tick }]);
+                Log($"{town.Name}: planned {pieces.Count} {plan.Record} in its guardhouses (testing)");
+                break;
             case SetAttackOnSight attack:
                 Apply(world, town, state, attack);
                 break;
@@ -367,6 +394,9 @@ public sealed partial class FiefdomSystem
                 break;
             case FillTownStock fill:
                 FillStock(world, town, fill);
+                break;
+            case FillTownShops fill:
+                FillShops(world, town, fill);
                 break;
             case PlanBeds plan when _construction is not null && _data.Db.Find(plan.Bed) is not null:
                 var plans = new List<Meitou.Simulation.Construction.PlannedBuilding>();
@@ -401,6 +431,7 @@ public sealed partial class FiefdomSystem
         var table = world.Characters;
         if (!table.TryResolveNext(character, out int slot) || !table.Next[slot].Alive || table.Cold(slot) is not { IsPlayer: true, DiedTick: < 0 } cold)
             return;
+        if (SquadRegistry.IsAnimal(cold)) return;
         var at = table.Next[slot].Position;
         if (Vector2.Distance(new Vector2(at.X, at.Z), Centre(town)) > town.Radius) return;
 
@@ -449,6 +480,7 @@ public sealed partial class FiefdomSystem
         if (_player is null || !table.TryResolveNext(character, out int slot) || table.Cold(slot) is not { IsPlayer: true } cold) return;
         if (cold.LastingId.IsNone || !_residents.TryGetValue(cold.LastingId.Value, out var resident)) return;
 
+        if (IsGuard(cold.LastingId.Value)) HandInGuardUniform(world, cold, resident.Home, resident.Town);
         _player.Inputs(world, [new DismissCommand(character) { Tick = world.Tick }]);
         if (cold.IsPlayer) return;
 
@@ -596,6 +628,8 @@ public sealed partial class FiefdomSystem
         StepMerchants(world);
         StepRunners(world);
         StepMedics(world);
+        StepGuardPatrols(world);
+        StepGuardArmory(world);
         StepLife(world);
         if (world.Tick % (SettlerEvery * 30) == 0)
         {
@@ -1318,6 +1352,8 @@ public sealed partial class FiefdomSystem
                 string duty = cold.Ai?.Duty?.Task.Type.ToString() ?? "none";
                 bool patrol = AiSystem.WeighsGoal(world, slot, TaskType.PatrolTown);
                 Log($"minds:   {cold.Name}: role {role}, goal {goal}, duty {duty}, task {(CharacterTask)table.Next[slot].Task}, weighs patrol {patrol}");
+                if (cold.Inventory is { } worn)
+                    Log($"minds:     {cold.Name} wears: {string.Join(", ", worn.Items.Where(i => i.Section is { } sec && sec != Carried).Select(i => $"{i.Section} {i.Name}"))}; pack: {string.Join(", ", worn.Items.Where(i => i.Section == Carried).Select(i => $"{i.Name} x{i.Quantity}"))}");
             }
         }
     }
@@ -1418,6 +1454,11 @@ public sealed partial class FiefdomSystem
             int bonus = Math.Min(15, merchantCount * 5);
             score += bonus;
             reasons.Add($"+{bonus} active merchant{(merchantCount == 1 ? "" : "s")} ({merchantCount} shop{(merchantCount == 1 ? "" : "s")})");
+        }
+        if (HasOpenInn(world, town))
+        {
+            score += 5;
+            reasons.Add("+5 open guest inn");
         }
 
         int killed = state.Killings.Count(at => world.GameHours - at <= KillingMemory);

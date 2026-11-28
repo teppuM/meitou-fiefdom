@@ -53,6 +53,11 @@ public static class SettlerData
     public static IReadOnlyDictionary<string, RaceData> Races { get; private set; } = new Dictionary<string, RaceData>();
 
     /// <summary>
+    /// Every animal race (any RACE referenced by an ANIMAL_CHARACTER record), excluded from settler recruitment.
+    /// </summary>
+    public static IReadOnlySet<string> AnimalRaces { get; private set; } = new HashSet<string>(StringComparer.Ordinal);
+
+    /// <summary>
     /// Each race's group (the name of the first RACE_GROUP record listing it: the game's Human, Shek, Hive...), by RACE id; a race no group lists is
     /// not here.
     /// </summary>
@@ -88,6 +93,11 @@ public static class SettlerData
         var races = new Dictionary<string, RaceData>(StringComparer.Ordinal);
         foreach (var r in db.OfType(FcsRecordType.Race)) races[r.StringId] = RaceData.From(r, db);
         Races = races;
+        var animalRaces = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var a in db.OfType(FcsRecordType.AnimalCharacter))
+            foreach (var r in a.GetReferences("race"))
+                if (races.ContainsKey(r.TargetStringId)) animalRaces.Add(r.TargetStringId);
+        AnimalRaces = animalRaces;
         var groups = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var g in db.OfType(FcsRecordType.RaceGroup).OrderBy(g => g.StringId, StringComparer.Ordinal))
             foreach (var r in g.GetReferences("races"))
@@ -183,6 +193,7 @@ public static class SettlerData
             if (db.Find(link.Id) is not { Type: FcsRecordType.Character } c) return null;
 
             var own = RacesOf(db, record, t, c, races);
+            if (own.Any(AnimalRaces.Contains)) return null;
             raceIds.UnionWith(own);
             var clothing = c.GetReferences("clothing").Select(r => armour(r.TargetStringId)).OfType<ArmourData>().ToList();
             foreach (var kind in harms)

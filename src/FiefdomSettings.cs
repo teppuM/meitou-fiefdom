@@ -66,4 +66,10 @@ public sealed class FiefdomSettings
     /// </summary>
     [Setting("Hours between outside stock deliveries", Hint = "How often each active merchant shop trickles in a small batch of outside goods matching its category.", Min = 1, Max = 24, Step = 1)]
     public int ShopTrickleHours { get; set; } = 4;
+
+    /// <summary>
+    /// What each overnight visitor pays to sleep in a bed at a public guest building (inn), in cats.
+    /// </summary>
+    [Setting("Inn bed price per night (cats)", Hint = "What each visiting traveller pays you for a bed for the night in a public building marked Lives here: Guests. 0: free beds.", Min = 0, Max = 500, Step = 10)]
+    public int InnNightPrice { get; set; } = 100;
 }

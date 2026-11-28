@@ -1,9 +1,13 @@
+using Meitou.Data.Gameplay.Ai;
+using Meitou.Data.World;
 using Meitou.Simulation;
 using Meitou.Simulation.Ai;
 using Meitou.Simulation.Construction;
 using Meitou.Simulation.Factions;
-using Meitou.Data.World;
 using Meitou.Simulation.Items;
+using Meitou.Simulation.Locks;
+using Meitou.Simulation.Movement;
+using Meitou.Simulation.Player;
 using Meitou.Simulation.Population;
 
 namespace Fiefdom;
@@ -20,6 +24,12 @@ public sealed partial class FiefdomSystem
     /// How long, in game hours, visitors stay once in town.
     /// </summary>
     const double VisitHours = 8;
+
+    /// <summary>
+    /// The hours visitors take inn beds: from nightfall (<see cref="InnFrom"/>) to before dawn (<see cref="InnUntil"/>); a stay ends at 8 in the
+    /// morning.
+    /// </summary>
+    const double InnFrom = 18, InnUntil = 5;
 
     /// <summary>
     /// Floor on hours between visitor groups when multiple active merchants increase town draw.
@@ -206,8 +216,90 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
+    /// Complete, public buildings in <paramref name="town"/> marked <see cref="BuildingRule.Guests"/> that hold at least one complete bed,
+    /// with their free bed fixtures (ordered deterministically by building id then bed id).
+    /// </summary>
+    List<(BuildSite Building, List<Fixture> FreeBeds)> OpenInns(World world, PlayerTown town)
+    {
+        var inns = new List<(BuildSite Building, List<Fixture> FreeBeds)>();
+        foreach (var (id, rules) in _rules)
+        {
+            if ((rules & BuildingRule.Guests) == 0) continue;
+            if (world.Buildings.Find(id) is not { Complete: true, Destroyed: false, Ruined: false, Public: true } building) continue;
+            if (TownOf(world, building) != town.Number) continue;
+            var freeBeds = new List<Fixture>();
+            foreach (var site in world.Buildings.All)
+            {
+                if (site.Parent != id || !site.Complete || site.Destroyed) continue;
+                if (world.Fixtures.Find(site.Id + "@bed0") is { Kind: FixtureKind.Bed, Occupant.IsNone: true } bed) freeBeds.Add(bed);
+            }
+            if (freeBeds.Count > 0)
+            {
+                freeBeds.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Id, b.Id));
+                inns.Add((building, freeBeds));
+            }
+        }
+        return inns;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="town"/> has at least one complete, public guest building with a complete bed.
+    /// </summary>
+    bool HasOpenInn(World world, PlayerTown town)
+    {
+        foreach (var (id, rules) in _rules)
+        {
+            if ((rules & BuildingRule.Guests) == 0) continue;
+            if (world.Buildings.Find(id) is not { Complete: true, Destroyed: false, Ruined: false, Public: true } building) continue;
+            if (TownOf(world, building) == town.Number && BedsIn(world, id) > 0) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Checks a visiting group into an open inn for the night: living non-robot members rent free guest beds at
+    /// <see cref="FiefdomSettings.InnNightPrice"/> cats per bed (paid from the group's purse to the player's money), receive a
+    /// <see cref="TaskType.UseBed"/> order, and stay until morning.
+    /// </summary>
+    void VisitorsStayNight(World world, TownState state, SettlerGroup group, Squad squad, BuildSite inn, List<Fixture> freeBeds)
+    {
+        var table = world.Characters;
+        var sleepers = new List<CharacterId>();
+        foreach (var m in squad.Members)
+        {
+            if (!table.TryResolveNext(m, out int slot) || !table.Next[slot].Alive) continue;
+            if (table.Cold(slot) is not { Medical.Incapacitated: false } cold || IsRobot(cold)) continue;
+            sleepers.Add(m);
+        }
+
+        int price = Math.Max(0, FiefdomSettings.Current.InnNightPrice);
+        int affordable = price > 0 ? (int)Math.Min(sleepers.Count, squad.Money / price) : sleepers.Count;
+        int count = Math.Min(affordable, freeBeds.Count);
+        if (count <= 0) return;
+
+        long paid = (long)count * price;
+        if (paid > 0)
+        {
+            squad.Money -= paid;
+            world.Player.Money += paid;
+        }
+        for (int i = 0; i < count; i++) world.GiveOrder(sleepers[i], TaskType.UseBed, site: freeBeds[i].Id);
+
+        double now = world.GameHours;
+        double morning = Math.Floor(now / 24.0) * 24.0 + 8.0;
+        if (now >= morning) morning += 24.0;   // checked in in the evening: the next morning; after midnight: this morning
+        double baseLeave = double.IsNaN(group.LeaveAt) ? group.ArrivedAt + VisitHours : group.LeaveAt;
+        group.LeaveAt = Math.Max(baseLeave, morning);
+
+        string name = _data.Db.Find(group.Template)?.Name ?? "travellers";
+        string cost = paid > 0 ? $"{paid} cats" : "free";
+        state.Tell(now, $"visitors ({name}) stayed the night at the {inn.Name} ({count} bed{(count > 1 ? "s" : "")}, {cost})");
+        Log($"group {group.Serial}: {count} visitor(s) rented beds at {inn.Name} ({inn.Id}) for {paid} cats; leaving at {group.LeaveAt:0.0}h");
+    }
+
+    /// <summary>
     /// Moves one visiting group on: on its way, walks its leader in once it is in the world; in town, it runs the visitors' package until its
-    /// stay is over, then gets its own package back and goes on.
+    /// stay is over, shops, optionally rents beds for the night in a public guest building, then gets its own package back and goes on.
     /// </summary>
     void StepVisit(World world, SettlerGroup group)
     {
@@ -238,6 +330,7 @@ public sealed partial class FiefdomSystem
 
             group.Stage = GroupStage.Waiting;
             group.ArrivedAt = now;
+            group.LeaveAt = now + VisitHours;
             group.Walks = 0;
             _lastDistance.Remove(group.Serial);
             foreach (var id in squad.Members)
@@ -251,33 +344,74 @@ public sealed partial class FiefdomSystem
             _dirty = true;
             return;
         }
-        if (now - group.ArrivedAt > VisitHours)
+        double leaveAt = double.IsNaN(group.LeaveAt) ? group.ArrivedAt + VisitHours : group.LeaveAt;
+        if (now > leaveAt)
         {
             EndVisit(world, group, state, "finished their visit and went on");
             return;
         }
-        if (squad is null || group.Shopped) return;
-        if (ShopBuilding(world, town) is { } shop)
+        if (squad is null) return;
+        if (!group.Shopped)
         {
-            if (!Arrived(world, town, group, squad, new System.Numerics.Vector2(shop.Position.X, shop.Position.Z), 80)) return;
+            if (ShopBuilding(world, town) is { } shop)
+            {
+                if (!Arrived(world, town, group, squad, new System.Numerics.Vector2(shop.Position.X, shop.Position.Z), 80)) return;
+                foreach (var id in squad.Members)
+                    if (world.Characters.TryResolveNext(id, out int slot)) StopWalk(world, slot);
+                VisitorsBuy(world, town, state, group, squad);
+            }
+            group.Shopped = true;
+            _dirty = true;
+            return;
+        }
+        if (!group.StayedNight)
+        {
+            // Visitors take beds for the night only: by day a group whose visit ends before nightfall goes on as usual, and one still in town
+            // at nightfall goes to the inn then.
+            double hour = now - Math.Floor(now / 24.0) * 24.0;
+            bool night = hour >= InnFrom || hour < InnUntil;
+            if (!night && leaveAt > Math.Floor(now / 24.0) * 24.0 + InnFrom && HasOpenInn(world, town)) return;
+            List<(BuildSite Building, List<Fixture> FreeBeds)> inns = night ? OpenInns(world, town) : [];
+            if (inns.Count == 0)
+            {
+                group.StayedNight = true;
+                _dirty = true;
+                return;
+            }
+            var chosen = inns[0];
+            if (!Arrived(world, town, group, squad, new System.Numerics.Vector2(chosen.Building.Position.X, chosen.Building.Position.Z), 80)) return;
             foreach (var id in squad.Members)
                 if (world.Characters.TryResolveNext(id, out int slot)) StopWalk(world, slot);
-            VisitorsBuy(world, town, state, group, squad);
+            VisitorsStayNight(world, state, group, squad, chosen.Building, chosen.FreeBeds);
+            group.StayedNight = true;
+            _dirty = true;
         }
-        group.Shopped = true;
-        _dirty = true;
     }
 
     /// <summary>
-    /// Ends a visit: the group gets its own package back (when it was in the world) and is given back to the population.
+    /// Ends a visit: wakes any sleeping visitors, gives the group its own package back (when it was in the world) and gives it back to the population.
     /// </summary>
     void EndVisit(World world, SettlerGroup group, TownState state, string reason)
     {
-        if (PlatoonOf(world, group) is { State: PlatoonState.Loaded } p && world.Squads.Find(p.SquadId) is { } squad && _ai is not null
-            && group.Package.Length > 0 && _data.Db.Find(group.Package) is not null)
+        if (PlatoonOf(world, group) is { State: PlatoonState.Loaded } p && world.Squads.Find(p.SquadId) is { } squad)
         {
-            _ai.Inputs(world, [new ChangeAi(squad.Id, group.Package) { Tick = world.Tick }]);
-            Log($"group {group.Serial}: back on its own package {group.Package}, purse {squad.Money}");
+            // The game's stop command acts on the player's own characters only, so a visitor's inn order is dropped here and one in bed gets up.
+            var table = world.Characters;
+            foreach (var id in squad.Members)
+            {
+                if (!table.TryResolveNext(id, out int slot) || table.Cold(slot) is not { } cold) continue;
+                bool inBed = table.Next[slot].Task == (byte)CharacterTask.Sleep || cold.InSomething == HeldState.Bed;
+                if (!inBed && !PlayerOrders.Holds(world, slot)) continue;
+                cold.OrderQueue.Clear();
+                if (cold.InSomething == HeldState.Bed) world.Fixtures.GetOutOfBed(world, id);
+                TaskStart.End(world, slot, TaskEnd.Stopped);
+            }
+
+            if (_ai is not null && group.Package.Length > 0 && _data.Db.Find(group.Package) is not null)
+            {
+                _ai.Inputs(world, [new ChangeAi(squad.Id, group.Package) { Tick = world.Tick }]);
+                Log($"group {group.Serial}: back on its own package {group.Package}, purse {squad.Money}");
+            }
         }
         Release(world, group, state, reason);
         state.NextVisit = double.NaN;

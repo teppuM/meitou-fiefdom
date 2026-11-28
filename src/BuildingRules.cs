@@ -31,6 +31,11 @@ public enum BuildingRule : byte
     /// The guards living here watch the gates; without it they patrol the town.
     /// </summary>
     GateDuty = 8,
+
+    /// <summary>
+    /// Travelling visitors may rent beds here for the night when the building is open to the public.
+    /// </summary>
+    Guests = 16,
 }
 
 /// <summary>

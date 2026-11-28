@@ -28,7 +28,7 @@ public sealed class FiefdomMod : IMod
         string settlers = SettlerData.Load(context.Data, context.Log);
         string catalog = ShopCatalog.Load(context.Data, context.Log);
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.MerchantRow, "Keeping a shop counter");
-        context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.RunnerRow, "Carrying meals");
+        context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.RunnerRow, "Porter");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.KitRow, "Fetching a first aid kit");
         context.AddSystem(FiefdomSystem.ModId, FiefdomSystem.Create, SystemAnchor.End);
         context.AddUi(new FiefdomUi());
@@ -45,6 +45,15 @@ public sealed class FiefdomMod : IMod
         context.AddDebugCommand("Fiefdom: set relations with a faction (testing)", RelationNow, hasField: true);
         context.AddDebugCommand("Fiefdom: settle selected character in town (testing)", SettleNow);
         context.AddDebugCommand("Fiefdom: reclaim first settled resident (testing)", ReclaimNow);
+        context.AddDebugCommand("Fiefdom: make the selected character guard captain (testing)", CaptainNow);
+        context.AddDebugCommand("Fiefdom: plan furniture in each guardhouse (testing)", GuardFurnitureNow, hasField: true);
+        context.AddDebugCommand("Fiefdom: put first aid kits in town shops (testing)", ShopKitsNow, hasField: true);
+        context.AddDebugCommand("Fiefdom: make the selected character's outfit the guard uniform (testing)", UniformNow);
+        context.AddDebugCommand("Fiefdom: set the game speed, up to 20 (testing)", SpeedNow, hasField: true);
+        context.AddDebugCommand("Fiefdom: put the guard uniform in town stock (testing)", c => StockUniform(c, StockUniformWhere.TownStock));
+        context.AddDebugCommand("Fiefdom: put the guard uniform in guardhouse armories (testing)", c => StockUniform(c, StockUniformWhere.Armories));
+        context.AddDebugCommand("Fiefdom: put the guard uniform in town shops (testing)", c => StockUniform(c, StockUniformWhere.Shops));
+        context.AddDebugCommand("Fiefdom: take the first guard off the guards (testing)", GuardOffNow);
         context.Log($"{FiefdomSystem.RuleRecords.Count} buildings can take rules, {FiefdomSystem.StorageRecords.Count} are storage; {settlers}");
     }
 
@@ -67,6 +76,83 @@ public sealed class FiefdomMod : IMod
         if (context.Selected.Count == 0) return "Select one of your characters first.";
         foreach (int town in FiefdomSystem.View.Towns) context.Enqueue(new AppointSteward(town, context.Selected[0]) { Tick = context.Tick });
         return "Appointed, if they stand in a Fiefdom town.";
+    }
+
+    /// <summary>
+    /// The F10 row for testing: takes the first listed guard of the first Fiefdom town off the guards, as the Work tab's Take off button does
+    /// (they move to a home with a free bed and hand in the guard uniform).
+    /// </summary>
+    static string GuardOffNow(DebugCommandContext context)
+    {
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+            foreach (var line in town.Lines)
+                if (line.Kind == PostKind.Guard && line.Holders.Count > 0)
+                {
+                    var guard = line.Holders[0];
+                    context.Enqueue(new ReleaseGuard(guard.Id) { Tick = context.Tick });
+                    return $"Taking {guard.Name} off the guards of {line.Name}.";
+                }
+        return "No town has a guard to take off.";
+    }
+
+    /// <summary>
+    /// The F10 row for testing: makes the selected character the guard captain of the Fiefdom town they stand in.
+    /// </summary>
+    static string CaptainNow(DebugCommandContext context)
+    {
+        if (context.Selected.Count == 0) return "Select one of your characters first.";
+        foreach (int town in FiefdomSystem.View.Towns) context.Enqueue(new AppointCaptain(town, context.Selected[0]) { Tick = context.Tick });
+        return "Appointed guard captain, if they stand in a Fiefdom town.";
+    }
+
+    /// <summary>
+    /// The F10 row for testing: plans one piece of furniture in every guardhouse of every Fiefdom town; the field is "record x z", the record and
+    /// its offset from the guardhouse's middle (default a General Storage Chest 30 toward the back), for the selection to build.
+    /// </summary>
+    static string GuardFurnitureNow(DebugCommandContext context)
+    {
+        var parts = (context.Field ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        string record = parts.Length > 0 ? parts[0] : "1459-gamedata.base";
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        float x = parts.Length > 1 && float.TryParse(parts[1], inv, out float a) ? a : 0;
+        float z = parts.Length > 2 && float.TryParse(parts[2], inv, out float b) ? b : 30;
+        foreach (int town in FiefdomSystem.View.Towns)
+            context.Enqueue(new PlanGuardFurniture(town, record, new System.Numerics.Vector3(x, 0, z)) { Tick = context.Tick });
+        return $"Planned {record} in every guardhouse at {x} {z}; build it with your selection.";
+    }
+
+    /// <summary>
+    /// The F10 row for testing: the selected character's armour and weapon become the uniform of the Fiefdom town they stand in.
+    /// </summary>
+    static string UniformNow(DebugCommandContext context)
+    {
+        if (context.Selected.Count == 0) return "Select one of your characters first.";
+        foreach (int town in FiefdomSystem.View.Towns) context.Enqueue(new SetUniform(town, context.Selected[0]) { Tick = context.Tick });
+        return "Their outfit is the guard uniform, if they stand in a Fiefdom town.";
+    }
+
+    /// <summary>
+    /// The F10 row for testing: runs the game at the typed speed (the speed buttons stop at 5; this goes to the game's own top of 20), so a
+    /// test can cover game days in minutes. 0 pauses.
+    /// </summary>
+    static string SpeedNow(DebugCommandContext context)
+    {
+        double speed = double.TryParse(context.Field, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture,
+            out double v) ? v : 20;
+        // The mods' speed call is newer than the oldest game the mod supports, so it is looked up by name.
+        var ui = FiefdomSystem.Context?.GetType().GetProperty("Interface")?.GetValue(FiefdomSystem.Context);
+        if (ui?.GetType().GetMethod("SetSpeed", [typeof(double)]) is not { } set) return "This version of the game has no speed call for mods.";
+        return set.Invoke(ui, [speed]) is true ? $"Game speed {speed}." : $"The game refused speed {speed}.";
+    }
+
+    /// <summary>
+    /// The F10 rows for testing: one of each guard uniform piece into every Fiefdom town's first town-stock box, every guardhouse's first
+    /// armory box, or every active town shop.
+    /// </summary>
+    static string StockUniform(DebugCommandContext context, StockUniformWhere where)
+    {
+        foreach (int town in FiefdomSystem.View.Towns) context.Enqueue(new StockTownUniform(town, where) { Tick = context.Tick });
+        return $"Put one of each uniform piece in {where}.";
     }
 
     static string SettleNow(DebugCommandContext context)
@@ -124,6 +210,16 @@ public sealed class FiefdomMod : IMod
         int count = int.TryParse(context.Field, out int n) ? n : 10;
         foreach (int town in FiefdomSystem.View.Towns) context.Enqueue(new FillTownStock(town, "42334-changes_otto.mod", count) { Tick = context.Tick });
         return $"Put up to {count} Dried Meat in town stock.";
+    }
+
+    /// <summary>
+    /// The F10 row for testing: puts Basic First Aid Kits (the field: how many, default 3) in every active merchant shop's stock.
+    /// </summary>
+    static string ShopKitsNow(DebugCommandContext context)
+    {
+        int count = int.TryParse(context.Field, out int n) ? n : 3;
+        foreach (int town in FiefdomSystem.View.Towns) context.Enqueue(new FillTownShops(town, "209-gamedata.base", count) { Tick = context.Tick });
+        return $"Put up to {count} Basic First Aid Kits in every town shop.";
     }
 
     /// <summary>
@@ -187,10 +283,12 @@ public sealed class FiefdomMod : IMod
         var rules = new HashSet<string>(StringComparer.Ordinal);
         var storage = new HashSet<string>(StringComparer.Ordinal);
         var counters = new HashSet<string>(StringComparer.Ordinal);
+        var gates = new HashSet<string>(StringComparer.Ordinal);
         foreach (var record in db.OfType(FcsRecordType.Building))
         {
             var build = BuildingBuildData.From(record);
             if (CanTakeRules(build)) rules.Add(build.Id);
+            if (build.LinkType == 3) gates.Add(build.Id);
             if (MachineData.From(db, record) is { } machine)
             {
                 if (machine.IsStorage) storage.Add(build.Id);
@@ -200,6 +298,7 @@ public sealed class FiefdomMod : IMod
         FiefdomSystem.RuleRecords = rules;
         FiefdomSystem.StorageRecords = storage;
         FiefdomSystem.CounterRecords = counters;
+        FiefdomSystem.GateRecords = gates;
     }
 
     /// <summary>

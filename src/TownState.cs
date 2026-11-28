@@ -73,6 +73,16 @@ public sealed class TownState
     public ulong Steward { get; set; }
 
     /// <summary>
+    /// The guard captain's lasting id (0: none).
+    /// </summary>
+    public ulong Captain { get; set; }
+
+    /// <summary>
+    /// The guard uniform, one "slot|record" entry per piece (an equipment section, or "weapon"), in order; empty: guards wear their own.
+    /// </summary>
+    public List<string> Uniform { get; } = [];
+
+    /// <summary>
     /// The game hour the next group is due (NaN: not worked out yet).
     /// </summary>
     public double NextArrival { get; set; } = double.NaN;
@@ -150,11 +160,14 @@ public sealed class TownState
             w.Write(at);
         }
         w.Write(NextVisit);
+        w.Write(Captain);
+        w.Write(Uniform.Count);
+        foreach (string entry in Uniform) w.Write(entry);
     }
 
     /// <summary>
     /// Reads what <see cref="Write"/> wrote, in the save data's format <paramref name="version"/> (format 2 had no hungry leavings, formats before
-    /// 7 no policies, before 8 no visits).
+    /// 7 no policies, before 8 no visits, before 15 no guard captain, before 16 no uniform).
     /// </summary>
     public static TownState Read(BinaryReader r, int version)
     {
@@ -176,6 +189,9 @@ public sealed class TownState
             for (int n = r.ReadInt32(); n > 0; n--) town.Seen[r.ReadString()] = r.ReadDouble();
         }
         if (version >= 8) town.NextVisit = r.ReadDouble();
+        if (version >= 15) town.Captain = r.ReadUInt64();
+        if (version >= 16)
+            for (int n = r.ReadInt32(); n > 0; n--) town.Uniform.Add(r.ReadString());
         return town;
     }
 
@@ -191,6 +207,8 @@ public sealed class TownState
         h.Add(AllowHarmed ? 1 : 0);
         foreach (string race in BlockedRaces) h.Add(Meitou.Simulation.Rng.StableHash(race));
         h.Add((long)Steward);
+        h.Add((long)Captain + 11);
+        foreach (string entry in Uniform) h.Add(Meitou.Simulation.Rng.StableHash(entry));
         if (!double.IsNaN(NextArrival)) h.Add((long)(NextArrival * 1000));
         if (!double.IsNaN(NextVisit)) h.Add((long)(NextVisit * 1000) + 7);
         h.Add(News.Count);
@@ -277,6 +295,16 @@ public sealed class SettlerGroup
     public bool Shopped { get; set; }
 
     /// <summary>
+    /// Whether a visiting group has checked into a public guest building (inn) for the night.
+    /// </summary>
+    public bool StayedNight { get; set; }
+
+    /// <summary>
+    /// When a visiting group's stay ends in game hours (NaN: default <c>ArrivedAt + VisitHours</c>).
+    /// </summary>
+    public double LeaveAt { get; set; } = double.NaN;
+
+    /// <summary>
     /// The tag its platoon carries.
     /// </summary>
     public string Tag => $"{FiefdomSystem.ModId}:group:{Serial}";
@@ -297,6 +325,8 @@ public sealed class SettlerGroup
         w.Write(Visiting);
         w.Write(Package);
         w.Write(Shopped);
+        w.Write(StayedNight);
+        w.Write(LeaveAt);
     }
 
     /// <summary>
@@ -314,10 +344,12 @@ public sealed class SettlerGroup
         bool visiting = version >= 8 && r.ReadBoolean();
         string package = version >= 8 ? r.ReadString() : "";
         bool shopped = version >= 9 && r.ReadBoolean();
+        bool stayedNight = version >= 14 && r.ReadBoolean();
+        double leaveAt = version >= 14 ? r.ReadDouble() : double.NaN;
         return new SettlerGroup
         {
             Serial = serial, Town = town, Template = template, Since = since, Stage = stage, ArrivedAt = arrived, Accepted = accepted, Walks = walks,
-            Visiting = visiting, Package = package, Shopped = shopped,
+            Visiting = visiting, Package = package, Shopped = shopped, StayedNight = stayedNight, LeaveAt = leaveAt,
         };
     }
 }

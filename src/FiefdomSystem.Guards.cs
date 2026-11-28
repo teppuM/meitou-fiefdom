@@ -1,7 +1,14 @@
+using System.Numerics;
+using Meitou.Data.Gameplay.Ai;
 using Meitou.Simulation;
 using Meitou.Simulation.Ai;
 using Meitou.Simulation.Construction;
 using Meitou.Simulation.Factions;
+using Meitou.Simulation.Items;
+using Meitou.Simulation.Locks;
+using Meitou.Simulation.Movement;
+using Meitou.Simulation.Player;
+using Meitou.Simulation.Population;
 
 namespace Fiefdom;
 
@@ -18,6 +25,9 @@ public enum Living : byte
 
     /// <summary>The town's guards, one per bed.</summary>
     Guards,
+
+    /// <summary>Travelling visitors staying the night in an open public building.</summary>
+    Guests,
 }
 
 /// <summary>
@@ -35,6 +45,11 @@ public sealed record SetDuty(string Site, bool Gate) : SettlerCommand;
 /// Sends one guard back to live as a resident (in a home with a free bed).
 /// </summary>
 public sealed record ReleaseGuard(CharacterId Character) : SettlerCommand;
+
+/// <summary>
+/// Appoints <paramref name="Character"/> as the guard captain of <paramref name="Town"/> (or clears the captain when <see cref="CharacterId.None"/>).
+/// </summary>
+public sealed record AppointCaptain(int Town, CharacterId Character) : SettlerCommand;
 
 /// <summary>
 /// One guardhouse of a town: its building, its beds, its duty and the guard squad living there.
@@ -95,16 +110,17 @@ public sealed partial class FiefdomSystem
             world.Post($"Guards still live in the {site.Name}: take them off in the Fiefdom window's Work tab first.");
             return;
         }
-        if (command.Living == Living.Guards && !guards && HomeSquadOf(world, site.Id) is { } home && LivingIn(world, home) > 0)
+        if (command.Living != Living.Residents && HomeSquadOf(world, site.Id) is { } home && LivingIn(world, home) > 0)
         {
-            world.Post($"Residents still live in the {site.Name}: it can house guards once they have moved out.");
+            world.Post($"Residents still live in the {site.Name}: it can change once they have moved out.");
             return;
         }
 
-        rules &= ~(BuildingRule.Residents | BuildingRule.Guards);
+        rules &= ~(BuildingRule.Residents | BuildingRule.Guards | BuildingRule.Guests);
         if (command.Living == Living.Residents) rules |= BuildingRule.Residents;
         if (command.Living == Living.Guards) rules |= BuildingRule.Guards;
         else rules &= ~BuildingRule.GateDuty;
+        if (command.Living == Living.Guests) rules |= BuildingRule.Guests;
         if (rules == BuildingRule.None) _rules.Remove(site.Id);
         else _rules[site.Id] = rules;
         _dirty = true;
@@ -326,7 +342,10 @@ public sealed partial class FiefdomSystem
                 : $"{r.Name} has no free bed in a home to go back to: build a bed in a building residents live in.");
             return;
         }
+        string guardhouse = r.Home;
         if (!MoveTo(world, c, homeSquad)) return;
+        if (world.Characters.TryResolveNext(c, out int moved) && world.Characters.Cold(moved) is { } mover)
+            HandInGuardUniform(world, mover, guardhouse, r.Town);
         _residents[id] = r with { Home = home.Site.Id };
         _pay.Remove(id);
         TownOf(r.Town).Tell(world.GameHours, $"{r.Name} left the guards and lives in the {home.Site.Name}");
@@ -388,6 +407,133 @@ public sealed partial class FiefdomSystem
             {
                 TownOf(r.Town).Tell(world.GameHours, $"guard {r.Name} went unpaid ({pay.Unpaid} day{(pay.Unpaid > 1 ? "s" : "")}); three and they leave");
                 Log($"{r.Name}: guard unpaid ({pay.Unpaid} day(s)), player has {world.Player.Money}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Each patrol guard's next waypoint index in the town's building loop, by lasting id (not saved).
+    /// </summary>
+    readonly Dictionary<ulong, int> _patrolStep = [];
+
+    /// <summary>
+    /// Appoints or clears a town's guard captain. Any living player-faction character standing in the town may be appointed.
+    /// </summary>
+    void AppointGuardCaptain(World world, PlayerTown town, TownState state, CharacterId character, double now)
+    {
+        if (character.IsNone)
+        {
+            if (state.Captain != 0)
+            {
+                state.Captain = 0;
+                state.Tell(now, "the town has no guard captain");
+                Log($"{town.Name}: guard captain cleared");
+                _dirty = true;
+            }
+            return;
+        }
+        var table = world.Characters;
+        if (!table.TryResolveNext(character, out int slot) || !table.Next[slot].Alive
+            || table.Cold(slot) is not { IsPlayer: true, Medical.Dead: false, LastingId.IsNone: false } cold) return;
+        if (SquadRegistry.IsAnimal(cold)) return;
+        if (!InTown(table.Next[slot].Position, town)) return;
+        state.Captain = cold.LastingId.Value;
+        state.Tell(now, $"{cold.Name} became guard captain");
+        Log($"{town.Name}: {cold.Name} appointed guard captain");
+        _dirty = true;
+    }
+
+    /// <summary>
+    /// Every five seconds: drives building-based patrol rounds and shift schedules for patrol guardhouses (turrets stay dedicated Work posts).
+    /// On-shift guards walk a loop across all complete buildings and gates in town; off-shift guards return to their guardhouse and sleep in a
+    /// free bed. Skips towns currently in an active raid muster.
+    /// </summary>
+    void StepGuardPatrols(World world)
+    {
+        if (world.Tick % 150 != 0) return;
+        var table = world.Characters;
+        bool isDay = OnShift(Shift.Day, world.GameHours);
+
+        foreach (var (town, state) in LiveTowns(world))
+        {
+            if (_mustered.ContainsKey(state.Key)) continue;
+            var houses = Guardhouses(world, town);
+            if (houses.Count == 0) continue;
+
+            // Collect patrol waypoints across all complete buildings and gates in town, sorted deterministically by building id.
+            var waypoints = new List<(string Id, Vector3 Pos)>();
+            foreach (var site in world.Buildings.All)
+            {
+                if (!site.Complete || site.Destroyed || site.Ruined || site.Owner != world.Player.Faction) continue;
+                if (!RuleRecords.Contains(site.Record) && !GateRecords.Contains(site.Record)) continue;
+                if (TownOf(world, site) != town.Number) continue;
+                waypoints.Add((site.Id, site.Position));
+            }
+            waypoints.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Id, b.Id));
+
+            foreach (var house in houses)
+            {
+                if (house.Gate || house.Squad is not { } squad) continue;
+                var hours = HoursOf(state.Key, GuardLine + house.Site.Id);
+
+                var freeBeds = new List<Fixture>();
+                if (hours != Hours.DayAndNight)
+                {
+                    foreach (var site in world.Buildings.All)
+                    {
+                        if (site.Parent != house.Site.Id || !site.Complete || site.Destroyed) continue;
+                        if (world.Fixtures.Find(site.Id + "@bed0") is { Kind: FixtureKind.Bed, Occupant.IsNone: true } bed) freeBeds.Add(bed);
+                    }
+                    freeBeds.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Id, b.Id));
+                }
+                int bedCursor = 0;
+
+                for (int idx = 0; idx < squad.Members.Count; idx++)
+                {
+                    var m = squad.Members[idx];
+                    if (!table.TryResolveNext(m, out int slot) || !table.Next[slot].Alive) continue;
+                    if (table.Cold(slot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, LastingId.IsNone: false } cold) continue;
+                    ulong id = cold.LastingId.Value;
+                    if (cold.InCombat || _treating.ContainsKey(id) || _kitTrips.ContainsKey(id) || _hunts.ContainsKey(m)) continue;
+                    if (_pay.TryGetValue(id, out var pay) && pay.Unpaid > 0) continue;
+
+                    bool onShift = hours switch
+                    {
+                        Hours.Day => isDay,
+                        Hours.Night => !isDay,
+                        Hours.TwoShifts => (idx % 2 == 0) == isDay,
+                        _ => true,
+                    };
+
+                    byte task = table.Next[slot].Task;
+                    if (!onShift)
+                    {
+                        if (task == (byte)CharacterTask.Sleep || PlayerOrders.Holds(world, slot)) continue;
+                        if (!IsRobot(cold) && bedCursor < freeBeds.Count)
+                        {
+                            world.GiveOrder(m, TaskType.UseBed, site: freeBeds[bedCursor++].Id);
+                        }
+                        else if (Vector2.Distance(new(table.Next[slot].Position.X, table.Next[slot].Position.Z),
+                                     new(house.Site.Position.X, house.Site.Position.Z)) > 80)
+                        {
+                            world.GiveOrder(m, TaskType.MoveCusOrdered, point: house.Site.Position);
+                        }
+                        continue;
+                    }
+
+                    // On shift: wake a guard sleeping on the off-shift bed order, or advance along the town's building loop when idle. A guard
+                    // asleep of their own accord (tired or wounded, the game's own rule for the player's faction) is left to sleep.
+                    if (waypoints.Count == 0) continue;
+                    if (task == (byte)CharacterTask.GoTo) continue;
+                    bool held = PlayerOrders.Holds(world, slot);
+                    if (task == (byte)CharacterTask.Sleep ? !held : held) continue;
+
+                    int step = _patrolStep.TryGetValue(id, out int prev)
+                        ? (prev + 1) % waypoints.Count
+                        : (int)(id % (ulong)waypoints.Count);
+                    _patrolStep[id] = step;
+                    world.GiveOrder(m, TaskType.MoveCusOrdered, point: waypoints[step].Pos);
+                }
             }
         }
     }

@@ -177,18 +177,27 @@ sealed class FiefdomUi : IUiExtension
         if (building.Record is not { } record || !FiefdomSystem.RuleRecords.Contains(record)) return [];
 
         var rules = view.Rules.GetValueOrDefault(site);
-        bool home = (rules & BuildingRule.Residents) != 0, guards = (rules & BuildingRule.Guards) != 0, stock = (rules & BuildingRule.TownStock) != 0;
-        var living = guards ? Living.Guards : home ? Living.Residents : Living.Nobody;
-        var next = (Living)(((int)living + 1) % 3);
+        bool home = (rules & BuildingRule.Residents) != 0, guards = (rules & BuildingRule.Guards) != 0,
+            guests = (rules & BuildingRule.Guests) != 0, stock = (rules & BuildingRule.TownStock) != 0;
+        var living = guests ? Living.Guests : guards ? Living.Guards : home ? Living.Residents : Living.Nobody;
+        var next = (Living)(((int)living + 1) % 4);
         string tip = living switch
         {
             Living.Residents => "Settlers move in here, one per bed. Press to make it a guardhouse instead (once nobody lives here).",
-            Living.Guards => "The town's guards live here, one per bed: choose who in the Fiefdom window's Work tab. Press to house nobody (once the guards are off).",
+            Living.Guards => "The town's guards live here, one per bed: choose who in the Fiefdom window's Work tab. Press to make it a guest inn (once the guards are off).",
+            Living.Guests => "Visiting travellers rent beds here for the night when the building is open to the public. Press to house nobody.",
             _ => "Nobody the town places lives here. Press to let settlers move in, one per bed.",
+        };
+        string livingLabel = living switch
+        {
+            Living.Residents => "Residents",
+            Living.Guards => "Guards",
+            Living.Guests => "Guests",
+            _ => "Nobody",
         };
         return
         [
-            new UiBuildingAction($"Lives here: {(living == Living.Guards ? "Guards" : living == Living.Residents ? "Residents" : "Nobody")}", tip,
+            new UiBuildingAction($"Lives here: {livingLabel}", tip,
                 () => context.Enqueue(new SetLiving(site, next) { Tick = context.Tick })),
             new UiBuildingAction(stock ? "Boxes inside: All town stock" : "Boxes inside: As marked",
                 stock ? "Every storage box inside is town stock, whatever its own mark. Press to go by each box's own mark."
@@ -265,9 +274,19 @@ sealed class FiefdomUi : IUiExtension
             if (!view.Residents.ContainsKey(id) && !target.Animal)
                 rows.Add(new UiMenuVerb("Settle in town", () => Send(new SettleMember(town, id) { Tick = 0 })));
             bool steward = view.Details.TryGetValue(town, out var detail) && detail.StewardId == id;
-            rows.Add(steward
-                ? new UiMenuVerb("Stop being steward", () => Send(new AppointSteward(town, CharacterId.None) { Tick = 0 }))
-                : new UiMenuVerb("Make town steward", () => Send(new AppointSteward(town, id) { Tick = 0 })));
+            if (steward)
+                rows.Add(new UiMenuVerb("Stop being steward", () => Send(new AppointSteward(town, CharacterId.None) { Tick = 0 })));
+            else if (!target.Animal)
+                rows.Add(new UiMenuVerb("Make town steward", () => Send(new AppointSteward(town, id) { Tick = 0 })));
+            bool captain = detail is not null && detail.CaptainId == id;
+            if (captain)
+                rows.Add(new UiMenuVerb("Stop being guard captain", () => Send(new AppointCaptain(town, CharacterId.None) { Tick = 0 })));
+            else if (!target.Animal)
+                rows.Add(new UiMenuVerb("Make guard captain", () => Send(new AppointCaptain(town, id) { Tick = 0 })));
+            if (!target.Animal)
+                rows.Add(new UiMenuVerb("Make their outfit the guard uniform", () => Send(new SetUniform(town, id) { Tick = 0 })));
+            if (detail is { Uniform.Length: > 0 })
+                rows.Add(new UiMenuVerb("Stop the guard uniform", () => Send(new SetUniform(town, CharacterId.None) { Tick = 0 })));
             break;
         }
         return rows;
@@ -759,20 +778,31 @@ sealed class FiefdomUi : IUiExtension
         if (guards)
         {
             sheet.Buttons(("people-duty-0", "Patrol the town", "set-duty:0", !line.Gate, true), ("people-duty-1", "Watch the gates", "set-duty:1", line.Gate, true));
+            if (!line.Gate)
+            {
+                Hours[] all = [Hours.DayAndNight, Hours.Day, Hours.Night, Hours.TwoShifts];
+                sheet.Buttons([.. all.Select(h => ($"people-hours-{(int)h}", HoursName(h), $"set-hours:{(int)h}", line.Hours == h, true))]);
+            }
             sheet.Line("people-duty-how", line.Gate
                 ? "One mans a gate, the rest stand guard; they fight in town and heal each other."
-                : "They patrol, man turrets, fight in town and heal each other; bed at night.", note: true);
+                : "They patrol between the town's buildings on their shift, fight in town and heal each other; off-shift guards rest in their beds.", note: true);
+            sheet.Line("people-captain", $"Guard captain: {town.Captain} (right-click a character in town to appoint; musters all guards on raids).", note: true);
+            sheet.Line("people-uniform", town.Uniform.Length == 0
+                ? "Uniform: none, guards wear their own (right-click a character in town: Make their outfit the guard uniform)."
+                : $"Uniform: {town.Uniform}.", note: true);
+            sheet.Line("people-armory", "Guards change into it at a storage box inside this guardhouse (its armory); porters restock it from town stock, and guards buy missing pieces at town shops.", note: true);
             sheet.Line("people-orders", "Guards are not yours to command: like residents, they keep to their duty on their own.", note: true);
         }
         else
         {
-            sheet.Line("people-runners-how", "Day and night they bring town food to anyone at work or on guard getting hungry.", note: true);
+            sheet.Line("people-runners-how", "Day and night they bring town food to hungry townspeople and tidy loose ground items into town stock.", note: true);
             sheet.Line("people-runners-wage", $"Paid two shifts a day ({FiefdomSettings.Current.WagePerShift * 2} cats). One for every five people at work or on guard.", note: true);
         }
         for (int j = 0; j < line.Holders.Count; j++)
         {
             var h = line.Holders[j];
-            sheet.Cells(($"people-name-{j}", $"{h.Name}{(h.Unpaid ? " (unpaid)" : "")}", null, 6.4f, false),
+            string shift = guards && line.Hours == Hours.TwoShifts ? (h.Shift == Shift.Day ? ", day shift" : ", night shift") : "";
+            sheet.Cells(($"people-name-{j}", $"{h.Name}{shift}{(h.Unpaid ? " (unpaid)" : "")}", null, 6.4f, false),
                 ($"people-off-{j}", "Take off", guards ? $"guard-off:{j}" : $"take-off:{j}", 1.6f, false));
         }
         if (line.Holders.Count < line.Capacity)

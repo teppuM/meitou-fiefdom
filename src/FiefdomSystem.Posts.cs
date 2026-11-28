@@ -119,6 +119,11 @@ public sealed record PlanFurniture(int Town, string Record, Vector3 Offset) : Se
 /// </summary>
 public sealed record FillTownStock(int Town, string Record, int Count) : SettlerCommand;
 
+/// <summary>
+/// For testing: puts <paramref name="Count"/> of item <paramref name="Record"/> into the stock of every active merchant shop in the town.
+/// </summary>
+public sealed record FillTownShops(int Town, string Record, int Count) : SettlerCommand;
+
 public sealed partial class FiefdomSystem
 {
     /// <summary>
@@ -577,6 +582,23 @@ public sealed partial class FiefdomSystem
             return;
         }
         Log($"{town.Name}: no town-stock box to fill (testing)");
+    }
+
+    /// <summary>
+    /// For testing: puts the goods into the stock of every active merchant shop in the town.
+    /// </summary>
+    void FillShops(World world, PlayerTown town, FillTownShops fill)
+    {
+        int shops = 0;
+        foreach (var (site, _, stock) in ActiveMerchantShops(world, town).ToList())
+        {
+            int added = 0;
+            for (int i = 0; i < fill.Count; i++)
+                if (_data.Items.Create(fill.Record, 1) is { } item && stock.Add(item)) added++;
+            shops++;
+            Log($"{town.Name}: put {added} of {fill.Record} in the shop at {site.Name} ({site.Id}) (testing)");
+        }
+        if (shops == 0) Log($"{town.Name}: no active merchant shop to fill (testing)");
     }
 
     /// <summary>

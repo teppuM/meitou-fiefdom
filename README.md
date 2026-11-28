@@ -14,7 +14,7 @@ A code mod for [MeitouClient](https://meitou.kenshi.wiki) that turns one of your
 - A building's job comes from its furniture, not a label. Every machine people work, every gun turret and every shop counter is a work post. Furniture other mods add counts the same way.
 - Furniture the game keeps indoors (shop counters, beds, ovens, benches, other mods' furniture too) may also stand outdoors inside a Fiefdom town, with the MeitouClient nightly of 2026-11-24 or later.
 - A house gets two buttons on its own panel:
-  - **Lives here** cycles between Residents, Guards and Nobody. One person lives there per bed.
+  - **Lives here** cycles between Residents, Guards, Guests and Nobody. One resident or guard lives there per bed; a public building set to Guests works as an inn where travelling visitors rent beds for the night.
   - **Boxes inside** switches between All town stock and As marked.
 - Each storage box can be marked **Keep for me** or **Town stock**. Your townspeople and guards eat from town stock, fetch their machines' goods from it and put what they make in it; a box kept for you they never touch. Your own squads use every box as before. A town with townspeople and no town stock says so in its news.
 
@@ -50,10 +50,12 @@ A code mod for [MeitouClient](https://meitou.kenshi.wiki) that turns one of your
 ### Guards
 
 - Set a house's **Lives here** to Guards and it becomes a guardhouse. Its guards are one squad that, like your residents, you cannot select or command. They do their duty on their own:
-  - **Patrol** walks the whole town by day.
+  - **Patrol** walks a loop across the town's buildings and gates on their chosen shift (Day and night, Day only, Night only, or Two shifts; off-shift guards rest in the guardhouse's beds).
   - **Gates** mans the gates you built in the town.
+- Right-click any of your characters or guards standing in town and choose **Make guard captain** to appoint a guard captain. When an enemy faction comes near the town, or anyone starts a fight inside it, a live, awake captain sounds the alarm and musters all town guards (waking sleeping and off-shift guards) to the threatened gate, or to a rally point facing the threat when the town has no gates. They hold there until the town has been clear for half a minute.
+- **Guard uniform**: right-click one of your characters in town wearing the outfit you want and choose **Make their outfit the guard uniform** (their armor and their weapon; **Stop the guard uniform** ends it). Any storage box inside a guardhouse is its armory and holds the uniform: a guard near the guardhouse missing a piece takes it from the armory, or buys it at a town shop that stocks it with the guards' purse. Their own clothes go into their pack (or town stock when the pack is full), never into the armory, so guards never trade clothes among themselves. Porters bring uniform pieces from town stock to the armory when guards lack them, so crafting armor into town stock keeps the guards supplied; if nobody has a piece, the town news says which. A guard who leaves hands the uniform back in. Without a uniform, guards wear their own clothes.
 - Guards fight anyone hostile without leaving town.
-- Guards carrying a first aid kit bandage anyone of yours in town who needs it, themselves included, and get out of bed to do it. A guard without a kit fetches one from town stock, and merchants leave two kits per guard there.
+- Guards carrying a first aid kit bandage anyone of yours in town who needs it, themselves included, and get out of bed to do it. A guard without a kit fetches one from town stock, buys one from an active town merchant shop if town stock is empty, and posts a town news warning if neither has kits.
 - Guards earn a daily wage, and leave after three unpaid days.
 - Guards keep to their duty whatever your AI tab says: they don't sit on residents' chairs, go to bed in residents' beds when hurt, or haul what they carry into the town's storage (with the MeitouClient nightly of 2026-11-24 or later).
 
@@ -61,13 +63,13 @@ A code mod for [MeitouClient](https://meitou.kenshi.wiki) that turns one of your
 
 - Residents wander the town by day and sit about in its public buildings in the evening, so a public building with chairs becomes the town's bar.
 - Residents and guards sleep when tired or wounded, which is the game's own rule for your faction.
-- **Food runners** carry meals from town stock to any resident or guard who is getting hungry and has no food on them, the most filling food first.
+- **Porters** carry meals from town stock to any resident or guard who is getting hungry and has no food on them (the most filling food first), and when nobody needs a meal, sweep loose items off the ground inside town (skipping severed limbs and foul or rotten food) into matching town-stock storage.
 - Residents greet your characters as they pass, and grumble when their wages are late or they're hungry.
 - The **Residents** tab keeps the town's news: who came, who was turned away, who died, who took a post.
 
 ### Visitors and policies
 
-- While the town is open to the public, a group of visitors comes about once a day. They walk to your shop, buy something each, pay you, and move on after a few hours.
+- While the town is open to the public, a group of visitors comes about once a day. They walk to your shop, buy something each, pay you, and move on after a few hours. A group still in town at nightfall (18:00) rents beds for the night if the town has a public building marked **Lives here: Guests** with free beds, and moves on at 8 in the morning.
 - The **Policies** tab lists every race seen in or near the town in the last week. Set any of them to **Attack on sight** and your guards will go after them. The game's usual relation costs apply.
 
 ### Settings
@@ -85,6 +87,7 @@ On the Settings screen's Mods page:
 | Your cut of merchant sales, percent | 15 | 0 to 50 |
 | Merchant wholesale rate for town surplus, percent | 40 | 10 to 80 |
 | Hours between outside stock deliveries | 4 | 1 to 24 |
+| Inn bed price per night, cats | 100 | 0 to 500 |
 
 ## Getting started
 

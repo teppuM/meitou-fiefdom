@@ -459,8 +459,17 @@ public sealed partial class FiefdomSystem : IChooserOwner
     /// <summary>
     /// The reserve of a town's stock: meals for its residents, first aid kits for its guards, and what its machines use.
     /// </summary>
-    TownReserve ReserveOf(World world, int town, string key, IEnumerable<(BuildSite Site, Inventory Stock)> boxes) =>
-        new(boxes.Select(b => b.Stock), FoodReserve(key), KitReserve(key), MachineNeeds(world, town));
+    TownReserve ReserveOf(World world, int town, string key, IEnumerable<(BuildSite Site, Inventory Stock)> boxes)
+    {
+        var needs = MachineNeeds(world, town);
+        // The guard uniform: one of each piece for every guard of the town is kept back, so merchants never buy what the armories need.
+        if (TownOf(key) is { Uniform.Count: > 0 } state)
+        {
+            int guards = _residents.Count(r => r.Value.Town == key && IsGuard(r.Key));
+            foreach (var (_, record) in UniformOf(state)) needs[record] = needs.GetValueOrDefault(record) + guards;
+        }
+        return new(boxes.Select(b => b.Stock), FoodReserve(key), KitReserve(key), needs);
+    }
 
     /// <summary>
     /// Finds, for every merchant whose shop has <see cref="ShopState.BuySurplus"/> switched on, a town-stock box holding goods the shop sells, has
@@ -484,6 +493,7 @@ public sealed partial class FiefdomSystem : IChooserOwner
                 var sells = SellsAt(holder.Site);
                 foreach (var (site, stock) in boxes)
                 {
+                    if (IsArmory(site)) continue;   // the guards' armory is never sold from
                     if (stock.Items.Any(i => Wanted(i, sells, reserve) && shop.Stock.HasRoomIn("main", i) && WholesalePriceOf(i) <= squad.Money))
                     {
                         _restockFrom[holder.Site] = site.Id;

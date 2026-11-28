@@ -66,9 +66,9 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
 
     /// <summary>
     /// The save data's format number (1: purposes and marks; 2: also towns, groups, residents and the serial counter; 3: also the day residents
-    /// were last paid, who is starving since when, and each town's hungry leavings; 4: rules in place of purposes, what each counter sells and the residents' posts; 5: also the goods each merchant carries for their counter; 6: also each line's hours and each worker's pay record; 7: also the food runners and each town's policies; 8: also when visitors are next due and which groups visit; 9: also whether visitors have shopped; 10: also each post's offered job and the jobs Fiefdom gave each townsperson; 11: also what each merchant is owed of the takings and what each town's merchants kept today; 12: also per-counter merchant shop state, trickle timers, BuySurplus flag and player sales cut today; 13: also whether each resident came from the player's squad).
+    /// were last paid, who is starving since when, and each town's hungry leavings; 4: rules in place of purposes, what each counter sells and the residents' posts; 5: also the goods each merchant carries for their counter; 6: also each line's hours and each worker's pay record; 7: also the food runners and each town's policies; 8: also when visitors are next due and which groups visit; 9: also whether visitors have shopped; 10: also each post's offered job and the jobs Fiefdom gave each townsperson; 11: also what each merchant is owed of the takings and what each town's merchants kept today; 12: also per-counter merchant shop state, trickle timers, BuySurplus flag and player sales cut today; 13: also whether each resident came from the player's squad; 14: also whether visiting groups stayed the night at an inn and when they leave; 15: also each town's guard captain; 16: also each town's guard uniform).
     /// </summary>
-    const int SaveVersion = 13;
+    const int SaveVersion = 16;
 
     /// <summary>
     /// How often, in ticks, the view is rebuilt when nothing the system knows of has changed.
@@ -100,6 +100,11 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
     /// The BUILDING records that are shop counters (function 9).
     /// </summary>
     public static IReadOnlySet<string> CounterRecords { get; set; } = new HashSet<string>();
+
+    /// <summary>
+    /// The BUILDING records that are wall gates (link type 3).
+    /// </summary>
+    public static IReadOnlySet<string> GateRecords { get; set; } = new HashSet<string>();
 
     /// <summary>
     /// Each building's rules, by building id (only buildings with some).
@@ -690,6 +695,8 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
             hasher.Add(group.Walks);
             hasher.Add(group.Visiting);
             hasher.Add(group.Shopped);
+            hasher.Add(group.StayedNight);
+            hasher.Add(double.IsNaN(group.LeaveAt) ? -1.0 : group.LeaveAt);
         }
         foreach (var (id, r) in _residents)
         {

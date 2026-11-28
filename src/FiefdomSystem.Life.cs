@@ -1,7 +1,10 @@
 using System.Numerics;
+using Meitou.Data.Gameplay.Ai;
 using Meitou.Simulation;
+using Meitou.Simulation.Aggro;
 using Meitou.Simulation.Combat;
 using Meitou.Simulation.Construction;
+using Meitou.Simulation.Movement;
 using Meitou.Simulation.Player;
 
 namespace Fiefdom;
@@ -49,6 +52,48 @@ public sealed partial class FiefdomSystem
     const float HuntBeyond = 300;
 
     /// <summary>
+    /// One town's raid muster: the guards called, where they rally, and the last tick a hostile was seen near the town.
+    /// </summary>
+    sealed class Muster
+    {
+        public required List<CharacterId> Guards;
+        public required Vector3 Rally;
+        public long LastSeen;
+    }
+
+    /// <summary>
+    /// Active raid musters by town key. Not saved: after a load the next hostile near the town calls a fresh muster.
+    /// </summary>
+    readonly Dictionary<string, Muster> _mustered = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// How long an enemy may stay near a town without coming into it or fighting before the captain stops counting them as a threat (a camp
+    /// pitched nearby, a patrol passing by): 60 seconds of game time.
+    /// </summary>
+    const long LoiterTicks = 1800;
+
+    /// <summary>
+    /// Enemies seen near a town but outside it, by character: the tick first seen there and the tick last seen. Not saved: after a load an
+    /// enemy still nearby counts afresh for one more minute.
+    /// </summary>
+    readonly Dictionary<CharacterId, (long Since, long Last)> _nearSince = [];
+
+    /// <summary>
+    /// Entries of <see cref="_nearSince"/> to drop this step (reused).
+    /// </summary>
+    readonly List<CharacterId> _nearGone = [];
+
+    /// <summary>
+    /// How far a mustered guard may stray from the rally point before being sent back to it while hostiles remain.
+    /// </summary>
+    const float RallyHold = 100;
+
+    /// <summary>
+    /// Last game hour a town posted a raid-muster news line, by town key (avoids news spam during prolonged fights).
+    /// </summary>
+    readonly Dictionary<string, double> _lastMusterNews = new(StringComparer.Ordinal);
+
+    /// <summary>
     /// Sets a town's attack-on-sight rule for a race.
     /// </summary>
     void Apply(World world, PlayerTown town, TownState state, SetAttackOnSight command)
@@ -60,8 +105,8 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Every two seconds: notes the races of everyone not of the player's faction in or near each town (for the Policies tab), sends the guards
-    /// after anyone of a race the town attacks on sight, and lets a resident greet one of the player's own people walking by.
+    /// Every two seconds: notes the races of everyone not of the player's faction in or near each town (for the Policies tab), lets the town's
+    /// guard captain muster all guards when hostiles approach, sends guards after attack-on-sight races, and lets residents greet your people.
     /// </summary>
     void StepLife(World world)
     {
@@ -72,7 +117,13 @@ public sealed partial class FiefdomSystem
             float r2 = town.Radius * town.Radius, near2 = (town.Radius + 500) * (town.Radius + 500);
             var table = world.Characters;
             var outsiders = new List<(int Slot, string Race, float D2)>();
+            var hostiles = new List<(int Slot, Vector3 At, int Faction)>();
             var mine = new List<Vector3>();
+            // A threat for the muster: a faction the game treats as the player's enemy (hostile and not coexisting) near the town, or anyone not
+            // of the player's faction fighting inside it. Raiders often come of factions that are not hostile at all (the Black Dragon Ninjas
+            // and the Holy Nation Outlaws stand at 0): they pick the fight through their own packages, so the fight is what shows them.
+            bool captain = _aggro is not null && state.Captain != 0 && CaptainHere(world, town, state) is not null;
+            int playerFaction = world.Player.Faction;
             for (int i = 0; i < table.Next.Length; i++)
             {
                 if (!table.Next[i].Alive || table.Cold(i) is not { } cold || cold.Medical is { Dead: true }) continue;
@@ -87,14 +138,158 @@ public sealed partial class FiefdomSystem
                     continue;
                 }
                 if (cold.Race?.StringId is { } outsiderRace && d2 <= r2) outsiders.Add((i, outsiderRace, d2));
+                // Prisoners, the carried and anyone held in a fixture are no threat. An enemy outside the town counts only for its first minute
+                // there; one that comes inside the town or fights inside it always counts.
+                if (captain && cold.Medical is { Incapacitated: false } && !cold.IsImprisoned && cold.CarriedBy.IsNone
+                    && cold.InSomething != Meitou.Simulation.Locks.HeldState.Imprisoned)
+                {
+                    if (cold.InCombat && d2 <= r2) hostiles.Add((i, at, cold.Faction));
+                    else if (AggroSystem.IsEnemy(_aggro!.Relations, playerFaction, cold.Faction))
+                    {
+                        if (d2 <= r2) hostiles.Add((i, at, cold.Faction));
+                        else
+                        {
+                            var who = table.IdOf(i);
+                            long since = _nearSince.TryGetValue(who, out var seen) ? seen.Since : world.Tick;
+                            _nearSince[who] = (since, world.Tick);
+                            if (world.Tick - since < LoiterTicks || cold.InCombat) hostiles.Add((i, at, cold.Faction));
+                        }
+                    }
+                }
             }
             foreach (var race in state.Seen.Where(p => world.GameHours - p.Value > SeenFor && !state.AttackOnSight.Contains(p.Key)).Select(p => p.Key).ToList())
                 state.Seen.Remove(race);
 
+            StepCaptainMuster(world, town, state, hostiles);
             if (_hunts.Count > 0) CallOffHunts(world, town);
             if (state.AttackOnSight.Count > 0 && outsiders.Count > 0) Enforce(world, town, state, outsiders);
             if (mine.Count > 0) Greet(world, state, mine);
         }
+
+        // Enemies no longer near any town are forgotten, so one that comes back later counts afresh.
+        if (_nearSince.Count == 0) return;
+        _nearGone.Clear();
+        foreach (var (who, seen) in _nearSince)
+            if (world.Tick - seen.Last > 120) _nearGone.Add(who);
+        foreach (var who in _nearGone) _nearSince.Remove(who);
+    }
+
+    /// <summary>
+    /// The town's guard captain when alive, awake, of the player's faction, and inside the town; else null.
+    /// </summary>
+    (CharacterId Id, string Name)? CaptainHere(World world, PlayerTown town, TownState state)
+    {
+        if (state.Captain == 0) return null;
+        var c = world.LastingIds.Find(new LastingId(state.Captain));
+        var table = world.Characters;
+        if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) return null;
+        if (table.Cold(slot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold) return null;
+        if (!InTown(table.Next[slot].Position, town)) return null;
+        return (c, cold.Name);
+    }
+
+    /// <summary>
+    /// When hostiles approach or enter a town that has a living, awake guard captain inside it, the captain musters all guards of the town
+    /// (waking sleeping and off-shift guards) toward the nearest wall gate—or a defensive rally point facing the threat when the town has no gates.
+    /// Calls off the muster once the perimeter has been clear for 30 seconds.
+    /// </summary>
+    void StepCaptainMuster(World world, PlayerTown town, TownState state, List<(int Slot, Vector3 At, int Faction)> hostiles)
+    {
+        if (hostiles.Count == 0)
+        {
+            if (_mustered.TryGetValue(state.Key, out var active) && world.Tick - active.LastSeen >= 900)
+            {
+                var table = world.Characters;
+                var release = new List<CharacterId>();
+                foreach (var g in active.Guards)
+                    if (table.TryResolveNext(g, out int s) && table.Next[s].Alive && table.Next[s].Task != (byte)CharacterTask.Treat
+                        && table.Cold(s) is { InCombat: false } && PlayerOrders.Holds(world, s))
+                        release.Add(g);   // a guard bandaging someone keeps at it
+                if (release.Count > 0) world.Commands.Enqueue(new StopCommand(release) { Tick = world.Tick + 1 });
+                _mustered.Remove(state.Key);
+                Log($"{town.Name}: raid muster stood down (perimeter clear)");
+            }
+            return;
+        }
+
+        if (_mustered.TryGetValue(state.Key, out var muster))
+        {
+            // Hostiles still about: guards who drifted off (their patrol package takes over once the walk ends) go back to the rally point.
+            muster.LastSeen = world.Tick;
+            var held = world.Characters;
+            foreach (var g in muster.Guards)
+            {
+                if (!held.TryResolveNext(g, out int s) || !held.Next[s].Alive) continue;
+                if (held.Cold(s) is not { InCombat: false, Medical: { Dead: false, Incapacitated: false } }) continue;
+                if (held.Next[s].Task == (byte)CharacterTask.Treat || PlayerOrders.Holds(world, s)) continue;   // bandaging, or still on the walk
+                var p = held.Next[s].Position;
+                if (Vector2.Distance(new(p.X, p.Z), new(muster.Rally.X, muster.Rally.Z)) > RallyHold)
+                    world.GiveOrder(g, TaskType.MoveCusOrdered, point: muster.Rally);
+            }
+            return;
+        }
+        if (CaptainHere(world, town, state) is not { } captain) return;
+
+        // Average hostile position to pick the threatened gate or defensive rally point.
+        Vector3 sum = Vector3.Zero;
+        foreach (var h in hostiles) sum += h.At;
+        Vector3 threat = sum / hostiles.Count;
+
+        BuildSite? gate = null;
+        float bestD2 = float.MaxValue;
+        foreach (var site in world.Buildings.All)
+        {
+            if (!site.Complete || site.Destroyed || site.Ruined || site.Owner != world.Player.Faction) continue;
+            if (!GateRecords.Contains(site.Record) || TownOf(world, site) != town.Number) continue;
+            float d2 = Vector3.DistanceSquared(site.Position, threat);
+            if (d2 < bestD2)
+            {
+                bestD2 = d2;
+                gate = site;
+            }
+        }
+
+        Vector3 rally;
+        if (gate is not null)
+        {
+            rally = gate.Position;
+        }
+        else
+        {
+            var c2 = Centre(town);
+            var delta = new Vector2(threat.X - c2.X, threat.Z - c2.Y);
+            float dist = delta.Length();
+            float cap = town.Radius * 0.75f;
+            var r2 = dist > cap && dist > 1f ? c2 + delta * (cap / dist) : c2 + delta * 0.6f;
+            rally = new Vector3(r2.X, threat.Y, r2.Y);
+        }
+
+        var charTable = world.Characters;
+        var mustered = new List<CharacterId>();
+        foreach (var house in Guardhouses(world, town))
+        {
+            if (house.Squad is not { } squad) continue;
+            foreach (var m in squad.Members)
+            {
+                if (!charTable.TryResolveNext(m, out int s) || !charTable.Next[s].Alive) continue;
+                if (charTable.Cold(s) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold) continue;
+                if (cold.InCombat || charTable.Next[s].Task == (byte)CharacterTask.Treat) continue;
+                world.GiveOrder(m, TaskType.MoveCusOrdered, point: rally);
+                mustered.Add(m);
+            }
+        }
+        if (mustered.Count == 0) return;
+
+        _mustered[state.Key] = new Muster { Guards = mustered, Rally = rally, LastSeen = world.Tick };
+        world.Bark(captain.Id, gate is not null ? "To arms! Muster at the gates!" : "To arms! Defend the town!");
+        if (!_lastMusterNews.TryGetValue(state.Key, out double lastNews) || world.GameHours - lastNews >= 1.0)
+        {
+            _lastMusterNews[state.Key] = world.GameHours;
+            string where = gate is not null ? $"the {gate.Name}" : "the perimeter";
+            state.Tell(world.GameHours, $"Guard Captain {captain.Name} mustered {mustered.Count} guard{(mustered.Count == 1 ? "" : "s")} to {where}");
+            _dirty = true;
+        }
+        Log($"{town.Name}: Guard Captain {captain.Name} mustered {mustered.Count} guard(s) toward {(gate is not null ? gate.Name : "perimeter")} against {hostiles.Count} hostile(s)");
     }
 
     /// <summary>

@@ -83,8 +83,14 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
+    /// The news line a town whose guards have no first aid kits in town stock or in any town shop gets.
+    /// </summary>
+    const string NoKitsLine = "Guards are out of first aid kits: put kits in Town stock or open a Medicine shop";
+
+    /// <summary>
     /// Gives every guard the kit job and takes it off residents who are not guards; plans a kit fetch for an awake guard in town who carries no
-    /// kit when a town-stock box holds one; on arrival at the box the guard takes one kit.
+    /// kit when a town-stock box holds one; if town stock is empty, lets the guard buy one from an active town shop out of their guard squad's
+    /// purse; if neither has kits, posts a town news warning once.
     /// </summary>
     void StepKits(World world, Dictionary<string, PlayerTown> live)
     {
@@ -115,10 +121,24 @@ public sealed partial class FiefdomSystem
                     || table.Next[slot].Task == (byte)CharacterTask.Sleep || _pay.TryGetValue(id, out var pay) && pay.Unpaid > 0) continue;
                 if (!InTown(table.Next[slot].Position, town)) continue;
                 var box = TownStock(world, town.Number).FirstOrDefault(b => b.Stock.Items.Any(IsFirstAidKit));
-                if (box.Site is null) continue;
-                _kitTrips[id] = box.Site.Id;
-                Log($"{cold.Name}: carries no first aid kit; fetching one from town stock {box.Site.Id}");
-                DecisionSystem.Request(world, slot);
+                if (box.Site is not null)
+                {
+                    _kitTrips[id] = box.Site.Id;
+                    Log($"{cold.Name}: carries no first aid kit; fetching one from town stock {box.Site.Id}");
+                    DecisionSystem.Request(world, slot);
+                    continue;
+                }
+
+                // Fallback: buy a kit from an active town merchant shop using the guard squad's purse.
+                if (TryBuyGuardKit(world, town, resident.Town, cold, inv)) continue;
+
+                var state = TownOf(resident.Town);
+                if (!state.News.Exists(n => n.EndsWith(NoKitsLine, StringComparison.Ordinal)))
+                {
+                    state.Tell(world.GameHours, NoKitsLine);
+                    Log($"{town.Name}: guards are out of first aid kits (none in town stock or town shops)");
+                    _dirty = true;
+                }
                 continue;
             }
 
@@ -151,6 +171,36 @@ public sealed partial class FiefdomSystem
             _kitTrips.Remove(id);
             _kitWalking.Remove(id);
         }
+    }
+
+    /// <summary>
+    /// Lets a guard whose town stock has no first aid kits buy one from an active town merchant shop using the guard squad's purse.
+    /// </summary>
+    bool TryBuyGuardKit(World world, PlayerTown town, string townKey, CharacterCold cold, Inventory inv)
+    {
+        if (world.Squads.Find(cold.SquadId) is not { OwnPurse: true } guardSquad) return false;
+        int cutPercent = Math.Clamp(FiefdomSettings.Current.PlayerSalesCutPercent, 0, 100);
+        foreach (var (_, merchantSquad, stock) in ActiveMerchantShops(world, town))
+        {
+            var kit = stock.Items.FirstOrDefault(IsFirstAidKit);
+            if (kit is null) continue;
+            long price = PriceOf(kit);
+            if (guardSquad.Money < price) continue;
+            var one = kit.Quantity == 1 ? kit : kit.WithQuantity(1);
+            if (!inv.HasRoomIn(Carried, one)) return false;
+
+            if (one == kit) stock.Remove(kit);
+            else kit.Quantity -= 1;
+            inv.AddTo(Carried, one);
+            guardSquad.Money -= price;
+            long cut = price * cutPercent / 100;
+            world.Player.Money += cut;
+            merchantSquad.Money += price - cut;
+            RecordPlayerCut(townKey, cut);
+            Log($"{cold.Name}: bought a {one.Name} from town merchant squad {merchantSquad.Id} for {price} cats (guard purse {guardSquad.Money})");
+            return true;
+        }
+        return false;
     }
 
     /// <summary>

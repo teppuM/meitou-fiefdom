@@ -3,6 +3,7 @@ using System.Numerics;
 using Meitou.Simulation;
 using Meitou.Simulation.Construction;
 using Meitou.Simulation.Factions;
+using Meitou.Simulation.Population;
 
 namespace Fiefdom;
 
@@ -94,7 +95,10 @@ public sealed record TownView(
     IReadOnlyList<PersonLine> People,
     long LastPaid,
     int LastUnpaid,
-    IReadOnlyList<PolicyLine> Policies);
+    IReadOnlyList<PolicyLine> Policies,
+    string Captain,
+    CharacterId CaptainId,
+    string Uniform);
 
 /// <summary>
 /// A race (people or animals) for the Policies tab: its id and name, whether the guards attack it on sight, and when it was last seen near town.
@@ -231,15 +235,17 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Every race held by a living character of the player's faction (your squads and your townspeople).
+    /// Every race held by a living character of the player's faction (your squads and your townspeople). When <paramref name="includeAnimals"/> is
+    /// false, animals and animal races are excluded (settler recruitment is for people only).
     /// </summary>
-    static HashSet<string> PlayerRaces(World world)
+    static HashSet<string> PlayerRaces(World world, bool includeAnimals = true)
     {
         var races = new HashSet<string>(StringComparer.Ordinal);
         var table = world.Characters;
         for (int i = 0; i < table.Next.Length; i++)
         {
-            if (!table.Next[i].Alive || table.Cold(i) is not { IsPlayer: true, DiedTick: < 0, Race.StringId: { } race }) continue;
+            if (!table.Next[i].Alive || table.Cold(i) is not { IsPlayer: true, DiedTick: < 0, Race.StringId: { } race } cold) continue;
+            if (!includeAnimals && (SquadRegistry.IsAnimal(cold) || SettlerData.AnimalRaces.Contains(race))) continue;
             if (SettlerData.Races.ContainsKey(race)) races.Add(race);
         }
         return races;
@@ -258,9 +264,9 @@ public sealed partial class FiefdomSystem
         var raceIds = new SortedSet<string>(StringComparer.Ordinal);
         if (region is not null)
             foreach (var t in region.Templates) raceIds.UnionWith(t.Races);
-        raceIds.UnionWith(PlayerRaces(world));
+        raceIds.UnionWith(PlayerRaces(world, includeAnimals: false));
         // A race kept out that the data no longer has (its mod removed) stays in the save but is not shown.
-        raceIds.UnionWith(state.BlockedRaces.Where(SettlerData.Races.ContainsKey));
+        raceIds.UnionWith(state.BlockedRaces.Where(id => SettlerData.Races.ContainsKey(id) && !SettlerData.AnimalRaces.Contains(id)));
         var races = raceIds.Select(id => new RaceChoice(id, SettlerData.RaceName(id), SettlerData.GroupOf(id), state.BlockedRaces.Contains(id)))
             .OrderBy(r => r.Group, StringComparer.Ordinal).ThenBy(r => r.Name, StringComparer.Ordinal).ToList();
 
@@ -287,6 +293,19 @@ public sealed partial class FiefdomSystem
         var groups = new List<GroupLine>();
         foreach (var g in _groups.Values.Where(g => g.Town == state.Key)) groups.Add(GroupOf(world, town, state, g));
 
+        string captain = "none";
+        var captainId = CharacterId.None;
+        if (state.Captain != 0)
+        {
+            var cc = world.LastingIds.Find(new LastingId(state.Captain));
+            if (!cc.IsNone && world.Characters.TryResolveNext(cc, out int cslot) && world.Characters.Cold(cslot) is { } ccold)
+            {
+                captainId = cc;
+                captain = CaptainHere(world, town, state) is not null ? ccold.Name : $"{ccold.Name} (away or down)";
+            }
+            else captain = "away";
+        }
+
         bool robotCanCome = free <= 0 && homes.Count > 0 && state.Cap > residents
             && Candidates(world, town, state, 0, state.Cap - residents).Count > 0;
         return new TownView(town.Number, town.Name, region?.Name ?? "unknown", state.Open, state.Cap, state.Pace, state.AllowHarmed,
@@ -294,7 +313,8 @@ public sealed partial class FiefdomSystem
             races, steward, note, pull, reasons, NextGroupText(world, state, groups.Count > 0, homes.Count > 0, free, residents, pull, robotCanCome), residents,
             homes.Sum(h => h.Beds), free, [.. homes.Select(h => new HomeLine(h.Site.Name, h.Members, h.Beds))], groups, [.. state.News], stewardId,
             PostLines(world, town, state, out var unposted), unposted, WorkLines(world, town, state), PeopleLines(world, state),
-            _lastBill.GetValueOrDefault(state.Key).Paid, _lastBill.GetValueOrDefault(state.Key).Unpaid, PolicyLines(world, state));
+            _lastBill.GetValueOrDefault(state.Key).Paid, _lastBill.GetValueOrDefault(state.Key).Unpaid, PolicyLines(world, state), captain, captainId,
+            state.Uniform.Count == 0 ? "" : UniformNames(state));
     }
 
     /// <summary>
@@ -342,20 +362,31 @@ public sealed partial class FiefdomSystem
             if (key == state.Key && !c.IsNone && _residents.TryGetValue(id, out var r))
                 runners.Add(new HolderLine(c, r.Name, Shift.Always, false, _pay.GetValueOrDefault(id)?.Unpaid > 0));
         }
-        lines.Add(new WorkLine(RunnerLine + state.Key, "Food runners", "around town", PostKind.Runner, RunnerPlaces(state.Key), Hours.DayAndNight,
+        lines.Add(new WorkLine(RunnerLine + state.Key, "Porters", "around town", PostKind.Runner, RunnerPlaces(state.Key), Hours.DayAndNight,
             runners, [], Goods.None));
         foreach (var house in Guardhouses(world, town))
         {
             var holders = new List<HolderLine>();
+            string guardKey = GuardLine + house.Site.Id;
+            var guardHours = house.Gate ? Hours.DayAndNight : HoursOf(state.Key, guardKey);
             if (house.Squad is { } squad)
-                foreach (var m in squad.Members)
+                for (int idx = 0; idx < squad.Members.Count; idx++)
                 {
+                    var m = squad.Members[idx];
                     if (!world.Characters.TryResolveNext(m, out int slot) || !world.Characters.Next[slot].Alive
                         || world.Characters.Cold(slot) is not { LastingId.IsNone: false } cold || !_residents.TryGetValue(cold.LastingId.Value, out var r)) continue;
-                    holders.Add(new HolderLine(m, r.Name, Shift.Always, false, _pay.GetValueOrDefault(cold.LastingId.Value)?.Unpaid > 0));
+                    // The shift as StepGuardPatrols assigns it: with two shifts, alternate squad members by their place in the squad.
+                    var shift = guardHours switch
+                    {
+                        Hours.Day => Shift.Day,
+                        Hours.Night => Shift.Night,
+                        Hours.TwoShifts => idx % 2 == 0 ? Shift.Day : Shift.Night,
+                        _ => Shift.Always,
+                    };
+                    holders.Add(new HolderLine(m, r.Name, shift, false, _pay.GetValueOrDefault(cold.LastingId.Value)?.Unpaid > 0));
                 }
-            lines.Add(new WorkLine(GuardLine + house.Site.Id, house.Gate ? "Gate guards" : "Patrol guards", $"in the {house.Site.Name}", PostKind.Guard,
-                Math.Max(house.Beds, holders.Count), Hours.DayAndNight, holders, [house.Site.Id], Goods.None) { Gate = house.Gate });
+            lines.Add(new WorkLine(guardKey, house.Gate ? "Gate guards" : "Patrol guards", $"in the {house.Site.Name}", PostKind.Guard,
+                Math.Max(house.Beds, holders.Count), guardHours, holders, [house.Site.Id], Goods.None) { Gate = house.Gate });
         }
         return lines;
     }
@@ -408,7 +439,7 @@ public sealed partial class FiefdomSystem
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone) continue;
             string post = _holders.TryGetValue(id, out var h) ? $"{NameOfPost(world, h)}, {Names.Of(h.Shift)}"
-                : _runners.ContainsKey(id) ? "food runner, day and night"
+                : _runners.ContainsKey(id) ? "porter, day and night"
                 : IsGuard(id) ? $"guard, {((_rules.GetValueOrDefault(r.Home) & BuildingRule.GateDuty) != 0 ? "gates" : "patrol")}, {NameOfSite(world, r.Home)}" : "";
             people.Add(new PersonLine(c, r.Name, post, r.FromPlayer));
         }
