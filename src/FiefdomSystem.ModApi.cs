@@ -151,9 +151,10 @@ public sealed partial class FiefdomSystem
         foreach (var m in squad.Members)
         {
             if (!table.TryResolveNext(m, out int slot) || !table.Next[slot].Alive) continue;
-            if (table.Cold(slot) is not { IsPlayer: true, Medical.Dead: false, LastingId.IsNone: false } cold) continue;
+            if (table.Cold(slot) is not { IsPlayer: true, Medical.Dead: false } cold) continue;
             if (SquadRegistry.IsAnimal(cold)) continue;
-            _residents[cold.LastingId.Value] = new Resident(key, homeSite.Id, world.GameHours, cold.Name, FromPlayer: false);
+            ulong lastingId = world.LastingIds.GetOrGive(m).Value;
+            _residents[lastingId] = new Resident(key, homeSite.Id, world.GameHours, cold.Name, FromPlayer: false);
             added++;
         }
 
