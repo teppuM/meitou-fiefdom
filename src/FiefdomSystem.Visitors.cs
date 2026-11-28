@@ -9,11 +9,17 @@ using Meitou.Simulation.Locks;
 using Meitou.Simulation.Movement;
 using Meitou.Simulation.Player;
 using Meitou.Simulation.Population;
+using Meitou.Simulation.Production;
 
 namespace Fiefdom;
 
 public sealed partial class FiefdomSystem
 {
+    /// <summary>
+    /// Fiefdom's task row for seating visitors on open chairs, stools and benches in public buildings (from <see cref="SimulationExtensions.FirstModCode"/> up).
+    /// </summary>
+    public const int VisitorSitRow = 7314;
+
     /// <summary>
     /// Fiefdom's visitors' package (in Fiefdom.mod): shopping at the town's counters, sitting about in its public buildings and wandering the
     /// town, all day.
@@ -370,14 +376,20 @@ public sealed partial class FiefdomSystem
             // at nightfall goes to the inn then.
             double hour = now - Math.Floor(now / 24.0) * 24.0;
             bool night = hour >= InnFrom || hour < InnUntil;
-            if (!night && leaveAt > Math.Floor(now / 24.0) * 24.0 + InnFrom && HasOpenInn(world, town)) return;
+            if (!night && leaveAt > Math.Floor(now / 24.0) * 24.0 + InnFrom && HasOpenInn(world, town))
+            {
+                SeatVisitors(world, town, group, squad);
+                return;
+            }
             List<(BuildSite Building, List<Fixture> FreeBeds)> inns = night ? OpenInns(world, town) : [];
             if (inns.Count == 0)
             {
                 group.StayedNight = true;
                 _dirty = true;
+                SeatVisitors(world, town, group, squad);
                 return;
             }
+            StandVisitors(world, squad);
             var chosen = inns[0];
             if (!Arrived(world, town, group, squad, new System.Numerics.Vector2(chosen.Building.Position.X, chosen.Building.Position.Z), 80)) return;
             foreach (var id in squad.Members)
@@ -385,23 +397,109 @@ public sealed partial class FiefdomSystem
             VisitorsStayNight(world, state, group, squad, chosen.Building, chosen.FreeBeds);
             group.StayedNight = true;
             _dirty = true;
+            return;
+        }
+        SeatVisitors(world, town, group, squad);
+    }
+
+    /// <summary>
+    /// Complete, standing player-owned furniture in <paramref name="town"/> that stands inside a complete public building (or outdoors in the
+    /// public town); <see cref="ProductionSystem.CanSit"/> filters to chairs, stools and thrones and checks doors and occupancy.
+    /// </summary>
+    static List<(BuildSite Site, bool Indoors)> PublicSeats(World world, PlayerTown town)
+    {
+        var list = new List<(BuildSite Site, bool Indoors)>();
+        foreach (var site in world.Buildings.All)
+        {
+            if (!site.Complete || site.Destroyed || site.Owner != world.Player.Faction) continue;
+            if (site.Parent is { } parentId)
+            {
+                if (world.Buildings.Find(parentId) is not { Complete: true, Destroyed: false, Ruined: false, Public: true } parent) continue;
+                if (TownOf(world, parent) != town.Number) continue;
+                list.Add((site, true));
+            }
+            else if (TownOf(world, site) == town.Number)
+            {
+                list.Add((site, false));
+            }
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// Seats idle visitors on open chairs, stools or benches in the town's public buildings (preferring indoors over outdoors, then nearest
+    /// seat, tie-broken by building id). Skips anyone already seated on <see cref="VisitorSitRow"/>, in bed, on an order, or held by another
+    /// system.
+    /// </summary>
+    void SeatVisitors(World world, PlayerTown town, SettlerGroup group, Squad squad)
+    {
+        if (_production is null) return;
+        var table = world.Characters;
+        List<(BuildSite Site, bool Indoors)>? seats = null;
+
+        foreach (var id in squad.Members)
+        {
+            if (!table.TryResolveNext(id, out int slot) || !table.Next[slot].Alive) continue;
+            if (table.Cold(slot) is not { } cold) continue;
+            if (cold.Running is { Row: (TaskType)VisitorSitRow } && table.Next[slot].Task == (byte)CharacterTask.Operate) continue;
+            if (cold.InCombat || table.Next[slot].Task == (byte)CharacterTask.Sleep || cold.InSomething == HeldState.Bed || PlayerOrders.Holds(world, slot)) continue;
+            if (!AiSystem.Holds(in table.Next[slot], cold)) continue;
+
+            seats ??= PublicSeats(world, town);
+            if (seats.Count == 0) return;
+
+            var pos = table.Next[slot].Position;
+            BuildSite? best = null;
+            bool bestIndoors = false;
+            float bestD2 = float.MaxValue;
+            foreach (var (site, indoors) in seats)
+            {
+                if (best is not null && bestIndoors && !indoors) continue;
+                float d2 = System.Numerics.Vector3.DistanceSquared(pos, site.Position);
+                if (best is not null && indoors == bestIndoors)
+                {
+                    if (d2 > bestD2) continue;
+                    if (d2 == bestD2 && StringComparer.Ordinal.Compare(site.Id, best.Id) >= 0) continue;
+                }
+                if (_production.CanSit(world, slot, site.Id) != SeatAnswer.Seated) continue;
+                best = site;
+                bestIndoors = indoors;
+                bestD2 = d2;
+            }
+            if (best is null) continue;
+            if (_production.SitOn(world, slot, best.Id, (TaskType)VisitorSitRow, TaskSource.Goal) == SeatAnswer.Seated)
+                Log($"group {group.Serial}: {cold.Name} took a seat at {best.Name} ({best.Id})");
         }
     }
 
     /// <summary>
-    /// Ends a visit: wakes any sleeping visitors, gives the group its own package back (when it was in the world) and gives it back to the population.
+    /// Stands up any visitors currently seated on <see cref="VisitorSitRow"/> so they can walk to an inn or leave town.
+    /// </summary>
+    static void StandVisitors(World world, Squad squad)
+    {
+        var table = world.Characters;
+        foreach (var id in squad.Members)
+        {
+            if (!table.TryResolveNext(id, out int slot) || table.Cold(slot) is not { Running.Row: (TaskType)VisitorSitRow }) continue;
+            TaskStart.End(world, slot, TaskEnd.Stopped);
+        }
+    }
+
+    /// <summary>
+    /// Ends a visit: wakes any sleeping visitors, stands up any seated visitors, gives the group its own package back (when it was in the world) and gives it back to the population.
     /// </summary>
     void EndVisit(World world, SettlerGroup group, TownState state, string reason)
     {
         if (PlatoonOf(world, group) is { State: PlatoonState.Loaded } p && world.Squads.Find(p.SquadId) is { } squad)
         {
-            // The game's stop command acts on the player's own characters only, so a visitor's inn order is dropped here and one in bed gets up.
+            // The game's stop command acts on the player's own characters only, so a visitor's inn order or tavern seat is dropped here.
             var table = world.Characters;
             foreach (var id in squad.Members)
             {
                 if (!table.TryResolveNext(id, out int slot) || table.Cold(slot) is not { } cold) continue;
                 bool inBed = table.Next[slot].Task == (byte)CharacterTask.Sleep || cold.InSomething == HeldState.Bed;
-                if (!inBed && !PlayerOrders.Holds(world, slot)) continue;
+                bool sitting = cold.Running is { Row: (TaskType)VisitorSitRow };
+                if (!inBed && !sitting && !PlayerOrders.Holds(world, slot)) continue;
                 cold.OrderQueue.Clear();
                 if (cold.InSomething == HeldState.Bed) world.Fixtures.GetOutOfBed(world, id);
                 TaskStart.End(world, slot, TaskEnd.Stopped);

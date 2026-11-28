@@ -30,6 +30,7 @@ public sealed class FiefdomMod : IMod
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.MerchantRow, "Keeping a shop counter");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.RunnerRow, "Porter");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.KitRow, "Fetching a first aid kit");
+        context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.VisitorSitRow, "Sitting in town");
         context.AddSystem(FiefdomSystem.ModId, FiefdomSystem.Create, SystemAnchor.End);
         context.AddUi(new FiefdomUi());
         context.AddDebugCommand("Fiefdom: bring settlers now", BringNow);
