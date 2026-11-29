@@ -60,7 +60,7 @@ sealed class TownStores
     }
 }
 
-public sealed partial class FiefdomSystem : IStorageFilter
+public sealed partial class FiefdomSystem : IStorageFilter, IDitchItemFilter
 {
     #region Storage use
 
@@ -73,6 +73,17 @@ public sealed partial class FiefdomSystem : IStorageFilter
     /// The latest snapshot of which boxes the townspeople may use, for the storage searches on any thread.
     /// </summary>
     volatile TownStores _stores = TownStores.Empty;
+
+    /// <summary>
+    /// Characters currently carrying cargo for a Fiefdom errand (active town traders, porters and jailors), whose carried items are kept out of
+    /// automatic resource ditching. Replaced atomically once a game second for lock-free parallel reads.
+    /// </summary>
+    volatile HashSet<CharacterId> _keepDitch = [];
+
+    /// <summary>
+    /// Keeps carried items with active town traders, porters and jailors so resident resource ditching never dumps their active cargo.
+    /// </summary>
+    public bool Keeps(World world, in DitchItemAsk ask) => _keepDitch.Count > 0 && _keepDitch.Contains(ask.Character);
 
     /// <summary>
     /// Asked by the game for each storage its own searches would pick for a character (a meal, a machine's input or output, a stash, building
@@ -88,6 +99,22 @@ public sealed partial class FiefdomSystem : IStorageFilter
     /// </summary>
     void BuildStores(World world)
     {
+        if (_traderTrips.Count == 0 && _rounds.Count == 0 && _jailorRounds.Count == 0)
+        {
+            if (_keepDitch.Count > 0) _keepDitch = [];
+        }
+        else
+        {
+            var keep = new HashSet<CharacterId>();
+            foreach (ulong id in _traderTrips.Keys)
+                if (world.LastingIds.Find(new LastingId(id)) is { IsNone: false } c) keep.Add(c);
+            foreach (ulong id in _rounds.Keys)
+                if (world.LastingIds.Find(new LastingId(id)) is { IsNone: false } c) keep.Add(c);
+            foreach (ulong id in _jailorRounds.Keys)
+                if (world.LastingIds.Find(new LastingId(id)) is { IsNone: false } c) keep.Add(c);
+            _keepDitch = keep;
+        }
+
         var squads = SquadTowns(world);
         if (squads.Count == 0)
         {

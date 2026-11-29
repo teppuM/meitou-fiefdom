@@ -344,9 +344,7 @@ sealed class FiefdomUi : IUiExtension
 
         var sheet = new Sheet(keys, 560);
         sheet.Title("hire-title", $"{talk.Name} ({talk.Role})");
-        int lineIdx = 0;
-        foreach (string part in WrapText($"\"{talk.Line}\"", 72))
-            sheet.Line($"hire-line-{lineIdx++}", part);
+        sheet.Line("hire-line", $"\"{talk.Line}\"");
         if (talk.StatsSummary.Length > 0) sheet.Line("hire-stats", $"Skills: {talk.StatsSummary}", note: true);
         sheet.Line("hire-money", $"Your money: {talk.PlayerMoney:N0} cats", note: true);
         string acceptLabel = talk.Fee > 0
@@ -938,7 +936,7 @@ sealed class FiefdomUi : IUiExtension
             sheet.Line("people-duty-how", line.Gate
                 ? "One mans a gate, the rest stand guard; they fight in town and heal each other."
                 : "They patrol between the town's buildings on their shift, fight in town and heal each other; off-shift guards rest in their beds.", note: true);
-            sheet.Cells(("people-captain", $"Guard captain: {town.Captain} (right-click a character in town to appoint).", null, 6.2f, false),
+            sheet.Cells(("people-captain", $"Guard captain: {town.Captain} (right-click to appoint)", null, 6.2f, false),
                 ("people-captain-title-btn", s_editCaptainTitle ? "Hide captain title" : "Captain title", "toggle-captain-title", 1.8f, s_editCaptainTitle));
             if (s_editCaptainTitle)
                 sheet.TitleEditor("people-captain-title", FiefdomSystem.CaptainTitleKey,
@@ -1090,15 +1088,27 @@ sealed class FiefdomUi : IUiExtension
         }
 
         /// <summary>
-        /// A line of text (a dim note when <paramref name="note"/>).
+        /// A line of text (a dim note when <paramref name="note"/>), wrapped to fit the panel width so long strings never truncate with ellipses.
+        /// Preserves leading spaces on wrapped continuation lines.
         /// </summary>
         public void Line(string id, string text, bool note = false)
         {
-            _nodes.Add(new UiNode(keys.Node(id), UiNodeKind.Label)
+            int indent = 0;
+            while (indent < text.Length && text[indent] == ' ') indent++;
+            string prefix = indent > 0 ? text[..indent] : "";
+            string body = indent > 0 ? text[indent..] : text;
+            int maxChars = Math.Max(24, (int)((width - Pad * 2) / 7.8f) - indent);
+            int part = 0;
+            foreach (string chunk in WrapText(body, maxChars))
             {
-                Placement = new(width - Pad * 2, LineH, Pad, _y), Style = note ? keys.Note : keys.Text, Text = text,
-            });
-            _y += LineH;
+                string nodeId = part == 0 ? id : $"{id}-w{part}";
+                _nodes.Add(new UiNode(keys.Node(nodeId), UiNodeKind.Label)
+                {
+                    Placement = new(width - Pad * 2, LineH, Pad, _y), Style = note ? keys.Note : keys.Text, Text = prefix + chunk,
+                });
+                _y += LineH;
+                part++;
+            }
         }
 
         /// <summary>

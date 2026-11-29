@@ -208,15 +208,17 @@ public sealed partial class FiefdomSystem
     readonly HashSet<int> _squadOptionsSent = [];
 
     /// <summary>
-    /// Gives a town squad its own squad AI options (<see cref="GuardOptions"/>) once, if it has none and this game has them.
+    /// Gives a town squad its own squad AI options (<see cref="GuardOptions"/>) once, if unset or outdated and this game has them.
+    /// Resident squads keep Ditch on so workers clear leftover crops and resources into town stock; guards and merchants keep Ditch off.
     /// </summary>
     void GiveTownSquadOptions(World world, Squad squad, string kind)
     {
-        if (_player is null || !GuardOptions.Unset(squad) || !_squadOptionsSent.Add(squad.Id)) return;
-        if (GuardOptions.Command(squad.Id, ModId, world.Tick) is not { } command) return;
+        bool allowDitch = kind is "resident" or "lent resident";
+        if (_player is null || !GuardOptions.NeedsUpdate(squad, allowDitch) || !_squadOptionsSent.Add(squad.Id)) return;
+        if (GuardOptions.Command(squad.Id, ModId, world.Tick, allowDitch) is not { } command) return;
 
         _player.Inputs(world, [command]);
-        Log($"{kind} squad {squad.Id}: given its own squad options (no sitting, no sleeping in other beds, no ditching to storage)");
+        Log($"{kind} squad {squad.Id}: given its own squad options (no sitting, no sleeping in other beds, {(allowDitch ? "ditching to town stock on" : "no ditching to storage")})");
     }
 
     /// <summary>
