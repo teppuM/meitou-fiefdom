@@ -62,6 +62,7 @@ public sealed partial class FiefdomSystem
     public const string RunnerTitleKey = "runner";
     public const string JailorTitleKey = "jailor";
     public const string TraderTitleKey = "trader";
+    public const string CaravanGuardTitleKey = "caravan-guard";
     public const string GuardPatrolTitleKey = "guard:patrol";
     public const string GuardGateTitleKey = "guard:gate";
     public const string StewardTitleKey = "steward";
@@ -227,6 +228,11 @@ public sealed partial class FiefdomSystem
         if (!traderTitle.IsEmpty)
             foreach (ulong id in _traders.Keys)
                 if (!next.ContainsKey(id)) next[id] = traderTitle;
+
+        var caravanGuardTitle = EffectiveTitle(CaravanGuardTitleKey);
+        if (!caravanGuardTitle.IsEmpty)
+            foreach (ulong id in _caravanGuards.Keys)
+                if (!next.ContainsKey(id)) next[id] = caravanGuardTitle;
 
         // 4. Guards (patrol or gate duty, by their guardhouse's rule).
         var patrolTitle = EffectiveTitle(GuardPatrolTitleKey);

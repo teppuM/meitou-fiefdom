@@ -110,6 +110,11 @@ public sealed partial class FiefdomSystem
     public const string TraderLine = "traders|";
 
     /// <summary>
+    /// The caravan guards' Work tab line key prefix.
+    /// </summary>
+    public const string CaravanGuardLine = "caravan-guards|";
+
+    /// <summary>
     /// Default goods categories exported by town traders (all categories; town reserves are always protected).
     /// </summary>
     public const Goods DefaultTraderGoods = Goods.Food | Goods.Medicine | Goods.Drugs | Goods.Weapons | Goods.Armour | Goods.Bags | Goods.Robotics | Goods.Other;
@@ -130,6 +135,11 @@ public sealed partial class FiefdomSystem
     readonly SortedDictionary<ulong, string> _traders = [];
 
     /// <summary>
+    /// The caravan guards who escort town traders on caravan runs, by lasting id, with their town's key (saved in format 19).
+    /// </summary>
+    readonly SortedDictionary<ulong, string> _caravanGuards = [];
+
+    /// <summary>
     /// Active caravan trips by trader lasting id (saved in format 18).
     /// </summary>
     readonly SortedDictionary<ulong, TraderTrip> _traderTrips = [];
@@ -143,6 +153,11 @@ public sealed partial class FiefdomSystem
     /// How many town traders a town may have: one to start, plus one for every ten residents.
     /// </summary>
     int TraderPlaces(string key) => Math.Max(1, ResidentsOf(key) / 10 + 1);
+
+    /// <summary>
+    /// How many caravan guards a town may have: two per assigned town trader (at least two).
+    /// </summary>
+    int CaravanGuardPlaces(string key) => Math.Max(2, _traders.Count(t => t.Value == key) * 2);
 
     /// <summary>
     /// Lists friendly or neutral NPC towns reachable for trading, sorted by distance from <paramref name="town"/>.
@@ -251,8 +266,93 @@ public sealed partial class FiefdomSystem
             case ClearPost clear when ResidentLasting(world, clear.Character) is var cid and not 0 && _traders.ContainsKey(cid):
                 StopTrader(world, cid);
                 return true;
+
+            case AddWorker add when add.Line.StartsWith(CaravanGuardLine, StringComparison.Ordinal):
+                if (world.Buildings.FindTown(add.Town) is not { } ctown || !IsFiefdom(world, ctown) || KeyOf(ctown) is not { } ckey) return true;
+                ulong cgid = add.Character.IsNone ? IdleResidents(world, ckey).FirstOrDefault() : ResidentLasting(world, add.Character);
+                if (cgid == 0 || _residents[cgid].Town != ckey || IsGuard(cgid) || _caravanGuards.Count(g => g.Value == ckey) >= CaravanGuardPlaces(ckey)) return true;
+                ClearOtherRoles(world, cgid);
+                _caravanGuards[cgid] = ckey;
+                TownOf(ckey).Tell(world.GameHours, $"{_residents[cgid].Name} is now a caravan guard");
+                Log($"{ctown.Name}: {_residents[cgid].Name} is a caravan guard");
+                _dirty = true;
+                return true;
+
+            case RemoveWorker remove when remove.Line.StartsWith(CaravanGuardLine, StringComparison.Ordinal):
+                if (world.Buildings.FindTown(remove.Town) is not { } crt || KeyOf(crt) is not { } crkey) return true;
+                var clast = _caravanGuards.Where(g => g.Value == crkey).Select(g => g.Key).DefaultIfEmpty(0UL).Last();
+                if (clast != 0) StopCaravanGuard(world, clast);
+                return true;
+
+            case ClearPost clear when ResidentLasting(world, clear.Character) is var cgid2 and not 0 && _caravanGuards.ContainsKey(cgid2):
+                StopCaravanGuard(world, cgid2);
+                return true;
         }
         return false;
+    }
+
+    /// <summary>
+    /// Takes a resident off the caravan guards and removes any Bodyguard job given for escorting traders.
+    /// </summary>
+    void StopCaravanGuard(World world, ulong id)
+    {
+        if (!_caravanGuards.Remove(id, out string? key)) return;
+        ClearCaravanBodyguardJob(world, id);
+        if (_residents.TryGetValue(id, out var r)) TownOf(key).Tell(world.GameHours, $"{r.Name} is no longer a caravan guard");
+        _dirty = true;
+    }
+
+    static void ClearCaravanBodyguardJob(World world, ulong id)
+    {
+        var c = world.LastingIds.Find(new LastingId(id));
+        if (c.IsNone || !world.Characters.TryResolveNext(c, out int slot) || world.Characters.Cold(slot) is not { } cold) return;
+        if (cold.Running is { Row: TaskType.Bodyguard }) TaskStart.End(world, slot, TaskEnd.Stopped);
+        for (int i = cold.Jobs.Count - 1; i >= 0; i--)
+            if (cold.Jobs[i].Type == TaskType.Bodyguard) cold.Jobs.RemoveAt(i);
+    }
+
+    /// <summary>
+    /// Pays caravan guards two shifts' wages at a day change.
+    /// </summary>
+    void PayCaravanGuards(World world)
+    {
+        int wage = FiefdomSettings.Current.WagePerShift * 2;
+        var table = world.Characters;
+        foreach (var (id, key) in _caravanGuards.ToList())
+        {
+            if (!_residents.TryGetValue(id, out var r)) { _caravanGuards.Remove(id); continue; }
+            var c = world.LastingIds.Find(new LastingId(id));
+            if (c.IsNone || !table.TryResolveNext(c, out int slot) || table.Cold(slot) is not { } cold) continue;
+            if (world.Squads.Find(cold.SquadId) is not { OwnPurse: true } squad) continue;
+
+            var pay = PayOf(id);
+            long owed = wage;
+            if (world.Player.Money >= owed)
+            {
+                world.Player.Money -= owed;
+                squad.Money += owed;
+                pay.Unpaid = 0;
+                var bill = _lastBill.GetValueOrDefault(key);
+                _lastBill[key] = (bill.Paid + owed, bill.Unpaid);
+            }
+            else
+            {
+                pay.Unpaid++;
+                var bill = _lastBill.GetValueOrDefault(key);
+                _lastBill[key] = (bill.Paid, bill.Unpaid + 1);
+                if (pay.Unpaid >= 3 && CanLeaveOrEvict(world, id))
+                {
+                    TownOf(key).Tell(world.GameHours, $"{r.Name} left the town: unpaid three days running");
+                    StopCaravanGuard(world, id);
+                    _pay.Remove(id);
+                    Evict(world, c);
+                }
+                else
+                {
+                    TownOf(key).Tell(world.GameHours, $"{r.Name} went unpaid and stopped working");
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -343,7 +443,7 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void StepTraders(World world)
     {
-        if (world.Tick % 30 != 0 || _traders.Count == 0) return;
+        if (world.Tick % 30 != 0 || (_traders.Count == 0 && _caravanGuards.Count == 0)) return;
 
         var table = world.Characters;
         foreach (var (id, key) in _traders.ToList())
@@ -407,6 +507,60 @@ public sealed partial class FiefdomSystem
                     DriveTraderTrip(world, town, TownOf(key), id, slot, cold, trip);
                 }
             }
+        }
+
+        StepCaravanGuards(world);
+    }
+
+    /// <summary>
+    /// Pairs each assigned caravan guard with an active trader trip in their town via the game's Bodyguard job, so guards walk beside the trader
+    /// on caravan runs, fight off threats along the road, and rest in town between trips.
+    /// </summary>
+    void StepCaravanGuards(World world)
+    {
+        if (_caravanGuards.Count == 0) return;
+
+        var activeByTown = new Dictionary<string, List<CharacterId>>(StringComparer.Ordinal);
+        foreach (var (tid, trip) in _traderTrips)
+        {
+            var tc = world.LastingIds.Find(new LastingId(tid));
+            if (tc.IsNone || !world.Characters.TryResolveNext(tc, out int tslot) || world.Characters.Cold(tslot) is not { Medical.Dead: false }) continue;
+            if (!activeByTown.TryGetValue(trip.Town, out var list)) activeByTown[trip.Town] = list = [];
+            list.Add(tc);
+        }
+
+        var townIndex = new Dictionary<string, int>(StringComparer.Ordinal);
+        var table = world.Characters;
+        foreach (var (id, key) in _caravanGuards.ToList())
+        {
+            if (!_residents.TryGetValue(id, out var r) || r.Town != key || FindTown(world, key) is null)
+            {
+                StopCaravanGuard(world, id);
+                continue;
+            }
+
+            var c = world.LastingIds.Find(new LastingId(id));
+            if (c.IsNone || !table.TryResolveNext(c, out int slot) || table.Cold(slot) is not { } cold) continue;
+
+            var pay = PayOf(id);
+            bool hasActive = activeByTown.TryGetValue(key, out var targets) && targets.Count > 0;
+            bool hungry = TooHungry(cold, pay, r.Name);
+            bool on = hasActive && pay.Unpaid == 0 && (!hungry || cold.Jobs.Any(j => j.Type == TaskType.Bodyguard));
+
+            if (!on)
+            {
+                ClearCaravanBodyguardJob(world, id);
+                continue;
+            }
+
+            int idx = townIndex.GetValueOrDefault(key);
+            townIndex[key] = idx + 1;
+            var target = targets![idx % targets.Count];
+
+            int existing = cold.Jobs.FindIndex(j => j.Type == TaskType.Bodyguard);
+            if (existing >= 0 && cold.Jobs[existing].Character == target) continue;
+            if (existing >= 0) cold.Jobs.RemoveAt(existing);
+            cold.Jobs.Add(PermaJob.OfCharacter(TaskType.Bodyguard, target));
         }
     }
 

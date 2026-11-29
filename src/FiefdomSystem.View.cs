@@ -398,7 +398,8 @@ public sealed partial class FiefdomSystem
 
         int roleCount = _runners.Count(p => p.Value == state.Key)
             + _jailors.Count(p => p.Value == state.Key)
-            + _traders.Count(p => p.Value == state.Key);
+            + _traders.Count(p => p.Value == state.Key)
+            + _caravanGuards.Count(p => p.Value == state.Key);
         long roleWages = (long)roleCount * defaultShiftWage * 2;
 
         var yesterday = YesterdayTakingsOf(state.Key);
@@ -496,6 +497,18 @@ public sealed partial class FiefdomSystem
             traders, [], state.TraderGoods)
         {
             TitleKey = TraderTitleKey,
+        });
+        var caravanGuards = new List<HolderLine>();
+        foreach (var (id, key) in _caravanGuards)
+        {
+            var c = world.LastingIds.Find(new LastingId(id));
+            if (key == state.Key && !c.IsNone && _residents.TryGetValue(id, out var r))
+                caravanGuards.Add(new HolderLine(c, r.Name, Shift.Always, false, _pay.GetValueOrDefault(id)?.Unpaid > 0));
+        }
+        lines.Add(new WorkLine(CaravanGuardLine + state.Key, "Caravan guards", "escorting traders", PostKind.CaravanGuard,
+            Math.Max(CaravanGuardPlaces(state.Key), caravanGuards.Count), Hours.DayAndNight, caravanGuards, [], Goods.None)
+        {
+            TitleKey = CaravanGuardTitleKey,
         });
         int residentCount = ResidentsOf(state.Key);
         foreach (var kind in FiefdomApi.JobKinds)
@@ -600,6 +613,7 @@ public sealed partial class FiefdomSystem
                 : _runners.ContainsKey(id) ? "porter, day and night"
                 : _jailors.ContainsKey(id) ? "jailor, day and night"
                 : _traders.ContainsKey(id) ? (_traderTrips.TryGetValue(id, out var tr) ? $"trader ({tr.Stage.ToString().ToLowerInvariant()} {tr.DestinationName})" : "town trader")
+                : _caravanGuards.ContainsKey(id) ? "caravan guard"
                 : IsGuard(id) ? $"guard, {((_rules.GetValueOrDefault(r.Home) & BuildingRule.GateDuty) != 0 ? "gates" : "patrol")}, {NameOfSite(world, r.Home)}" : "";
             people.Add(new PersonLine(c, r.Name, post, r.FromPlayer));
         }

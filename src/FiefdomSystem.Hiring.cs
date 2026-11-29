@@ -109,6 +109,7 @@ public sealed partial class FiefdomSystem
         if (_runners.ContainsKey(id)) return "town porter";
         if (_jailors.ContainsKey(id)) return "town jailor";
         if (_traders.ContainsKey(id)) return "town trader";
+        if (_caravanGuards.ContainsKey(id)) return "caravan guard";
         if (_holders.TryGetValue(id, out var h))
             return IsMerchant(world, h) ? "shopkeeper" : $"worker ({NameOfPost(world, h)})";
         return "resident";

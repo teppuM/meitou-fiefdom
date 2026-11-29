@@ -829,7 +829,7 @@ sealed class FiefdomUi : IUiExtension
             string lineLabel = line.CustomWage is { } cw ? $"{line.Name}, {line.Where} ({cw} cats)" : $"{line.Name}, {line.Where}";
             sheet.Cells(($"work-line-{i}", lineLabel, null, 4.6f, false),
                 line.Kind == PostKind.Guard ? ($"work-hours-{i}", line.Gate ? "Gates" : "Patrol", $"duty:{i}", 2.1f, line.Gate)
-                    : line.Kind is PostKind.Runner or PostKind.Jailor or PostKind.Trader ? ($"work-hours-{i}", "Day and night", null, 2.1f, false)
+                    : line.Kind is PostKind.Runner or PostKind.Jailor or PostKind.Trader or PostKind.CaravanGuard ? ($"work-hours-{i}", "Day and night", null, 2.1f, false)
                     : ($"work-hours-{i}", HoursName(line.Hours), $"hours:{i}", 2.1f, line.Hours != Hours.DayAndNight),
                 ($"work-minus-{i}", "-", $"minus:{i}", 0.7f, false),
                 ($"work-n-{i}", $"{line.Holders.Count}/{line.Capacity}", null, 1.2f, false),
@@ -849,7 +849,7 @@ sealed class FiefdomUi : IUiExtension
     {
         sheet.Line("people-title", $"{line.Name}, {line.Where}");
         sheet.Line("people-count", $"{line.Holders.Count} of {line.Capacity} places filled.", note: true);
-        if (line.Kind is PostKind.Guard or PostKind.Runner or PostKind.Jailor or PostKind.Trader)
+        if (line.Kind is PostKind.Guard or PostKind.Runner or PostKind.Jailor or PostKind.Trader or PostKind.CaravanGuard)
         {
             GuardView(sheet, town, line);
             return;
@@ -967,6 +967,11 @@ sealed class FiefdomUi : IUiExtension
             var tbtns = kinds.Select(k => ($"people-tgoods-{(int)k}", GoodsName(k), $"trader-goods:{(int)k}", (town.TraderGoods & k) != 0, true)).ToArray();
             sheet.Buttons(tbtns[..4]);
             sheet.Buttons(tbtns[4..]);
+        }
+        else if (line.Kind == PostKind.CaravanGuard)
+        {
+            sheet.Line("people-cguard-how", "Walks with your town traders on caravan runs and fights off threats along the road. Rests in town between trips.", note: true);
+            sheet.Line("people-cguard-wage", $"Paid two shifts a day ({FiefdomSettings.Current.WagePerShift * 2} cats). Two places per town trader (at least two).", note: true);
         }
         else
         {

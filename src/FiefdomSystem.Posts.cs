@@ -53,6 +53,9 @@ public enum PostKind : byte
 
     /// <summary>A town trader (carries surplus town-stock goods to friendly NPC towns and sells them).</summary>
     Trader,
+
+    /// <summary>A caravan guard (walks with town traders on caravan runs and fights off threats along the road).</summary>
+    CaravanGuard,
 }
 
 /// <summary>
@@ -245,6 +248,7 @@ public sealed partial class FiefdomSystem
         PayRunners(world);
         PayJailors(world);
         PayTraders(world);
+        PayCaravanGuards(world);
         PayGuards(world);
         foreach (var id in _pay.Keys.Where(k => !HasRole(k)).ToList()) _pay.Remove(id);
         foreach (var (town, (paid, unpaid)) in _lastBill) Log($"wages for {town}: {paid} cats paid, {unpaid} unpaid, player has {world.Player.Money}");
@@ -399,9 +403,9 @@ public sealed partial class FiefdomSystem
         _residents.Where(p => p.Value.Town == key && !HasRole(p.Key) && !world.LastingIds.Find(new LastingId(p.Key)).IsNone).Select(p => p.Key);
 
     /// <summary>
-    /// Whether a resident has work: a post, a guard's bed, porters, jailors, or traders.
+    /// Whether a resident has work: a post, a guard's bed, porters, jailors, traders, or caravan guards.
     /// </summary>
-    bool HasRole(ulong id) => _holders.ContainsKey(id) || IsGuard(id) || _runners.ContainsKey(id) || _jailors.ContainsKey(id) || _traders.ContainsKey(id);
+    bool HasRole(ulong id) => _holders.ContainsKey(id) || IsGuard(id) || _runners.ContainsKey(id) || _jailors.ContainsKey(id) || _traders.ContainsKey(id) || _caravanGuards.ContainsKey(id);
 
     /// <summary>
     /// Applies a line command; false when it is not one.
@@ -420,6 +424,7 @@ public sealed partial class FiefdomSystem
                 if (_runners.ContainsKey(id)) StopRunner(world, id);
                 if (_jailors.ContainsKey(id)) StopJailor(world, id);
                 if (_traders.ContainsKey(id)) StopTrader(world, id);
+                if (_caravanGuards.ContainsKey(id)) StopCaravanGuard(world, id);
                 _holders.Remove(id, out var before);
                 if (!AddToLine(world, town, key, add.Line, id) && before is not null) _holders[id] = before;
                 return true;
