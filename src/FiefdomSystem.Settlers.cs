@@ -1358,7 +1358,7 @@ public sealed partial class FiefdomSystem
                 string goal = cold.Ai?.Goal?.Task.Type.ToString() ?? "none";
                 string duty = cold.Ai?.Duty?.Task.Type.ToString() ?? "none";
                 bool patrol = AiSystem.WeighsGoal(world, slot, TaskType.PatrolTown);
-                Log($"minds:   {cold.Name}: role {role}, goal {goal}, duty {duty}, task {(CharacterTask)table.Next[slot].Task}, weighs patrol {patrol}");
+                Log($"minds:   {cold.Name}: role {role}, goal {goal}, duty {duty}, task {(CharacterTask)table.Next[slot].Task}, jobs [{string.Join(", ", cold.Jobs.Select(j => j.Type))}], weighs patrol {patrol}");
                 if (cold.Inventory is { } worn)
                     Log($"minds:     {cold.Name} wears: {string.Join(", ", worn.Items.Where(i => i.Section is { } sec && sec != Carried).Select(i => $"{i.Section} {i.Name}"))}; pack: {string.Join(", ", worn.Items.Where(i => i.Section == Carried).Select(i => $"{i.Name} x{i.Quantity}"))}");
             }

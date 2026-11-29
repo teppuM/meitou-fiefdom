@@ -172,8 +172,9 @@ public sealed partial class FiefdomSystem
         {
             var rec = site.Town;
             if (string.IsNullOrWhiteSpace(rec.Name)) continue;
-            // Skip ruins/nests/camps: only real settlements (Town = 1, Village = 2, Outpost = 3, City = 4).
-            if ((int)rec.Type is < 1 or > 4) continue;
+            // Only real inhabited settlements (Outpost/Waystation = 1, Town = 2, Village = 3; never Ruins = 4 or secret/empty sites).
+            if (rec.Type is not (Meitou.Data.Gameplay.TownType.Outpost or Meitou.Data.Gameplay.TownType.Town or Meitou.Data.Gameplay.TownType.Village)) continue;
+            if (rec.IsSecret || (rec.Residents.Count == 0 && rec.BarSquads.Count == 0)) continue;
             int faction = rec.Faction is { Length: > 0 } fid ? _data.FactionIndex(fid) : -1;
             if (faction < 0 || faction == playerFaction) continue;
             if (AggroSystem.IsEnemy(_data.Relations, playerFaction, faction)) continue;
@@ -306,9 +307,9 @@ public sealed partial class FiefdomSystem
     {
         var c = world.LastingIds.Find(new LastingId(id));
         if (c.IsNone || !world.Characters.TryResolveNext(c, out int slot) || world.Characters.Cold(slot) is not { } cold) return;
-        if (cold.Running is { Row: TaskType.Bodyguard }) TaskStart.End(world, slot, TaskEnd.Stopped);
+        if (cold.Running is { Row: TaskType.Bodyguard or TaskType.StayCloseToTarget }) TaskStart.End(world, slot, TaskEnd.Stopped);
         for (int i = cold.Jobs.Count - 1; i >= 0; i--)
-            if (cold.Jobs[i].Type == TaskType.Bodyguard) cold.Jobs.RemoveAt(i);
+            if (cold.Jobs[i].Type is TaskType.Bodyguard or TaskType.StayCloseToTarget) cold.Jobs.RemoveAt(i);
     }
 
     /// <summary>
@@ -544,8 +545,7 @@ public sealed partial class FiefdomSystem
 
             var pay = PayOf(id);
             bool hasActive = activeByTown.TryGetValue(key, out var targets) && targets.Count > 0;
-            bool hungry = TooHungry(cold, pay, r.Name);
-            bool on = hasActive && pay.Unpaid == 0 && (!hungry || cold.Jobs.Any(j => j.Type == TaskType.Bodyguard));
+            bool on = hasActive && pay.Unpaid == 0;
 
             if (!on)
             {
@@ -557,10 +557,16 @@ public sealed partial class FiefdomSystem
             townIndex[key] = idx + 1;
             var target = targets![idx % targets.Count];
 
-            int existing = cold.Jobs.FindIndex(j => j.Type == TaskType.Bodyguard);
-            if (existing >= 0 && cold.Jobs[existing].Character == target) continue;
-            if (existing >= 0) cold.Jobs.RemoveAt(existing);
+            int bgIdx = cold.Jobs.FindIndex(j => j.Type == TaskType.Bodyguard);
+            int folIdx = cold.Jobs.FindIndex(j => j.Type == TaskType.StayCloseToTarget);
+            if (bgIdx >= 0 && cold.Jobs[bgIdx].Character == target && folIdx >= 0 && cold.Jobs[folIdx].Character == target) continue;
+            for (int i = cold.Jobs.Count - 1; i >= 0; i--)
+                if (cold.Jobs[i].Type is TaskType.Bodyguard or TaskType.StayCloseToTarget) cold.Jobs.RemoveAt(i);
             cold.Jobs.Add(PermaJob.OfCharacter(TaskType.Bodyguard, target));
+            cold.Jobs.Add(PermaJob.OfCharacter(TaskType.StayCloseToTarget, target));
+            DecisionSystem.Request(cold);
+            string traderName = table.TryResolveNext(target, out int ts) && table.Cold(ts) is { } tc ? tc.Name : "trader";
+            Log($"{FindTown(world, key)?.Name ?? key}: caravan guard {r.Name} escorting {traderName}");
         }
     }
 
@@ -620,7 +626,7 @@ public sealed partial class FiefdomSystem
                 trip.ExpectedArrive = world.GameHours + hours;
                 trip.LastWalkTick = 0;
                 state.Tell(world.GameHours, $"{cold.Name} set out for {trip.DestinationName} with {trip.CargoUnits} trade goods");
-                Log($"{town.Name}: trader {cold.Name} outbound to {trip.DestinationName} ({trip.CargoUnits} units, est {hours:0.1}h)");
+                Log($"{town.Name}: trader {cold.Name} outbound to {trip.DestinationName} ({trip.CargoUnits} units, est {hours:0.0}h)");
                 break;
 
             case TraderStage.Outbound:

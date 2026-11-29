@@ -63,6 +63,7 @@ public sealed class FiefdomMod : IMod
         context.AddDebugCommand("Fiefdom: toggle enslave policy (testing)", EnslavePolicyNow);
         context.AddDebugCommand("Fiefdom: open hire talk with first resident (testing)", HireTalkNow);
         context.AddDebugCommand("Fiefdom: hire first resident (testing)", HireResidentNow);
+        context.AddDebugCommand("Fiefdom: manage inventory of first resident (testing)", ManageInventoryNow);
         context.Log($"{FiefdomSystem.RuleRecords.Count} buildings can take rules, {FiefdomSystem.StorageRecords.Count} are storage; {settlers}");
     }
 
@@ -303,6 +304,18 @@ public sealed class FiefdomMod : IMod
         var towns = FiefdomSystem.View.Towns;
         foreach (int town in towns) context.Enqueue(new BringSettlers(town) { Tick = context.Tick });
         return towns.Count == 0 ? "No Fiefdom town." : $"Next group due now in {towns.Count} town(s); an open town with a free bed brings one.";
+    }
+
+    static string ManageInventoryNow(DebugCommandContext context)
+    {
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+            if (town.People.Count > 0)
+            {
+                var target = town.People.FirstOrDefault(p => !p.Post.StartsWith("trader (", StringComparison.Ordinal)) ?? town.People[0];
+                context.Enqueue(new Meitou.Simulation.Carrying.OpenLootOrder([], target.Id) { Tick = context.Tick });
+                return $"Opening inventory of {target.Name}.";
+            }
+        return "No resident in any Fiefdom town.";
     }
 
     static string CosmeticPostNow(DebugCommandContext context)
