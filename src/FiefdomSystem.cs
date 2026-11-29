@@ -40,7 +40,7 @@ public sealed record SetMark(string Site, StorageMark Mark) : SimCommand;
 /// their way, and the residents (keyed by lasting id), all in the mod's own save data. It takes the interface's commands in its serial input
 /// step, checks each against the world, runs the settlers in its slow step, and publishes <see cref="View"/> for the interface.
 /// </summary>
-public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldReady, IStateHashed, ICharacterDeathObserver
+public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, IModSaveData, IWorldReady, IStateHashed, ICharacterDeathObserver
 {
     #region State
 
@@ -220,6 +220,9 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
                     break;
                 case TakeBackSquadCommand back:
                     TakeBackSquad(world, back.SquadId, back.Reason);
+                    break;
+                case SetJobTitle jt:
+                    Apply(world, jt);
                     break;
             }
         }
@@ -567,6 +570,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
             w.Write(cats);
         }
         WriteLent(w);
+        WriteTitles(w);
     }
 
     /// <summary>
@@ -595,6 +599,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
         _shops.Clear();
         _playerCutToday.Clear();
         _lent.Clear();
+        _titles.Clear();
         _loadedLent = null;
         _nextLentKey = 1;
         _adoptJobs = false;
@@ -675,7 +680,11 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
                 _shops[r.ReadString()] = new ShopState { BuySurplus = r.ReadBoolean(), NextTrickle = r.ReadDouble(), TrickleSeq = r.ReadInt32() };
             for (int n = r.ReadInt32(); n > 0; n--) _playerCutToday[r.ReadString()] = r.ReadInt64();
         }
-        if (version >= 17) ReadLent(r);
+        if (version >= 17)
+        {
+            ReadLent(r);
+            if (r.BaseStream.Position < r.BaseStream.Length) ReadTitles(r);
+        }
         _dirty = true;
     }
 
@@ -798,6 +807,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IModSaveData, IWorldRea
             hasher.Add(cats + 800);
         }
         HashLent(ref hasher);
+        HashTitles(ref hasher);
     }
 
     #endregion

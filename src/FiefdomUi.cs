@@ -71,6 +71,12 @@ sealed class FiefdomUi : IUiExtension
     const int PoliciesPerPage = 12;
 
     /// <summary>
+    /// Live text-box drafts for job title editors (keyed by title key), so typing is responsive even while paused and spaces are preserved mid-word.
+    /// </summary>
+    static readonly Dictionary<string, JobTitle> s_titleDrafts = new(StringComparer.Ordinal);
+    static bool s_editCaptainTitle;
+
+    /// <summary>
     /// The extension's id (its registrations' prefix).
     /// </summary>
     public string Id => FiefdomSystem.ModId;
@@ -88,17 +94,19 @@ sealed class FiefdomUi : IUiExtension
     /// The style and action keys, and the node ids.
     /// </summary>
     sealed record Keys(string Panel, string Title, string Text, string Note, string Button, string Chosen, string Small, string SmallChosen,
-        string Backdrop,
-        string Do, Func<string, string> Node);
+        string Input, string Backdrop,
+        string Do, string TextAction, Func<string, string> Node);
 
     /// <summary>
-    /// Registers the panel line, the building buttons, the right-click rows, the styles, the actions and the overlay's windows.
+    /// Registers the panel line, the building buttons, the right-click rows, the display-only title hook, the styles, the actions and the overlay's windows.
     /// </summary>
     public void Register(UiRegistration registration)
     {
         registration.AddTownPanelLines(TownLines);
         registration.AddBuildingActions(BuildingButtons);
         registration.AddCharacterMenuVerbs(MenuRows);
+        registration.AddText(FiefdomSystem.FormatShownText);
+        FiefdomSystem.BindTextRefresh(registration.RefreshText);
 
         var buttonStyle = new UiStyle { Skin = "Kenshi_Button1Skin", Text = Ink, TextAlign = "Center", FontName = "Kenshi_PaintedTextFont_Medium" };
         var keys = new Keys(
@@ -110,8 +118,10 @@ sealed class FiefdomUi : IUiExtension
             Chosen: registration.RegisterStyle("chosen", buttonStyle with { Text = Lit }),
             Small: registration.RegisterStyle("small", buttonStyle with { FontName = "Kenshi_StandardFont_Medium", TextScale = 0.85f }),
             SmallChosen: registration.RegisterStyle("small-chosen", buttonStyle with { FontName = "Kenshi_StandardFont_Medium", TextScale = 0.85f, Text = Lit }),
+            Input: registration.RegisterStyle("input", new UiStyle { Skin = "Kenshi_EditBox", Background = new(0.05f, 0.045f, 0.04f, 0.95f), Text = Ink, FontName = "Kenshi_StandardFont_Medium" }),
             Backdrop: registration.RegisterStyle("backdrop", new UiStyle()),
             Do: registration.RegisterAction("do", c => Do(c.Argument)),
+            TextAction: registration.RegisterAction("text", c => OnText(c.Argument, c.Text)),
             Node: registration.Key);
 
         registration.Contribute(UiSlots.Overlay, frame => BuildConfirm(frame, keys), order: 1003);
@@ -328,6 +338,8 @@ sealed class FiefdomUi : IUiExtension
                 s_peoplePage = 0;
                 s_line = null;
                 s_picking = false;
+                s_editCaptainTitle = false;
+                s_titleDrafts.Clear();
                 break;
             case "race-page":
                 s_racePage = Math.Max(0, s_racePage + Number(value));
@@ -340,6 +352,8 @@ sealed class FiefdomUi : IUiExtension
                 break;
             case "close":
                 s_window = null;
+                s_editCaptainTitle = false;
+                s_titleDrafts.Clear();
                 break;
             case "stop" when window is not null:
                 s_window = null;
@@ -408,10 +422,21 @@ sealed class FiefdomUi : IUiExtension
             case "people" when town is not null && Pick(town.Lines, Number(value)) is { } opened:
                 s_line = opened.Key;
                 s_picking = false;
+                s_editCaptainTitle = false;
+                s_titleDrafts.Clear();
                 break;
             case "people-back":
                 s_line = null;
                 s_picking = false;
+                s_editCaptainTitle = false;
+                s_titleDrafts.Clear();
+                break;
+            case "title-clear" when value.Length > 0:
+                s_titleDrafts[value] = JobTitle.Empty;
+                Send(new SetJobTitle(value, "", "") { Tick = 0 });
+                break;
+            case "toggle-captain-title":
+                s_editCaptainTitle = !s_editCaptainTitle;
                 break;
             case "pick":
                 s_picking = !s_picking;
@@ -451,6 +476,29 @@ sealed class FiefdomUi : IUiExtension
                 Send(new ReclaimResident(settled.Id) { Tick = 0 });
                 break;
         }
+    }
+
+    /// <summary>
+    /// Returns the live draft for <paramref name="titleKey"/> when being edited, else the saved title from <see cref="FiefdomSystem.View"/>.
+    /// </summary>
+    static JobTitle CurrentTitle(string titleKey) =>
+        s_titleDrafts.TryGetValue(titleKey, out var draft) ? draft : FiefdomSystem.View.Titles.GetValueOrDefault(titleKey, JobTitle.Empty);
+
+    /// <summary>
+    /// Handles text changes from the Before / After title edit boxes, updating the live preview immediately and queueing <see cref="SetJobTitle"/>.
+    /// </summary>
+    static void OnText(string argument, string text)
+    {
+        int colon = argument.IndexOf(':');
+        if (colon < 0) return;
+        string side = argument[..colon], titleKey = argument[(colon + 1)..];
+        if (titleKey.Length == 0) return;
+        string raw = text.Replace("\r", "").Replace("\n", "");
+        if (raw.Length > 24) raw = raw[..24];
+        var cur = CurrentTitle(titleKey);
+        var next = side == "before" ? cur with { Before = raw } : side == "after" ? cur with { After = raw } : cur;
+        s_titleDrafts[titleKey] = next;
+        Send(new SetJobTitle(titleKey, next.Before, next.After) { Tick = 0 });
     }
 
     /// <summary>
@@ -543,6 +591,9 @@ sealed class FiefdomUi : IUiExtension
         sheet.Line("set-steward", $"Steward: {town.Steward}");
         sheet.Line("set-steward-note", town.StewardNote, note: true);
         if (!town.StewardId.IsNone) sheet.Buttons(("set-steward-clear", "Remove steward (then you answer every group)", "steward-clear", false));
+        string stewardSample = town.Steward is "none" or "away" ? "Bob"
+            : town.Steward.IndexOf(" (", StringComparison.Ordinal) is int paren and > 0 ? town.Steward[..paren] : town.Steward;
+        sheet.TitleEditor("set-steward-title", FiefdomSystem.StewardTitleKey, stewardSample, "Steward title");
         sheet.Line("set-pull", $"Pull: {town.Pull} of 100");
         sheet.Line("set-pull-why", $"   {string.Join(", ", town.PullReasons)}", note: true);
         sheet.Buttons(("set-cap-down", "Cap -5", "cap:-5", false), ("set-cap", $"Cap: {town.Cap}", "cap:0", false),
@@ -741,6 +792,8 @@ sealed class FiefdomUi : IUiExtension
                 ? $"Buys excess matching goods from Town stock at {FiefdomSettings.Current.MerchantWholesalePercent}% wholesale to resell to visitors."
                 : "Off: stocks only from outside and never touches your town stock.", note: true);
         }
+        if (line.TitleKey.Length > 0)
+            sheet.TitleEditor("people-title-edit", line.TitleKey, line.Holders.Count > 0 ? line.Holders[0].Name : "Bob");
         sheet.Buttons(("people-back", "Back to all work", "people-back", false));
     }
 
@@ -787,7 +840,11 @@ sealed class FiefdomUi : IUiExtension
             sheet.Line("people-duty-how", line.Gate
                 ? "One mans a gate, the rest stand guard; they fight in town and heal each other."
                 : "They patrol between the town's buildings on their shift, fight in town and heal each other; off-shift guards rest in their beds.", note: true);
-            sheet.Line("people-captain", $"Guard captain: {town.Captain} (right-click a character in town to appoint; musters all guards on raids).", note: true);
+            sheet.Cells(("people-captain", $"Guard captain: {town.Captain} (right-click a character in town to appoint).", null, 6.2f, false),
+                ("people-captain-title-btn", s_editCaptainTitle ? "Hide captain title" : "Captain title", "toggle-captain-title", 1.8f, s_editCaptainTitle));
+            if (s_editCaptainTitle)
+                sheet.TitleEditor("people-captain-title", FiefdomSystem.CaptainTitleKey,
+                    town.Captain is "none" or "away" ? "Steve" : town.Captain, "Captain title");
             sheet.Line("people-uniform", town.Uniform.Length == 0
                 ? "Uniform: none, guards wear their own (right-click a character in town: Make their outfit the guard uniform)."
                 : $"Uniform: {town.Uniform}.", note: true);
@@ -815,6 +872,8 @@ sealed class FiefdomUi : IUiExtension
                     sheet.Buttons([.. town.Unposted.Skip(i).Take(3).Select((p, k) => ($"people-person-{i + k}", p.Name, $"add-name:{i + k}", false, true))]);
         }
         else sheet.Line("people-full", guards ? "Every bed is taken: build more beds in this building for more guards." : "Every place is filled.", note: true);
+        if (line.TitleKey.Length > 0)
+            sheet.TitleEditor("people-title-edit", line.TitleKey, line.Holders.Count > 0 ? line.Holders[0].Name : "Bob");
         sheet.Buttons(("people-back", "Back to all work", "people-back", false));
     }
 
@@ -971,6 +1030,48 @@ sealed class FiefdomUi : IUiExtension
                 x += w + 4;
             }
             _y += ButtonH + 4;
+        }
+
+        /// <summary>
+        /// Two side-by-side text boxes (Before and After) with a Clear button and a live preview line beneath, for configuring a job's display-only title.
+        /// </summary>
+        public void TitleEditor(string idPrefix, string titleKey, string sampleName, string heading = "Job title")
+        {
+            var cur = CurrentTitle(titleKey);
+            float room = width - Pad * 2 - 4 * 4, x = Pad;
+            float wLbl1 = room * 0.11f, wBox1 = room * 0.34f, wLbl2 = room * 0.09f, wBox2 = room * 0.34f, wClr = room * 0.12f;
+            _nodes.Add(new UiNode(keys.Node(idPrefix + "-lbl1"), UiNodeKind.Label)
+            {
+                Placement = new(wLbl1, ButtonH, x, _y), Style = keys.Text, Text = "Before:",
+            });
+            x += wLbl1 + 4;
+            _nodes.Add(new UiNode(keys.Node(idPrefix + "-before"), UiNodeKind.TextBox)
+            {
+                Placement = new(wBox1, ButtonH, x, _y), Style = keys.Input, Text = cur.Before, Action = keys.TextAction,
+                Argument = $"before:{titleKey}", MaxLength = 24,
+            });
+            x += wBox1 + 4;
+            _nodes.Add(new UiNode(keys.Node(idPrefix + "-lbl2"), UiNodeKind.Label)
+            {
+                Placement = new(wLbl2, ButtonH, x, _y), Style = keys.Text, Text = "After:",
+            });
+            x += wLbl2 + 4;
+            _nodes.Add(new UiNode(keys.Node(idPrefix + "-after"), UiNodeKind.TextBox)
+            {
+                Placement = new(wBox2, ButtonH, x, _y), Style = keys.Input, Text = cur.After, Action = keys.TextAction,
+                Argument = $"after:{titleKey}", MaxLength = 24,
+            });
+            x += wBox2 + 4;
+            _nodes.Add(new UiNode(keys.Node(idPrefix + "-clear"), UiNodeKind.Button)
+            {
+                Placement = new(wClr, ButtonH, x, _y), Style = keys.Small, Text = "Clear", Action = keys.Do,
+                Argument = $"title-clear:{titleKey}",
+            });
+            _y += ButtonH + 2;
+            string preview = cur.IsEmpty
+                ? $"{sampleName} (no title set; carries across all towns)"
+                : $"{cur.Format(sampleName)} (display only; carries across all towns)";
+            Line(idPrefix + "-preview", $"{heading} preview: {preview}", note: true);
         }
 
         /// <summary>

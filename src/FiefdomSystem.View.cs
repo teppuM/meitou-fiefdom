@@ -23,14 +23,16 @@ public sealed record FiefdomView(
     IReadOnlyDictionary<CharacterId, int> Residents,
     IReadOnlySet<CharacterId> Reclaimable,
     IReadOnlyList<TownArea> Areas,
-    IReadOnlyDictionary<string, CounterShopView> Shops)
+    IReadOnlyDictionary<string, CounterShopView> Shops,
+    IReadOnlyDictionary<string, JobTitle> Titles)
 {
     /// <summary>
     /// Nothing yet: no towns.
     /// </summary>
     public static readonly FiefdomView Empty = new(new HashSet<int>(), new Dictionary<string, int>(), new Dictionary<string, BuildingRule>(),
         new Dictionary<string, StorageMark>(), new HashSet<string>(), new Dictionary<int, TownCounts>(), new Dictionary<int, TownView>(),
-        new Dictionary<CharacterId, int>(), new HashSet<CharacterId>(), [], new Dictionary<string, CounterShopView>());
+        new Dictionary<CharacterId, int>(), new HashSet<CharacterId>(), [], new Dictionary<string, CounterShopView>(),
+        new Dictionary<string, JobTitle>());
 }
 
 /// <summary>
@@ -142,6 +144,11 @@ public sealed record WorkLine(string Key, string Name, string Where, PostKind Ki
     /// For a custom registered job kind: its per-shift wage (0 allowed); null when using the town's standard wage.
     /// </summary>
     public long? CustomWage { get; init; }
+
+    /// <summary>
+    /// Key identifying this job kind for display-only titles (shared across all settlements).
+    /// </summary>
+    public string TitleKey { get; init; } = "";
 }
 
 /// <summary>
@@ -203,8 +210,9 @@ public sealed partial class FiefdomSystem
 
         var inStorehouse = new HashSet<string>(StringComparer.Ordinal);
         var marks = EffectiveMarks(world, siteTown, inStorehouse);
+        RebuildTitles(world);
         return new FiefdomView(towns, siteTown, new Dictionary<string, BuildingRule>(_rules), marks, inStorehouse, Count(siteTown, marks), details,
-            ResidentIds(world), ReclaimableIds(world), areas, shops);
+            ResidentIds(world), ReclaimableIds(world), areas, shops, SnapshotTitles());
     }
 
     /// <summary>
@@ -352,16 +360,19 @@ public sealed partial class FiefdomSystem
                     BuySurplus = BuysSurplusAt(first.Id),
                     Purse = shopSquad?.Money ?? 0,
                     StockCount = shopSquad?.Shop?.Stock.Items.Count ?? 0,
+                    TitleKey = CounterTitleKey,
                 });
             }
             else
             {
                 var custom = FiefdomApi.FindJobKind(posts[0].CustomKind);
                 string name = posts.Count > 1 ? $"{NameOf(posts[0])} x{posts.Count}" : NameOf(posts[0]);
+                string titleKey = custom is not null ? CustomTitleKey(custom.Id) : RecordTitleKey(first.Record, posts[0].Offer);
                 lines.Add(new WorkLine(group.Key, name, where, posts[0].Kind, posts.Sum(p => p.Places),
                     HoursOf(state.Key, group.Key, custom?.DefaultHours ?? Hours.DayAndNight), holders, sites, Goods.None)
                 {
                     CustomWage = custom?.WagePerShift,
+                    TitleKey = titleKey,
                 });
             }
         }
@@ -373,7 +384,10 @@ public sealed partial class FiefdomSystem
                 runners.Add(new HolderLine(c, r.Name, Shift.Always, false, _pay.GetValueOrDefault(id)?.Unpaid > 0));
         }
         lines.Add(new WorkLine(RunnerLine + state.Key, "Porters", "around town", PostKind.Runner, RunnerPlaces(state.Key), Hours.DayAndNight,
-            runners, [], Goods.None));
+            runners, [], Goods.None)
+        {
+            TitleKey = RunnerTitleKey,
+        });
         int residentCount = ResidentsOf(state.Key);
         foreach (var kind in FiefdomApi.JobKinds)
         {
@@ -391,6 +405,7 @@ public sealed partial class FiefdomSystem
                 HoursOf(state.Key, lineKey, kind.DefaultHours), cholders, [], Goods.None)
             {
                 CustomWage = kind.WagePerShift,
+                TitleKey = CustomTitleKey(kind.Id),
             });
         }
         foreach (var house in Guardhouses(world, town))
@@ -416,7 +431,11 @@ public sealed partial class FiefdomSystem
                     holders.Add(new HolderLine(m, r.Name, shift, false, _pay.GetValueOrDefault(cold.LastingId.Value)?.Unpaid > 0));
                 }
             lines.Add(new WorkLine(guardKey, house.Gate ? "Gate guards" : "Patrol guards", $"in the {house.Site.Name}", PostKind.Guard,
-                Math.Max(house.Beds, holders.Count), guardHours, holders, [house.Site.Id], Goods.None) { Gate = house.Gate });
+                Math.Max(house.Beds, holders.Count), guardHours, holders, [house.Site.Id], Goods.None)
+            {
+                Gate = house.Gate,
+                TitleKey = house.Gate ? GuardGateTitleKey : GuardPatrolTitleKey,
+            });
         }
         return lines;
     }

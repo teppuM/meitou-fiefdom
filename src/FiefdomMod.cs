@@ -55,6 +55,7 @@ public sealed class FiefdomMod : IMod
         context.AddDebugCommand("Fiefdom: put the guard uniform in guardhouse armories (testing)", c => StockUniform(c, StockUniformWhere.Armories));
         context.AddDebugCommand("Fiefdom: put the guard uniform in town shops (testing)", c => StockUniform(c, StockUniformWhere.Shops));
         context.AddDebugCommand("Fiefdom: take the first guard off the guards (testing)", GuardOffNow);
+        context.AddDebugCommand("Fiefdom: set job title (testing)", SetTitleNow, hasField: true);
         context.Log($"{FiefdomSystem.RuleRecords.Count} buildings can take rules, {FiefdomSystem.StorageRecords.Count} are storage; {settlers}");
     }
 
@@ -94,6 +95,28 @@ public sealed class FiefdomMod : IMod
                     return $"Taking {guard.Name} off the guards of {line.Name}.";
                 }
         return "No town has a guard to take off.";
+    }
+
+    /// <summary>
+    /// The F10 row for testing: sets or clears a job title ("key|before|after", for example "counter|Merchant|" or "guard:patrol||the Guard").
+    /// With an empty field, sets sample titles for counter ("Merchant"), patrol guards ("the Guard"), and steward ("Steward").
+    /// </summary>
+    static string SetTitleNow(DebugCommandContext context)
+    {
+        if (string.IsNullOrWhiteSpace(context.Field))
+        {
+            context.Enqueue(new SetJobTitle(FiefdomSystem.CounterTitleKey, "Merchant", "") { Tick = context.Tick });
+            context.Enqueue(new SetJobTitle(FiefdomSystem.GuardPatrolTitleKey, "", "the Guard") { Tick = context.Tick });
+            context.Enqueue(new SetJobTitle(FiefdomSystem.StewardTitleKey, "Steward", "") { Tick = context.Tick });
+            return "Set sample titles: Merchant Bob, Bob the Guard, Steward Bob.";
+        }
+        string[] parts = context.Field.Split('|');
+        string key = parts[0].Trim();
+        string before = parts.Length > 1 ? parts[1] : "";
+        string after = parts.Length > 2 ? parts[2] : "";
+        context.Enqueue(new SetJobTitle(key, before, after) { Tick = context.Tick });
+        var preview = new JobTitle(JobTitle.Clean(before), JobTitle.Clean(after));
+        return preview.IsEmpty ? $"Cleared title for {key}." : $"Set title for {key}: {preview.Format("Bob")}.";
     }
 
     /// <summary>

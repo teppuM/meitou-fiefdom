@@ -84,6 +84,12 @@ public sealed record FiefdomJobKind
     /// </summary>
     public long? WagePerShift { get; init; }
 
+    /// <summary>Optional default title prepended before a holder's name (blank by default; editable by the player in the Fiefdom window).</summary>
+    public string? DefaultTitleBefore { get; init; }
+
+    /// <summary>Optional default title appended after a holder's name (blank by default; editable by the player in the Fiefdom window).</summary>
+    public string? DefaultTitleAfter { get; init; }
+
     /// <summary>Whether this kind is a town-wide post with no furniture.</summary>
     public bool IsTownWide => TownPlaces is not null;
 }
@@ -200,5 +206,26 @@ public static class FiefdomApi
     {
         ArgumentNullException.ThrowIfNull(world);
         return SystemOf(world) is { } sys && sys.IsLentSquad(squadId);
+    }
+
+    /// <summary>
+    /// Sets or clears the display-only title for <paramref name="titleKey"/> (shared across all Fiefdom towns) on the simulation thread.
+    /// For a custom job kind registered via <see cref="RegisterJobKind"/>, pass <c>"custom:" + kind.Id</c>.
+    /// </summary>
+    public static bool SetJobTitle(World world, string titleKey, string before, string after)
+    {
+        ArgumentNullException.ThrowIfNull(world);
+        if (SystemOf(world) is not { } sys) return false;
+        sys.Apply(world, new SetJobTitle(titleKey, before, after) { Tick = world.Tick });
+        return true;
+    }
+
+    /// <summary>
+    /// Returns the effective display-only title for <paramref name="titleKey"/> in <paramref name="world"/>.
+    /// </summary>
+    public static JobTitle GetJobTitle(World world, string titleKey)
+    {
+        ArgumentNullException.ThrowIfNull(world);
+        return SystemOf(world) is { } sys ? sys.EffectiveTitle(titleKey) : JobTitle.Empty;
     }
 }
