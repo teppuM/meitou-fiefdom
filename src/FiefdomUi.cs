@@ -93,7 +93,7 @@ sealed class FiefdomUi : IUiExtension
     /// <summary>
     /// The style and action keys, and the node ids.
     /// </summary>
-    sealed record Keys(string Panel, string Title, string Text, string Note, string Button, string Chosen, string Small, string SmallChosen,
+    sealed record Keys(string Panel, string Title, string Text, string LitText, string CenterText, string Note, string Button, string Chosen, string Small, string SmallChosen,
         string Input, string Backdrop,
         string Do, string TextAction, Func<string, string> Node);
 
@@ -113,6 +113,8 @@ sealed class FiefdomUi : IUiExtension
             Panel: registration.RegisterStyle("panel", new UiStyle { Skin = "Kenshi_FloatingPanelSkin", Background = new(0.1f, 0.09f, 0.08f, 0.94f), Text = Ink }),
             Title: registration.RegisterStyle("title", new UiStyle { Text = Ink, TextAlign = "Center", FontName = "Kenshi_StandardFont_Medium" }),
             Text: registration.RegisterStyle("text", new UiStyle { Text = Ink }),
+            LitText: registration.RegisterStyle("lit-text", new UiStyle { Text = Lit, FontName = "Kenshi_StandardFont_Medium" }),
+            CenterText: registration.RegisterStyle("center-text", new UiStyle { Text = Ink, TextAlign = "Center", FontName = "Kenshi_StandardFont_Medium" }),
             Note: registration.RegisterStyle("note", new UiStyle { Text = Dim }),
             Button: registration.RegisterStyle("button", buttonStyle),
             Chosen: registration.RegisterStyle("chosen", buttonStyle with { Text = Lit }),
@@ -1033,45 +1035,68 @@ sealed class FiefdomUi : IUiExtension
         }
 
         /// <summary>
-        /// Two side-by-side text boxes (Before and After) with a Clear button and a live preview line beneath, for configuring a job's display-only title.
+        /// Job title editor: top row shows the heading and a prominent gold live preview ("Shown as: Merchant Bob"); second row lays out
+        /// Prefix box, the character's name between them, Suffix box, and Clear button so it reads left-to-right.
         /// </summary>
         public void TitleEditor(string idPrefix, string titleKey, string sampleName, string heading = "Job title")
         {
             var cur = CurrentTitle(titleKey);
-            float room = width - Pad * 2 - 4 * 4, x = Pad;
-            float wLbl1 = room * 0.11f, wBox1 = room * 0.34f, wLbl2 = room * 0.09f, wBox2 = room * 0.34f, wClr = room * 0.12f;
+            _y += 4;
+
+            // Row 1: heading on the left, prominent live preview on the right (gold when a title is set).
+            float fullW = width - Pad * 2 - 6;
+            float wHead = fullW * 0.36f, wPrev = fullW * 0.64f;
+            _nodes.Add(new UiNode(keys.Node(idPrefix + "-head"), UiNodeKind.Label)
+            {
+                Placement = new(wHead, LineH, Pad, _y), Style = keys.Text, Text = $"{heading} (all towns):",
+            });
+            string previewText = cur.IsEmpty
+                ? $"Shown as: {sampleName} (no title)"
+                : $"Shown as: {cur.Format(sampleName)}";
+            _nodes.Add(new UiNode(keys.Node(idPrefix + "-preview"), UiNodeKind.Label)
+            {
+                Placement = new(wPrev, LineH, Pad + wHead + 6, _y), Style = cur.IsEmpty ? keys.Text : keys.LitText, Text = previewText,
+            });
+            _y += LineH + 2;
+
+            // Row 2: Prefix [ box ]  <name>  Suffix [ box ]  [ Clear ]
+            float room = width - Pad * 2 - 4 * 5, x = Pad;
+            float wPreLbl = room * 0.10f, wPreBox = room * 0.27f, wName = room * 0.16f, wSufLbl = room * 0.10f, wSufBox = room * 0.25f, wClr = room * 0.12f;
+            string midName = sampleName.Length <= 13 ? sampleName : sampleName[..11] + "..";
+
             _nodes.Add(new UiNode(keys.Node(idPrefix + "-lbl1"), UiNodeKind.Label)
             {
-                Placement = new(wLbl1, ButtonH, x, _y), Style = keys.Text, Text = "Before:",
+                Placement = new(wPreLbl, ButtonH, x, _y), Style = keys.Text, Text = "Prefix:",
             });
-            x += wLbl1 + 4;
+            x += wPreLbl + 4;
             _nodes.Add(new UiNode(keys.Node(idPrefix + "-before"), UiNodeKind.TextBox)
             {
-                Placement = new(wBox1, ButtonH, x, _y), Style = keys.Input, Text = cur.Before, Action = keys.TextAction,
+                Placement = new(wPreBox, ButtonH, x, _y), Style = keys.Input, Text = cur.Before, Action = keys.TextAction,
                 Argument = $"before:{titleKey}", MaxLength = 24,
             });
-            x += wBox1 + 4;
+            x += wPreBox + 4;
+            _nodes.Add(new UiNode(keys.Node(idPrefix + "-mid"), UiNodeKind.Label)
+            {
+                Placement = new(wName, ButtonH, x, _y), Style = keys.CenterText, Text = midName,
+            });
+            x += wName + 4;
             _nodes.Add(new UiNode(keys.Node(idPrefix + "-lbl2"), UiNodeKind.Label)
             {
-                Placement = new(wLbl2, ButtonH, x, _y), Style = keys.Text, Text = "After:",
+                Placement = new(wSufLbl, ButtonH, x, _y), Style = keys.Text, Text = "Suffix:",
             });
-            x += wLbl2 + 4;
+            x += wSufLbl + 4;
             _nodes.Add(new UiNode(keys.Node(idPrefix + "-after"), UiNodeKind.TextBox)
             {
-                Placement = new(wBox2, ButtonH, x, _y), Style = keys.Input, Text = cur.After, Action = keys.TextAction,
+                Placement = new(wSufBox, ButtonH, x, _y), Style = keys.Input, Text = cur.After, Action = keys.TextAction,
                 Argument = $"after:{titleKey}", MaxLength = 24,
             });
-            x += wBox2 + 4;
+            x += wSufBox + 4;
             _nodes.Add(new UiNode(keys.Node(idPrefix + "-clear"), UiNodeKind.Button)
             {
                 Placement = new(wClr, ButtonH, x, _y), Style = keys.Small, Text = "Clear", Action = keys.Do,
                 Argument = $"title-clear:{titleKey}",
             });
-            _y += ButtonH + 2;
-            string preview = cur.IsEmpty
-                ? $"{sampleName} (no title set; carries across all towns)"
-                : $"{cur.Format(sampleName)} (display only; carries across all towns)";
-            Line(idPrefix + "-preview", $"{heading} preview: {preview}", note: true);
+            _y += ButtonH + 6;
         }
 
         /// <summary>
