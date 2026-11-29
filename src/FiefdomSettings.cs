@@ -78,4 +78,10 @@ public sealed class FiefdomSettings
     /// </summary>
     [Setting("Inn bed price per night (cats)", Hint = "What each visiting traveller pays you for a bed for the night in a public building marked Lives here: Guests. 0: free beds.", Min = 0, Max = 500, Step = 10)]
     public int InnNightPrice { get; set; } = 100;
+
+    /// <summary>
+    /// Base hiring fee in cats when recruiting a townsperson directly into your squad through conversation (higher-skilled townspeople cost more).
+    /// </summary>
+    [Setting("Hiring fee for townspeople (base cats)", Hint = "Base fee in cats to hire a townsperson directly into your squad through dialogue. Skilled townspeople ask for more above this base. 0: free.", Min = 0, Max = 25000, Step = 500)]
+    public int HireBaseFee { get; set; } = 3000;
 }

@@ -309,12 +309,12 @@ public sealed partial class FiefdomSystem
         }
         if (GuardSquad(world, town, house) is not { } squad) return;
 
-        if (_holders.Remove(id)) DropGiven(world, id);
         if (!MoveTo(world, c, squad))
         {
             Log($"{town.Name}: {r.Name} could not join the guards (squad {squad.Id} full?)");
             return;
         }
+        ClearOtherRoles(world, id);
         _residents[id] = r with { Home = site };
         TownOf(key).Tell(world.GameHours, $"{r.Name} joined the guards at the {house.Site.Name}");
         Log($"{town.Name}: {r.Name} joined the guards at the {house.Site.Name} ({site}), squad {squad.Id}");

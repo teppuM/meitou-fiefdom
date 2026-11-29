@@ -60,6 +60,8 @@ public sealed partial class FiefdomSystem
     /// <summary>Well-known title keys shared across all Fiefdom towns.</summary>
     public const string CounterTitleKey = "counter";
     public const string RunnerTitleKey = "runner";
+    public const string JailorTitleKey = "jailor";
+    public const string TraderTitleKey = "trader";
     public const string GuardPatrolTitleKey = "guard:patrol";
     public const string GuardGateTitleKey = "guard:gate";
     public const string StewardTitleKey = "steward";
@@ -210,11 +212,21 @@ public sealed partial class FiefdomSystem
             if (!title.IsEmpty) next[id] = title;
         }
 
-        // 3. Porters / food runners.
+        // 3. Porters / food runners, jailors, and town traders.
         var runnerTitle = EffectiveTitle(RunnerTitleKey);
         if (!runnerTitle.IsEmpty)
             foreach (ulong id in _runners.Keys)
                 if (!next.ContainsKey(id)) next[id] = runnerTitle;
+
+        var jailorTitle = EffectiveTitle(JailorTitleKey);
+        if (!jailorTitle.IsEmpty)
+            foreach (ulong id in _jailors.Keys)
+                if (!next.ContainsKey(id)) next[id] = jailorTitle;
+
+        var traderTitle = EffectiveTitle(TraderTitleKey);
+        if (!traderTitle.IsEmpty)
+            foreach (ulong id in _traders.Keys)
+                if (!next.ContainsKey(id)) next[id] = traderTitle;
 
         // 4. Guards (patrol or gate duty, by their guardhouse's rule).
         var patrolTitle = EffectiveTitle(GuardPatrolTitleKey);

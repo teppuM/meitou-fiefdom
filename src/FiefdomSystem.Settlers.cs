@@ -264,7 +264,7 @@ public sealed partial class FiefdomSystem
                 Apply(world, surplus);
                 break;
             default:
-                if (ApplyGuard(world, command) || ApplyRunners(world, command) || ApplyPost(world, command) || ApplyLine(world, command)) break;
+                if (ApplyGuard(world, command) || ApplyRunners(world, command) || ApplyJailors(world, command) || ApplyTraders(world, command) || ApplyPost(world, command) || ApplyLine(world, command)) break;
                 if (TownCommandTarget(world, command) is not { } target) return;
                 ApplyToTown(world, target.Town, target.State, command, now);
                 break;
@@ -582,21 +582,19 @@ public sealed partial class FiefdomSystem
         }
 
         ulong id = cold.LastingId.Value;
-        _holders.Remove(id);
-        _runners.Remove(id);
-        DropGiven(world, id);
+        if (!MoveTo(world, character, target))
+        {
+            world.Post($"{resident.Name} could not rejoin {target.Name}.");
+            return;
+        }
+
+        ClearOtherRoles(world, id);
         _pay.Remove(id);
         _starvingSince.Remove(id);
         _hunts.Remove(character);
         _trips.Remove(id);
         _carrying.Remove(id);
         _shareOwed.Remove(id);
-
-        if (!MoveTo(world, character, target))
-        {
-            world.Post($"{resident.Name} could not rejoin {target.Name}.");
-            return;
-        }
 
         _residents.Remove(id);
         TownOf(resident.Town).Tell(world.GameHours, $"{resident.Name} rejoined your squad");

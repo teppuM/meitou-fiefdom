@@ -127,6 +127,7 @@ sealed class FiefdomUi : IUiExtension
             Node: registration.Key);
 
         registration.Contribute(UiSlots.Overlay, frame => BuildConfirm(frame, keys), order: 1003);
+        registration.Contribute(UiSlots.Overlay, frame => BuildHireTalk(frame, keys), order: 1002);
         registration.Contribute(UiSlots.Overlay, frame => BuildWindow(frame, keys), order: 1000);
         registration.Contribute(UiSlots.Overlay, frame => BuildNotice(frame, keys), order: 999);
     }
@@ -186,6 +187,17 @@ sealed class FiefdomUi : IUiExtension
 
         if (view.Shops.TryGetValue(site, out var shop)) return [ShopButton(shop)];
         if (view.Marks.TryGetValue(site, out var mark)) return [MarkButton(context, site, mark)];
+        if (view.CosmeticEligible.Contains(site))
+        {
+            bool marked = view.CosmeticPosts.Contains(site);
+            return
+            [
+                new UiBuildingAction(marked ? "Work post: Yes" : "Work post: No",
+                    marked ? "This cosmetic furniture is a Fiefdom work post (staff it on the Work tab). Press to unmark it."
+                        : "Mark this cosmetic furniture as a Fiefdom work post so a resident can be assigned to staff it.",
+                    () => context.Enqueue(new SetCosmeticPost(site, !marked) { Tick = context.Tick })),
+            ];
+        }
         if (building.Record is not { } record || !FiefdomSystem.RuleRecords.Contains(record)) return [];
 
         var rules = view.Rules.GetValueOrDefault(site);
@@ -274,6 +286,11 @@ sealed class FiefdomUi : IUiExtension
                 var rid = target.Id;
                 rows.Add(new UiMenuVerb("Rejoin squad", () => Send(new ReclaimResident(rid) { Tick = 0 })));
             }
+            else
+            {
+                var hid = target.Id;
+                rows.Add(new UiMenuVerb("Talk / Hire into squad", () => Send(new StartHireTalk(CharacterId.None, hid) { Tick = 0 })));
+            }
         }
 
         var at = new Vector2(target.Position.X, target.Position.Z);
@@ -316,6 +333,28 @@ sealed class FiefdomUi : IUiExtension
         sheet.Line("confirm-text", $"They leave {confirm.Town} and your faction for good, as a dismissed character does.", note: true);
         sheet.Buttons(("confirm-yes", "Evict", "evict", false), ("confirm-no", "Cancel", "cancel-evict", false));
         return sheet.Centred(frame.Viewport, "confirm", keys.Do, "cancel-evict");
+    }
+
+    /// <summary>
+    /// The townsperson hiring conversation panel: their spoken line, stat summary, and choices to hire or leave.
+    /// </summary>
+    static UiNode BuildHireTalk(UiFrameContext frame, Keys keys)
+    {
+        if (FiefdomSystem.View.HireTalk is not { } talk) return new UiNode(keys.Node("hire-backdrop")) { Visible = false };
+
+        var sheet = new Sheet(keys, 560);
+        sheet.Title("hire-title", $"{talk.Name} ({talk.Role})");
+        int lineIdx = 0;
+        foreach (string part in WrapText($"\"{talk.Line}\"", 72))
+            sheet.Line($"hire-line-{lineIdx++}", part);
+        if (talk.StatsSummary.Length > 0) sheet.Line("hire-stats", $"Skills: {talk.StatsSummary}", note: true);
+        sheet.Line("hire-money", $"Your money: {talk.PlayerMoney:N0} cats", note: true);
+        string acceptLabel = talk.Fee > 0
+            ? (talk.CanAfford ? $"1. Here is {talk.Fee:N0} cats. Welcome to the squad." : $"1. Need {talk.Fee:N0} cats to hire")
+            : "1. Welcome to the squad.";
+        sheet.Buttons(("hire-accept", acceptLabel, "hire-accept", talk.CanAfford));
+        sheet.Buttons(("hire-close", "2. Maybe another time.", "hire-close", false));
+        return sheet.Centred(frame.Viewport, "hire", keys.Do, "hire-close");
     }
 
     #endregion
@@ -477,6 +516,49 @@ sealed class FiefdomUi : IUiExtension
             case "reclaim" when town is not null && Pick(town.People, Number(value)) is { FromPlayer: true } settled:
                 Send(new ReclaimResident(settled.Id) { Tick = 0 });
                 break;
+            case "enslave" when town is not null:
+                Send(new SetEnslavePolicy(town.Number, !town.EnslavePrisoners) { Tick = 0 });
+                break;
+            case "trader-dest" when town is not null:
+                string nextDest = NextTradeDestination(town);
+                Send(new SetTraderDestination(town.Number, nextDest) { Tick = 0 });
+                break;
+            case "trader-goods" when town is not null:
+                var kind = (Goods)Number(value);
+                bool on = (town.TraderGoods & kind) == 0;
+                Send(new SetTraderGoods(town.Number, kind, on) { Tick = 0 });
+                break;
+            case "hire-accept":
+                if (FiefdomSystem.View.HireTalk is { CanAfford: true } openHire)
+                    Send(new HireResident(openHire.Resident) { Tick = 0 });
+                break;
+            case "hire-close":
+                Send(new CloseHireTalk { Tick = 0 });
+                break;
+        }
+    }
+
+    static string NextTradeDestination(TownView town)
+    {
+        if (town.TradeTowns.Count == 0) return "";
+        if (string.IsNullOrEmpty(town.TraderDestination)) return town.TradeTowns[0].Id;
+        for (int i = 0; i < town.TradeTowns.Count; i++)
+            if (town.TradeTowns[i].Id == town.TraderDestination)
+                return i + 1 < town.TradeTowns.Count ? town.TradeTowns[i + 1].Id : "";
+        return "";
+    }
+
+    static IEnumerable<string> WrapText(string text, int maxChars)
+    {
+        if (text.Length <= maxChars) { yield return text; yield break; }
+        int start = 0;
+        while (start < text.Length)
+        {
+            if (text.Length - start <= maxChars) { yield return text[start..]; yield break; }
+            int cut = text.LastIndexOf(' ', start + maxChars, maxChars);
+            if (cut <= start) cut = start + maxChars;
+            yield return text[start..cut];
+            start = cut + (cut < text.Length && text[cut] == ' ' ? 1 : 0);
         }
     }
 
@@ -578,7 +660,16 @@ sealed class FiefdomUi : IUiExtension
         sheet.Line("town-buildings", $"Buildings: {counts.Buildings}. Residents live in {counts.Homes}; every box is town stock in {counts.Storehouses}.");
         sheet.Line("town-posts", $"Work posts: {town.Posts.Count} (see the Work tab).");
         sheet.Line("town-boxes", $"Storage boxes: {counts.Boxes} ({counts.TownStock} town stock, {counts.Boxes - counts.TownStock} kept for you)");
-        sheet.Line("town-how-1", "What a building is for comes from its furniture: beds, machines, counters, turrets.", note: true);
+        var b = town.Budget;
+        string netSign = b.NetPerDay >= 0 ? "+" : "";
+        sheet.Line("town-budget-head", "Daily budget (estimate):");
+        sheet.Line("town-budget-wages",
+            $"   Projected wages: -{b.TotalWagesPerDay:N0} cats/day (workers {b.WorkerWagesPerDay:N0}, guards {b.GuardWagesPerDay:N0}, town roles {b.RoleWagesPerDay:N0})", note: true);
+        sheet.Line("town-budget-takings",
+            $"   Yesterday's takings: +{b.YesterdayTakings:N0} cats (merchant cuts {b.YesterdayMerchantCut:N0}, direct & inn {b.YesterdayDirectSales:N0}, traders {b.YesterdayTraderProfit:N0})", note: true);
+        sheet.Line("town-budget-net",
+            $"   Net: {netSign}{b.NetPerDay:N0} cats/day   |   Today's takings so far: +{b.TodayTakings:N0} cats");
+        sheet.Line("town-how-1", "A building's use comes from its furniture (or cosmetic pieces marked as work posts).", note: true);
         sheet.Line("town-how-2", "Select a building to let residents live there; select a box to make it town stock or keep it for yourself.", note: true);
         sheet.Line("town-how-3", "A building's own Open to public switch decides whether outsiders may come in.", note: true);
     }
@@ -716,7 +807,8 @@ sealed class FiefdomUi : IUiExtension
         sheet.Line("work-count", $"Residents: {town.Residents}. At work: {town.Residents - town.Unposted.Count}. Without a post: {town.Unposted.Count}.");
         string bill = town.LastPaid > 0 || town.LastUnpaid > 0
             ? $" Last day change: {town.LastPaid} cats paid{(town.LastUnpaid > 0 ? $", {town.LastUnpaid} went unpaid" : "")}." : "";
-        sheet.Line("work-wage", $"Wage: {FiefdomSettings.Current.WagePerShift} cats a shift worked, guards {FiefdomSettings.Current.GuardWagePerDay} a day, from your money.{bill}", note: true);
+        string estNet = town.Budget.NetPerDay >= 0 ? $"+{town.Budget.NetPerDay:N0}" : $"{town.Budget.NetPerDay:N0}";
+        sheet.Line("work-wage", $"Est. daily: -{town.Budget.TotalWagesPerDay:N0} cats wages, +{town.Budget.YesterdayTakings:N0} yesterday's takings (net {estNet} cats/day).{bill}", note: true);
         sheet.Line("work-share", $"Merchants take no wage: they run their own shop (15% discount for you, {FiefdomSettings.Current.PlayerSalesCutPercent}% of visitor sales paid to you).", note: true);
         sheet.Line("work-how", $"Day {FiefdomSystem.DayShiftStarts}:00 to {FiefdomSystem.NightShiftStarts}:00, night the rest. Workers step away to eat when hungry.", note: true);
         if (town.Unposted.Count > 0)
@@ -737,7 +829,7 @@ sealed class FiefdomUi : IUiExtension
             string lineLabel = line.CustomWage is { } cw ? $"{line.Name}, {line.Where} ({cw} cats)" : $"{line.Name}, {line.Where}";
             sheet.Cells(($"work-line-{i}", lineLabel, null, 4.6f, false),
                 line.Kind == PostKind.Guard ? ($"work-hours-{i}", line.Gate ? "Gates" : "Patrol", $"duty:{i}", 2.1f, line.Gate)
-                    : line.Kind == PostKind.Runner ? ($"work-hours-{i}", "Day and night", null, 2.1f, false)
+                    : line.Kind is PostKind.Runner or PostKind.Jailor or PostKind.Trader ? ($"work-hours-{i}", "Day and night", null, 2.1f, false)
                     : ($"work-hours-{i}", HoursName(line.Hours), $"hours:{i}", 2.1f, line.Hours != Hours.DayAndNight),
                 ($"work-minus-{i}", "-", $"minus:{i}", 0.7f, false),
                 ($"work-n-{i}", $"{line.Holders.Count}/{line.Capacity}", null, 1.2f, false),
@@ -757,7 +849,7 @@ sealed class FiefdomUi : IUiExtension
     {
         sheet.Line("people-title", $"{line.Name}, {line.Where}");
         sheet.Line("people-count", $"{line.Holders.Count} of {line.Capacity} places filled.", note: true);
-        if (line.Kind is PostKind.Guard or PostKind.Runner)
+        if (line.Kind is PostKind.Guard or PostKind.Runner or PostKind.Jailor or PostKind.Trader)
         {
             GuardView(sheet, town, line);
             return;
@@ -805,6 +897,10 @@ sealed class FiefdomUi : IUiExtension
     /// </summary>
     static void PoliciesTab(Sheet sheet, TownView town)
     {
+        sheet.Buttons(("policy-enslave", town.EnslavePrisoners ? "Enslave caged prisoners: On" : "Enslave caged prisoners: Off", "enslave", town.EnslavePrisoners, true));
+        sheet.Line("policy-enslave-how", town.EnslavePrisoners
+            ? "On: town jailors shackle and enslave non-player prisoners held in your town's cages."
+            : "Off: town jailors lock downed hostiles in cages and feed them without enslaving them.", note: true);
         sheet.Line("policy-how", "Guards attack anyone of a marked race who comes inside the town.", note: true);
         sheet.Line("policy-how-2", "Attacks cost you with that race's factions. Lists who came near this week.", note: true);
         if (town.Policies.Count == 0)
@@ -852,6 +948,25 @@ sealed class FiefdomUi : IUiExtension
                 : $"Uniform: {town.Uniform}.", note: true);
             sheet.Line("people-armory", "Guards change into it at a storage box inside this guardhouse (its armory); porters restock it from town stock, and guards buy missing pieces at town shops.", note: true);
             sheet.Line("people-orders", "Guards are not yours to command: like residents, they keep to their duty on their own.", note: true);
+        }
+        else if (line.Kind == PostKind.Jailor)
+        {
+            sheet.Line("people-jailor-how", "Day and night they carry downed hostiles into free town cages, feed hungry prisoners from town stock, and shackle prisoners when the enslaving policy is on.", note: true);
+            sheet.Line("people-jailor-wage", $"Paid two shifts a day ({FiefdomSettings.Current.WagePerShift * 2} cats). One jailor for every four cages (at least one).", note: true);
+        }
+        else if (line.Kind == PostKind.Trader)
+        {
+            sheet.Line("people-trader-how", "Loads surplus goods from town stock (above town reserves), travels to a friendly town to sell them for you, and returns home.", note: true);
+            sheet.Line("people-trader-wage", $"Paid two shifts a day ({FiefdomSettings.Current.WagePerShift * 2} cats). Sale proceeds go straight to your money.", note: true);
+            string destName = "Nearest friendly town";
+            if (!string.IsNullOrEmpty(town.TraderDestination))
+                destName = town.TradeTowns.FirstOrDefault(t => t.Id == town.TraderDestination)?.Name ?? "Nearest friendly town";
+            sheet.Buttons(("people-trader-dest", $"Destination: {destName}", "trader-dest", !string.IsNullOrEmpty(town.TraderDestination), true));
+            sheet.Line("people-trader-goods", "Surplus goods to export:", note: true);
+            Goods[] kinds = [Goods.Food, Goods.Medicine, Goods.Drugs, Goods.Weapons, Goods.Armour, Goods.Bags, Goods.Robotics, Goods.Other];
+            var tbtns = kinds.Select(k => ($"people-tgoods-{(int)k}", GoodsName(k), $"trader-goods:{(int)k}", (town.TraderGoods & k) != 0, true)).ToArray();
+            sheet.Buttons(tbtns[..4]);
+            sheet.Buttons(tbtns[4..]);
         }
         else
         {

@@ -118,6 +118,21 @@ public sealed class TownState
     public SortedDictionary<string, double> Seen { get; } = new(StringComparer.Ordinal);
 
     /// <summary>
+    /// Town policy: when on, town jailors shackle and enslave non-player prisoners held in the town's cages (saved in format 18).
+    /// </summary>
+    public bool EnslavePrisoners { get; set; }
+
+    /// <summary>
+    /// Destination NPC town id for town traders (empty: nearest friendly town; saved in format 18).
+    /// </summary>
+    public string TraderDestination { get; set; } = "";
+
+    /// <summary>
+    /// Goods categories exported by town traders from town stock above reserve (saved in format 18).
+    /// </summary>
+    public Goods TraderGoods { get; set; } = FiefdomSystem.DefaultTraderGoods;
+
+    /// <summary>
     /// Adds a line to the news, dropping the oldest past <see cref="NewsLines"/>.
     /// </summary>
     public void Tell(double hours, string line)
@@ -163,11 +178,14 @@ public sealed class TownState
         w.Write(Captain);
         w.Write(Uniform.Count);
         foreach (string entry in Uniform) w.Write(entry);
+        w.Write(EnslavePrisoners);
+        w.Write(TraderDestination);
+        w.Write((int)TraderGoods);
     }
 
     /// <summary>
     /// Reads what <see cref="Write"/> wrote, in the save data's format <paramref name="version"/> (format 2 had no hungry leavings, formats before
-    /// 7 no policies, before 8 no visits, before 15 no guard captain, before 16 no uniform).
+    /// 7 no policies, before 8 no visits, before 15 no guard captain, before 16 no uniform, before 18 no enslave policy or trader settings).
     /// </summary>
     public static TownState Read(BinaryReader r, int version)
     {
@@ -192,6 +210,12 @@ public sealed class TownState
         if (version >= 15) town.Captain = r.ReadUInt64();
         if (version >= 16)
             for (int n = r.ReadInt32(); n > 0; n--) town.Uniform.Add(r.ReadString());
+        if (version >= 18)
+        {
+            town.EnslavePrisoners = r.ReadBoolean();
+            town.TraderDestination = r.ReadString();
+            town.TraderGoods = (Goods)r.ReadInt32();
+        }
         return town;
     }
 
@@ -216,6 +240,9 @@ public sealed class TownState
         h.Add(Leavings.Count);
         foreach (string race in AttackOnSight) h.Add(Meitou.Simulation.Rng.StableHash(race) + 1);
         h.Add(Seen.Count);
+        h.Add(EnslavePrisoners ? 1 : 0);
+        h.Add(Meitou.Simulation.Rng.StableHash(TraderDestination));
+        h.Add((int)TraderGoods);
     }
 }
 

@@ -158,6 +158,7 @@ public sealed partial class FiefdomSystem
             else
             {
                 world.Player.Money += price;
+                RecordDirectTaking(state.Key, price);
                 touchedCounters = true;
                 Log($"group {group.Serial}: {table.Cold(slot)!.Name} bought {one.Name} from player counter for {price}");
             }
@@ -288,6 +289,7 @@ public sealed partial class FiefdomSystem
         {
             squad.Money -= paid;
             world.Player.Money += paid;
+            RecordDirectTaking(state.Key, paid);
         }
         for (int i = 0; i < count; i++) world.GiveOrder(sleepers[i], TaskType.UseBed, site: freeBeds[i].Id);
 

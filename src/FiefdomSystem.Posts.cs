@@ -44,6 +44,15 @@ public enum PostKind : byte
 
     /// <summary>A custom work post kind registered by another code mod via <see cref="FiefdomApi.RegisterJobKind"/>.</summary>
     Custom,
+
+    /// <summary>A piece of cosmetic furniture marked by the player as a work post.</summary>
+    Cosmetic,
+
+    /// <summary>A town jailor (cages downed hostiles, enslaves caged prisoners when policy allows, and feeds hungry prisoners).</summary>
+    Jailor,
+
+    /// <summary>A town trader (carries surplus town-stock goods to friendly NPC towns and sells them).</summary>
+    Trader,
 }
 
 /// <summary>
@@ -234,6 +243,8 @@ public sealed partial class FiefdomSystem
             }
         }
         PayRunners(world);
+        PayJailors(world);
+        PayTraders(world);
         PayGuards(world);
         foreach (var id in _pay.Keys.Where(k => !HasRole(k)).ToList()) _pay.Remove(id);
         foreach (var (town, (paid, unpaid)) in _lastBill) Log($"wages for {town}: {paid} cats paid, {unpaid} unpaid, player has {world.Player.Money}");
@@ -264,6 +275,7 @@ public sealed partial class FiefdomSystem
         {
             PostKind.Turret => TaskType.UseTurret,
             PostKind.Counter => (TaskType)MerchantRow,
+            PostKind.Cosmetic => (TaskType)StandPostRow,
             PostKind.Offer or PostKind.Custom => (TaskType)Offer,
             _ => TaskType.OperateMachinery,
         };
@@ -387,9 +399,9 @@ public sealed partial class FiefdomSystem
         _residents.Where(p => p.Value.Town == key && !HasRole(p.Key) && !world.LastingIds.Find(new LastingId(p.Key)).IsNone).Select(p => p.Key);
 
     /// <summary>
-    /// Whether a resident has work: a post, a guard's bed or the food runners.
+    /// Whether a resident has work: a post, a guard's bed, porters, jailors, or traders.
     /// </summary>
-    bool HasRole(ulong id) => _holders.ContainsKey(id) || IsGuard(id) || _runners.ContainsKey(id);
+    bool HasRole(ulong id) => _holders.ContainsKey(id) || IsGuard(id) || _runners.ContainsKey(id) || _jailors.ContainsKey(id) || _traders.ContainsKey(id);
 
     /// <summary>
     /// Applies a line command; false when it is not one.
@@ -406,6 +418,8 @@ public sealed partial class FiefdomSystem
                 ulong id = add.Character.IsNone ? IdleResidents(world, key).FirstOrDefault() : ResidentLasting(world, add.Character);
                 if (id == 0 || _residents[id].Town != key || IsGuard(id)) return true;
                 if (_runners.ContainsKey(id)) StopRunner(world, id);
+                if (_jailors.ContainsKey(id)) StopJailor(world, id);
+                if (_traders.ContainsKey(id)) StopTrader(world, id);
                 _holders.Remove(id, out var before);
                 if (!AddToLine(world, town, key, add.Line, id) && before is not null) _holders[id] = before;
                 return true;
@@ -458,7 +472,7 @@ public sealed partial class FiefdomSystem
     /// building of the town, one post per building and job. Another mod's job covers no other building: the game keeps one job of a mod's type per
     /// character, so a second building would move the job, not add one (docs/modding.md "Mod jobs").
     /// </summary>
-    static IEnumerable<WorkPost> WorkPosts(World world, int town)
+    IEnumerable<WorkPost> WorkPosts(World world, int town)
     {
         foreach (var m in world.Machines.All)
         {
@@ -466,6 +480,15 @@ public sealed partial class FiefdomSystem
             if (m.Data.Function == ObjectRanges.TurretFunction) yield return new WorkPost(site, PostKind.Turret, 1);
             else if (m.Data.Function == ShopCounterFunction && m.Storage is not null) yield return new WorkPost(site, PostKind.Counter, 1);
             else if (m.Data.Operable) yield return new WorkPost(site, PostKind.Machine, Math.Max(1, m.Data.MaxOperators), Cover: CoverOf(m.Data));
+        }
+
+        if (_cosmeticPosts.Count > 0)
+        {
+            foreach (string siteId in _cosmeticPosts)
+            {
+                if (world.Buildings.Find(siteId) is not { Complete: true } site || site.Owner != world.Player.Faction || TownOf(world, site) != town) continue;
+                yield return new WorkPost(site, PostKind.Cosmetic, 1);
+            }
         }
 
         var offers = JobOffers.All();
@@ -929,16 +952,21 @@ public sealed partial class FiefdomSystem
     void Give(World world, CharacterId c, CharacterCold cold, GivenJob job, TaskType order)
     {
         if (order == (TaskType)MerchantRow) GiveMerchantJob(cold, job.Site);
+        else if (order == (TaskType)StandPostRow)
+        {
+            if (!cold.Jobs.Any(j => j.Type == (TaskType)StandPostRow && j.Site == job.Site))
+                cold.Jobs.Add(new PermaJob((TaskType)StandPostRow, job.Site));
+        }
         else _production!.Inputs(world, [new AddJob([c], order, job.Site) { Tick = world.Tick }]);
     }
 
     /// <summary>
-    /// Takes one job Fiefdom gave off the list through the production system's own command, stopping a merchant mid-trip first. A job the list no
-    /// longer holds (taken off by something else) is left alone.
+    /// Takes one job Fiefdom gave off the list through the production system's own command, stopping a merchant or cosmetic post worker first.
     /// </summary>
     void TakeGiven(World world, CharacterId c, CharacterCold cold, GivenJob job)
     {
-        if (job.Type == (TaskType)MerchantRow && cold.Running is { Row: (TaskType)MerchantRow } && world.Characters.TryResolveNext(c, out int slot))
+        if ((job.Type == (TaskType)MerchantRow || job.Type == (TaskType)StandPostRow)
+            && cold.Running is { } run && run.Row == job.Type && world.Characters.TryResolveNext(c, out int slot))
             TaskStart.End(world, slot, TaskEnd.Stopped);
 
         for (int i = cold.Jobs.Count - 1; i >= 0; i--)

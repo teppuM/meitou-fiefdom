@@ -535,6 +535,9 @@ public sealed partial class FiefdomSystem : IChooserOwner
         chooser.Jobs((TaskType)MerchantRow, new MerchantJob(this));
         chooser.Jobs((TaskType)RunnerRow, new RunnerJob(this));
         chooser.Jobs((TaskType)KitRow, new KitJob(this));
+        chooser.Jobs((TaskType)TraderRow, new TraderJob(this));
+        chooser.Jobs((TaskType)JailorRow, new JailorJob(this));
+        chooser.Jobs((TaskType)StandPostRow, new StandPostJob(this));
         foreach (var kind in FiefdomApi.JobKinds)
             if (kind.JobSource is { } source) chooser.Jobs(kind.Task, source);
     }

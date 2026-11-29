@@ -24,7 +24,10 @@ public sealed record FiefdomView(
     IReadOnlySet<CharacterId> Reclaimable,
     IReadOnlyList<TownArea> Areas,
     IReadOnlyDictionary<string, CounterShopView> Shops,
-    IReadOnlyDictionary<string, JobTitle> Titles)
+    IReadOnlyDictionary<string, JobTitle> Titles,
+    IReadOnlySet<string> CosmeticPosts,
+    IReadOnlySet<string> CosmeticEligible,
+    HireTalkView? HireTalk)
 {
     /// <summary>
     /// Nothing yet: no towns.
@@ -32,7 +35,29 @@ public sealed record FiefdomView(
     public static readonly FiefdomView Empty = new(new HashSet<int>(), new Dictionary<string, int>(), new Dictionary<string, BuildingRule>(),
         new Dictionary<string, StorageMark>(), new HashSet<string>(), new Dictionary<int, TownCounts>(), new Dictionary<int, TownView>(),
         new Dictionary<CharacterId, int>(), new HashSet<CharacterId>(), [], new Dictionary<string, CounterShopView>(),
-        new Dictionary<string, JobTitle>());
+        new Dictionary<string, JobTitle>(), new HashSet<string>(), new HashSet<string>(), null);
+}
+
+/// <summary>
+/// One friendly NPC town selectable as a destination for town traders.
+/// </summary>
+public sealed record TradeTownOption(string Id, string Name, int Distance);
+
+/// <summary>
+/// Projected daily wages, recent takings, and net daily cost/profit for one Fiefdom town.
+/// </summary>
+public sealed record TownBudget(
+    long WorkerWagesPerDay,
+    long GuardWagesPerDay,
+    long RoleWagesPerDay,
+    long YesterdayMerchantCut,
+    long YesterdayDirectSales,
+    long YesterdayTraderProfit,
+    long TodayTakings)
+{
+    public long TotalWagesPerDay => WorkerWagesPerDay + GuardWagesPerDay + RoleWagesPerDay;
+    public long YesterdayTakings => YesterdayMerchantCut + YesterdayDirectSales + YesterdayTraderProfit;
+    public long NetPerDay => YesterdayTakings - TotalWagesPerDay;
 }
 
 /// <summary>
@@ -100,7 +125,12 @@ public sealed record TownView(
     IReadOnlyList<PolicyLine> Policies,
     string Captain,
     CharacterId CaptainId,
-    string Uniform);
+    string Uniform,
+    TownBudget Budget,
+    bool EnslavePrisoners,
+    string TraderDestination,
+    Goods TraderGoods,
+    IReadOnlyList<TradeTownOption> TradeTowns);
 
 /// <summary>
 /// A race (people or animals) for the Policies tab: its id and name, whether the guards attack it on sight, and when it was last seen near town.
@@ -188,15 +218,18 @@ public sealed partial class FiefdomSystem
 
         var siteTown = new Dictionary<string, int>(StringComparer.Ordinal);
         var shops = new Dictionary<string, CounterShopView>(StringComparer.Ordinal);
+        var cosmeticEligible = new HashSet<string>(StringComparer.Ordinal);
         foreach (var site in world.Buildings.All)
         {
             if (site.Owner != world.Player.Faction) continue;
             bool isCounter = CounterRecords.Contains(site.Record);
-            if (!RuleRecords.Contains(site.Record) && !StorageRecords.Contains(site.Record) && !isCounter) continue;
+            bool isCosmetic = CanBeCosmeticPost(world, site);
+            if (!RuleRecords.Contains(site.Record) && !StorageRecords.Contains(site.Record) && !isCounter && !isCosmetic) continue;
 
             int number = TownOf(world, site);
             if (!towns.Contains(number)) continue;
             siteTown[site.Id] = number;
+            if (isCosmetic) cosmeticEligible.Add(site.Id);
 
             if (isCounter && site.Complete)
             {
@@ -212,7 +245,8 @@ public sealed partial class FiefdomSystem
         var marks = EffectiveMarks(world, siteTown, inStorehouse);
         RebuildTitles(world);
         return new FiefdomView(towns, siteTown, new Dictionary<string, BuildingRule>(_rules), marks, inStorehouse, Count(siteTown, marks), details,
-            ResidentIds(world), ReclaimableIds(world), areas, shops, SnapshotTitles());
+            ResidentIds(world), ReclaimableIds(world), areas, shops, SnapshotTitles(),
+            new HashSet<string>(_cosmeticPosts, StringComparer.Ordinal), cosmeticEligible, BuildHireTalkView(world));
     }
 
     /// <summary>
@@ -321,13 +355,55 @@ public sealed partial class FiefdomSystem
 
         bool robotCanCome = free <= 0 && homes.Count > 0 && state.Cap > residents
             && Candidates(world, town, state, 0, state.Cap - residents).Count > 0;
+        var tradeTowns = FriendlyTradeTowns(world, town)
+            .Take(12)
+            .Select(t => new TradeTownOption(t.Id, t.Name, (int)MathF.Round(t.Distance)))
+            .ToList();
+
         return new TownView(town.Number, town.Name, region?.Name ?? "unknown", state.Open, state.Cap, state.Pace, state.AllowHarmed,
             region is { Harms.Count: > 0 } ? string.Join(", ", region.Harms.Select(SettlerData.NameOf)) : "",
             races, steward, note, pull, reasons, NextGroupText(world, state, groups.Count > 0, homes.Count > 0, free, residents, pull, robotCanCome), residents,
             homes.Sum(h => h.Beds), free, [.. homes.Select(h => new HomeLine(h.Site.Name, h.Members, h.Beds))], groups, [.. state.News], stewardId,
             PostLines(world, town, state, out var unposted), unposted, WorkLines(world, town, state), PeopleLines(world, state),
             _lastBill.GetValueOrDefault(state.Key).Paid, _lastBill.GetValueOrDefault(state.Key).Unpaid, PolicyLines(world, state), captain, captainId,
-            state.Uniform.Count == 0 ? "" : UniformNames(state));
+            state.Uniform.Count == 0 ? "" : UniformNames(state), ComputeBudget(world, state), state.EnslavePrisoners,
+            state.TraderDestination, state.TraderGoods, tradeTowns);
+    }
+
+    /// <summary>
+    /// Computes projected daily wages (workers, guards, town roles) and recent takings for the town cost estimator.
+    /// </summary>
+    TownBudget ComputeBudget(World world, TownState state)
+    {
+        int defaultShiftWage = FiefdomSettings.Current.WagePerShift;
+        int guardWage = FiefdomSettings.Current.GuardWagePerDay;
+
+        long workerWages = 0;
+        foreach (var (id, h) in _holders)
+        {
+            if (h.Town != state.Key || IsMerchant(world, h)) continue;
+            long shiftWage = h.CustomKind is not null && FiefdomApi.FindJobKind(h.CustomKind) is { WagePerShift: { } customWage }
+                ? customWage : defaultShiftWage;
+            int shifts = h.Shift == Shift.Always ? 2 : 1;
+            workerWages += shiftWage * shifts;
+        }
+
+        long guardWages = 0;
+        foreach (var (id, r) in _residents)
+        {
+            if (r.Town != state.Key || !IsGuard(id)) continue;
+            if (!ShouldFiefdomPay(world, id)) continue;
+            guardWages += guardWage;
+        }
+
+        int roleCount = _runners.Count(p => p.Value == state.Key)
+            + _jailors.Count(p => p.Value == state.Key)
+            + _traders.Count(p => p.Value == state.Key);
+        long roleWages = (long)roleCount * defaultShiftWage * 2;
+
+        var yesterday = YesterdayTakingsOf(state.Key);
+        var today = TodayTakingsOf(state.Key);
+        return new TownBudget(workerWages, guardWages, roleWages, yesterday.MerchantCut, yesterday.DirectSales, yesterday.TraderProfit, today.Total);
     }
 
     /// <summary>
@@ -387,6 +463,39 @@ public sealed partial class FiefdomSystem
             runners, [], Goods.None)
         {
             TitleKey = RunnerTitleKey,
+        });
+        int jailorPlaces = JailorPlaces(world, town.Number);
+        if (jailorPlaces > 0 || _jailors.Values.Contains(state.Key))
+        {
+            var jailors = new List<HolderLine>();
+            foreach (var (id, key) in _jailors)
+            {
+                var c = world.LastingIds.Find(new LastingId(id));
+                if (key == state.Key && !c.IsNone && _residents.TryGetValue(id, out var r))
+                    jailors.Add(new HolderLine(c, r.Name, Shift.Always, false, _pay.GetValueOrDefault(id)?.Unpaid > 0));
+            }
+            lines.Add(new WorkLine(JailorLine + state.Key, "Jailors", "cages & prisoners", PostKind.Jailor, Math.Max(jailorPlaces, jailors.Count),
+                Hours.DayAndNight, jailors, [], Goods.None)
+            {
+                TitleKey = JailorTitleKey,
+            });
+        }
+        var traders = new List<HolderLine>();
+        foreach (var (id, key) in _traders)
+        {
+            var c = world.LastingIds.Find(new LastingId(id));
+            if (key == state.Key && !c.IsNone && _residents.TryGetValue(id, out var r))
+            {
+                string label = _traderTrips.TryGetValue(id, out var trip)
+                    ? $"{r.Name} ({trip.Stage.ToString().ToLowerInvariant()} {trip.DestinationName})"
+                    : r.Name;
+                traders.Add(new HolderLine(c, label, Shift.Always, false, _pay.GetValueOrDefault(id)?.Unpaid > 0));
+            }
+        }
+        lines.Add(new WorkLine(TraderLine + state.Key, "Town traders", "caravan runs", PostKind.Trader, TraderPlaces(state.Key), Hours.DayAndNight,
+            traders, [], state.TraderGoods)
+        {
+            TitleKey = TraderTitleKey,
         });
         int residentCount = ResidentsOf(state.Key);
         foreach (var kind in FiefdomApi.JobKinds)
@@ -489,6 +598,8 @@ public sealed partial class FiefdomSystem
             if (c.IsNone) continue;
             string post = _holders.TryGetValue(id, out var h) ? $"{NameOfPost(world, h)}, {Names.Of(h.Shift)}"
                 : _runners.ContainsKey(id) ? "porter, day and night"
+                : _jailors.ContainsKey(id) ? "jailor, day and night"
+                : _traders.ContainsKey(id) ? (_traderTrips.TryGetValue(id, out var tr) ? $"trader ({tr.Stage.ToString().ToLowerInvariant()} {tr.DestinationName})" : "town trader")
                 : IsGuard(id) ? $"guard, {((_rules.GetValueOrDefault(r.Home) & BuildingRule.GateDuty) != 0 ? "gates" : "patrol")}, {NameOfSite(world, r.Home)}" : "";
             people.Add(new PersonLine(c, r.Name, post, r.FromPlayer));
         }

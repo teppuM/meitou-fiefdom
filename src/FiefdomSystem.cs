@@ -68,7 +68,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     /// The save data's format number (1: purposes and marks; 2: also towns, groups, residents and the serial counter; 3: also the day residents
     /// were last paid, who is starving since when, and each town's hungry leavings; 4: rules in place of purposes, what each counter sells and the residents' posts; 5: also the goods each merchant carries for their counter; 6: also each line's hours and each worker's pay record; 7: also the food runners and each town's policies; 8: also when visitors are next due and which groups visit; 9: also whether visitors have shopped; 10: also each post's offered job and the jobs Fiefdom gave each townsperson; 11: also what each merchant is owed of the takings and what each town's merchants kept today; 12: also per-counter merchant shop state, trickle timers, BuySurplus flag and player sales cut today; 13: also whether each resident came from the player's squad; 14: also whether visiting groups stayed the night at an inn and when they leave; 15: also each town's guard captain; 16: also each town's guard uniform; 17: also custom job kind ids on post holders and lent squads from other mods).
     /// </summary>
-    const int SaveVersion = 17;
+    const int SaveVersion = 18;
 
     /// <summary>
     /// How often, in ticks, the view is rebuilt when nothing the system knows of has changed.
@@ -223,6 +223,18 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
                     break;
                 case SetJobTitle jt:
                     Apply(world, jt);
+                    break;
+                case SetCosmeticPost cp:
+                    ApplyCosmeticPost(world, cp);
+                    break;
+                case StartHireTalk ht:
+                    ApplyStartHireTalk(world, ht);
+                    break;
+                case HireResident hr:
+                    ApplyHireResident(world, hr);
+                    break;
+                case CloseHireTalk:
+                    ApplyCloseHireTalk(world);
                     break;
             }
         }
@@ -396,6 +408,9 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         {
             KeyOldTowns(world);
             StepSettlers(world);
+            StepCosmeticPosts(world);
+            StepJailors(world);
+            StepTraders(world);
         }
 
         bool built = world.Buildings.Revision != _seenRevision;
@@ -421,6 +436,18 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         foreach (string id in _marks.Keys.Where(id => world.Buildings.Find(id) is null).ToList()) _marks.Remove(id);
         foreach (string id in _shops.Keys.Where(id => world.Buildings.Find(id) is null).ToList()) _shops.Remove(id);
         foreach (string id in _sells.Keys.Where(id => world.Buildings.Find(id) is null).ToList()) _sells.Remove(id);
+        foreach (string id in _cosmeticPosts.Where(id => world.Buildings.Find(id) is null).ToList()) _cosmeticPosts.Remove(id);
+    }
+
+    /// <summary>
+    /// Clears any non-guard role (work post, porter, jailor, trader) held by <paramref name="id"/> before assigning a new role or hiring them out.
+    /// </summary>
+    void ClearOtherRoles(World world, ulong id)
+    {
+        if (_holders.Remove(id)) DropGiven(world, id);
+        if (_runners.ContainsKey(id)) StopRunner(world, id);
+        if (_jailors.ContainsKey(id)) StopJailor(world, id);
+        if (_traders.ContainsKey(id)) StopTrader(world, id);
     }
 
     #endregion
@@ -440,6 +467,10 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _lastDistance.Clear();
         _trips.Clear();
         _rounds.Clear();
+        _cosmeticWalking.Clear();
+        _jailorRounds.Clear();
+        _traderCooldown.Clear();
+        _hireTalkId = 0;
         _reattach = true;
         ReattachLent(world);
         BuildStores(world);
@@ -571,6 +602,46 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         }
         WriteLent(w);
         WriteTitles(w);
+        w.Write(_cosmeticPosts.Count);
+        foreach (string site in _cosmeticPosts) w.Write(site);
+        w.Write(_jailors.Count);
+        foreach (var (id, key) in _jailors)
+        {
+            w.Write(id);
+            w.Write(key);
+        }
+        w.Write(_traders.Count);
+        foreach (var (id, key) in _traders)
+        {
+            w.Write(id);
+            w.Write(key);
+        }
+        w.Write(_traderTrips.Count);
+        foreach (var (id, trip) in _traderTrips)
+        {
+            w.Write(id);
+            trip.Write(w);
+        }
+        w.Write(_directTakingsToday.Count);
+        foreach (var (key, cats) in _directTakingsToday)
+        {
+            w.Write(key);
+            w.Write(cats);
+        }
+        w.Write(_traderProfitToday.Count);
+        foreach (var (key, cats) in _traderProfitToday)
+        {
+            w.Write(key);
+            w.Write(cats);
+        }
+        w.Write(_yesterdayTakings.Count);
+        foreach (var (key, t) in _yesterdayTakings)
+        {
+            w.Write(key);
+            w.Write(t.MerchantCut);
+            w.Write(t.DirectSales);
+            w.Write(t.TraderProfit);
+        }
     }
 
     /// <summary>
@@ -600,6 +671,17 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _playerCutToday.Clear();
         _lent.Clear();
         _titles.Clear();
+        _cosmeticPosts.Clear();
+        _cosmeticWalking.Clear();
+        _jailors.Clear();
+        _jailorRounds.Clear();
+        _traders.Clear();
+        _traderTrips.Clear();
+        _traderCooldown.Clear();
+        _directTakingsToday.Clear();
+        _traderProfitToday.Clear();
+        _yesterdayTakings.Clear();
+        _hireTalkId = 0;
         _loadedLent = null;
         _nextLentKey = 1;
         _adoptJobs = false;
@@ -684,6 +766,16 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         {
             ReadLent(r);
             if (r.BaseStream.Position < r.BaseStream.Length) ReadTitles(r);
+        }
+        if (version >= 18)
+        {
+            for (int n = r.ReadInt32(); n > 0; n--) _cosmeticPosts.Add(r.ReadString());
+            for (int n = r.ReadInt32(); n > 0; n--) _jailors[r.ReadUInt64()] = r.ReadString();
+            for (int n = r.ReadInt32(); n > 0; n--) _traders[r.ReadUInt64()] = r.ReadString();
+            for (int n = r.ReadInt32(); n > 0; n--) _traderTrips[r.ReadUInt64()] = TraderTrip.Read(r);
+            for (int n = r.ReadInt32(); n > 0; n--) _directTakingsToday[r.ReadString()] = r.ReadInt64();
+            for (int n = r.ReadInt32(); n > 0; n--) _traderProfitToday[r.ReadString()] = r.ReadInt64();
+            for (int n = r.ReadInt32(); n > 0; n--) _yesterdayTakings[r.ReadString()] = new TownTakings(r.ReadInt64(), r.ReadInt64(), r.ReadInt64());
         }
         _dirty = true;
     }
@@ -808,6 +900,37 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         }
         HashLent(ref hasher);
         HashTitles(ref hasher);
+        foreach (string site in _cosmeticPosts) hasher.Add(Rng.StableHash(site) + 900);
+        foreach (var (id, key) in _jailors)
+        {
+            hasher.Add(id);
+            hasher.Add(Rng.StableHash(key) + 910);
+        }
+        foreach (var (id, key) in _traders)
+        {
+            hasher.Add(id);
+            hasher.Add(Rng.StableHash(key) + 920);
+        }
+        foreach (var (id, trip) in _traderTrips)
+        {
+            hasher.Add(id);
+            trip.Hash(ref hasher);
+        }
+        foreach (var (key, cats) in _directTakingsToday)
+        {
+            hasher.Add(Rng.StableHash(key));
+            hasher.Add(cats + 930);
+        }
+        foreach (var (key, cats) in _traderProfitToday)
+        {
+            hasher.Add(Rng.StableHash(key));
+            hasher.Add(cats + 940);
+        }
+        foreach (var (key, t) in _yesterdayTakings)
+        {
+            hasher.Add(Rng.StableHash(key));
+            hasher.Add(t.Total + 950);
+        }
     }
 
     #endregion

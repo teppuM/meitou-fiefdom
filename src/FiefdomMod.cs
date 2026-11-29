@@ -31,6 +31,9 @@ public sealed class FiefdomMod : IMod
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.RunnerRow, "Porter");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.KitRow, "Fetching a first aid kit");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.VisitorSitRow, "Sitting in town");
+        context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.TraderRow, "Town trader");
+        context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.JailorRow, "Jailor");
+        context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.StandPostRow, "Working at post");
         context.AddSystem(FiefdomSystem.ModId, FiefdomSystem.Create, SystemAnchor.End);
         context.AddUi(new FiefdomUi());
         context.AddDebugCommand("Fiefdom: bring settlers now", BringNow);
@@ -56,6 +59,10 @@ public sealed class FiefdomMod : IMod
         context.AddDebugCommand("Fiefdom: put the guard uniform in town shops (testing)", c => StockUniform(c, StockUniformWhere.Shops));
         context.AddDebugCommand("Fiefdom: take the first guard off the guards (testing)", GuardOffNow);
         context.AddDebugCommand("Fiefdom: set job title (testing)", SetTitleNow, hasField: true);
+        context.AddDebugCommand("Fiefdom: toggle cosmetic work post (testing)", CosmeticPostNow);
+        context.AddDebugCommand("Fiefdom: toggle enslave policy (testing)", EnslavePolicyNow);
+        context.AddDebugCommand("Fiefdom: open hire talk with first resident (testing)", HireTalkNow);
+        context.AddDebugCommand("Fiefdom: hire first resident (testing)", HireResidentNow);
         context.Log($"{FiefdomSystem.RuleRecords.Count} buildings can take rules, {FiefdomSystem.StorageRecords.Count} are storage; {settlers}");
     }
 
@@ -298,6 +305,59 @@ public sealed class FiefdomMod : IMod
         return towns.Count == 0 ? "No Fiefdom town." : $"Next group due now in {towns.Count} town(s); an open town with a free bed brings one.";
     }
 
+    static string CosmeticPostNow(DebugCommandContext context)
+    {
+        var view = FiefdomSystem.View;
+        foreach (string site in view.CosmeticEligible)
+        {
+            bool on = !view.CosmeticPosts.Contains(site);
+            context.Enqueue(new SetCosmeticPost(site, on) { Tick = context.Tick });
+            return $"Cosmetic work post {(on ? "ON" : "OFF")} for {site}.";
+        }
+        return "No eligible cosmetic furniture in a Fiefdom town.";
+    }
+
+    static string EnslavePolicyNow(DebugCommandContext context)
+    {
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+        {
+            bool next = !town.EnslavePrisoners;
+            context.Enqueue(new SetEnslavePolicy(town.Number, next) { Tick = context.Tick });
+            return $"{town.Name}: enslave prisoners policy {(next ? "ON" : "OFF")}.";
+        }
+        return "No Fiefdom town.";
+    }
+
+    static string HireTalkNow(DebugCommandContext context)
+    {
+        var talker = context.Selected.Count > 0 ? context.Selected[0] : CharacterId.None;
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+            foreach (var r in town.People)
+                if (!r.FromPlayer)
+                {
+                    context.Enqueue(new StartHireTalk(talker, r.Id) { Tick = context.Tick });
+                    return $"Opening hire conversation with {r.Name}.";
+                }
+        return "No hireable townsperson found.";
+    }
+
+    static string HireResidentNow(DebugCommandContext context)
+    {
+        if (FiefdomSystem.View.HireTalk is { } open)
+        {
+            context.Enqueue(new HireResident(open.Resident) { Tick = context.Tick });
+            return $"Hiring {open.Name} for {open.Fee} cats.";
+        }
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+            foreach (var r in town.People)
+                if (!r.FromPlayer)
+                {
+                    context.Enqueue(new HireResident(r.Id) { Tick = context.Tick });
+                    return $"Hiring {r.Name}.";
+                }
+        return "No hireable townsperson found.";
+    }
+
     /// <summary>
     /// The BUILDING records that can take rules (a building with an inside that is neither furniture nor a plain wall: houses and gates) and
     /// those that are storage (the game's own storage functions, with an inventory).
@@ -308,21 +368,31 @@ public sealed class FiefdomMod : IMod
         var storage = new HashSet<string>(StringComparer.Ordinal);
         var counters = new HashSet<string>(StringComparer.Ordinal);
         var gates = new HashSet<string>(StringComparer.Ordinal);
+        var cosmetic = new HashSet<string>(StringComparer.Ordinal);
         foreach (var record in db.OfType(FcsRecordType.Building))
         {
             var build = BuildingBuildData.From(record);
             if (CanTakeRules(build)) rules.Add(build.Id);
             if (build.LinkType == 3) gates.Add(build.Id);
-            if (MachineData.From(db, record) is { } machine)
+            var machine = MachineData.From(db, record);
+            if (machine is not null)
             {
                 if (machine.IsStorage) storage.Add(build.Id);
                 if (machine.Function == FiefdomSystem.ShopCounterFunction) counters.Add(build.Id);
+            }
+            if ((build.IsInteriorFurniture || build.IsExteriorFurniture) && !build.IsDoor && !build.IsNode
+                && (machine is null || (!machine.IsStorage && !machine.Operable
+                    && machine.Function != FiefdomSystem.ShopCounterFunction
+                    && machine.Function != Meitou.Data.World.ObjectRanges.TurretFunction)))
+            {
+                cosmetic.Add(build.Id);
             }
         }
         FiefdomSystem.RuleRecords = rules;
         FiefdomSystem.StorageRecords = storage;
         FiefdomSystem.CounterRecords = counters;
         FiefdomSystem.GateRecords = gates;
+        FiefdomSystem.CosmeticRecords = cosmetic;
     }
 
     /// <summary>
