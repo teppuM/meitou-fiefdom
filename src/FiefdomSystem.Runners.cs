@@ -129,7 +129,11 @@ public sealed partial class FiefdomSystem
         if (!_runners.Remove(id, out var key)) return;
         _rounds.Remove(id);
         var c = world.LastingIds.Find(new LastingId(id));
-        if (!c.IsNone && world.Characters.TryResolveNext(c, out int slot) && world.Characters.Cold(slot) is { } cold) DropRunnerJob(world, c, slot, cold);
+        if (!c.IsNone && world.Characters.TryResolveNext(c, out int slot) && world.Characters.Cold(slot) is { } cold)
+        {
+            HandInJobUniform(world, cold, key, RunnerTitleKey);
+            DropRunnerJob(world, c, slot, cold);
+        }
         if (_residents.TryGetValue(id, out var r)) TownOf(key).Tell(world.GameHours, $"{r.Name} is no longer a porter");
         _dirty = true;
     }

@@ -16,6 +16,13 @@ namespace Fiefdom;
 public sealed record SetUniform(int Town, CharacterId From) : SettlerCommand;
 
 /// <summary>
+/// Sets or clears the uniform for a town job key (<see cref="FiefdomSystem.GuardUniformKey"/>, <see cref="FiefdomSystem.SlaveUniformKey"/>, or
+/// any work line's title key). When <paramref name="Clear"/> is false and <paramref name="From"/> is <see cref="CharacterId.None"/>, copies the
+/// outfit of the first currently selected player character.
+/// </summary>
+public sealed record SetJobUniform(int Town, string JobKey, CharacterId From, bool Clear = false) : SettlerCommand;
+
+/// <summary>
 /// Where the testing rows put a town's uniform pieces.
 /// </summary>
 public enum StockUniformWhere : byte { TownStock, Armories, Shops }
@@ -33,9 +40,17 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void ApplyStockUniform(World world, PlayerTown town, TownState state, StockUniformWhere where)
     {
-        if (state.Uniform.Count == 0)
+        var records = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (_, record) in UniformOf(state))
+            if (seen.Add(record)) records.Add(record);
+        if (where == StockUniformWhere.TownStock)
+            foreach (var entries in state.JobUniforms.Values)
+                foreach (var (_, record) in UniformEntries(entries))
+                    if (seen.Add(record)) records.Add(record);
+        if (records.Count == 0)
         {
-            Log($"{town.Name}: no guard uniform to stock (testing)");
+            Log($"{town.Name}: no uniform to stock (testing)");
             return;
         }
         var targets = new List<(string Name, Inventory Stock)>();
@@ -57,7 +72,7 @@ public sealed partial class FiefdomSystem
                 }
         }
         foreach (var (name, stock) in targets)
-            foreach (var (_, record) in UniformOf(state))
+            foreach (string record in records)
             {
                 bool put = _data.Items.Create(record, 1) is { } item && stock.HasRoomIn(Carried, item) && stock.AddTo(Carried, item);
                 Log($"{town.Name}: {(put ? "put" : "no room for")} {_data.Db.Find(record)?.Name ?? record} in {name} (testing)");
@@ -65,6 +80,12 @@ public sealed partial class FiefdomSystem
         if (targets.Count == 0) Log($"{town.Name}: nowhere to put the uniform: {where} (testing)");
         world.Machines.Touch();
     }
+
+    /// <summary>Uniform key for town guards (maps to <see cref="TownState.Uniform"/>).</summary>
+    public const string GuardUniformKey = "guard";
+
+    /// <summary>Uniform key for enslaved town workers (armour and clothing only; never weapons).</summary>
+    public const string SlaveUniformKey = "slave";
 
     /// <summary>
     /// The uniform entry's slot for the weapon (armour entries use the item's own equipment section).
@@ -114,14 +135,106 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// Each uniform entry as (slot, record): the slot is an equipment section, or <see cref="WeaponSlot"/>.
     /// </summary>
-    static IEnumerable<(string Slot, string Record)> UniformOf(TownState state)
+    static IEnumerable<(string Slot, string Record)> UniformOf(TownState state) => UniformEntries(state.Uniform);
+
+    /// <summary>
+    /// Parses a list of "slot|record" uniform entries.
+    /// </summary>
+    static IEnumerable<(string Slot, string Record)> UniformEntries(IReadOnlyList<string>? entries)
     {
-        foreach (string entry in state.Uniform)
+        if (entries is null) yield break;
+        foreach (string entry in entries)
         {
             int bar = entry.IndexOf('|');
             if (bar > 0) yield return (entry[..bar], entry[(bar + 1)..]);
         }
     }
+
+    /// <summary>
+    /// Formats a list of "slot|record" uniform entries as comma-separated item names, or empty string when none.
+    /// </summary>
+    string UniformNames(IReadOnlyList<string>? entries) =>
+        entries is not { Count: > 0 } ? "" : string.Join(", ", UniformEntries(entries).Select(e => _data.Db.Find(e.Record)?.Name ?? e.Record));
+
+    /// <summary>
+    /// Sets or clears a uniform for any town job key (<see cref="GuardUniformKey"/>, <see cref="SlaveUniformKey"/>, or a work line's title key).
+    /// </summary>
+    void ApplySetJobUniform(World world, PlayerTown town, TownState state, string jobKey, CharacterId from, bool clear, double now)
+    {
+        if (string.IsNullOrEmpty(jobKey)) return;
+        if (jobKey == GuardUniformKey)
+        {
+            if (clear)
+            {
+                ApplySetUniform(world, town, state, CharacterId.None, now);
+                return;
+            }
+            var src = !from.IsNone ? from : world.Player.Selection.Count > 0 ? world.Player.Selection[0] : CharacterId.None;
+            if (src.IsNone)
+            {
+                world.Post("Select one of your characters wearing the outfit you want to use as a uniform.");
+                return;
+            }
+            ApplySetUniform(world, town, state, src, now, requireInTown: false);
+            return;
+        }
+
+        if (clear)
+        {
+            if (!state.JobUniforms.Remove(jobKey)) return;
+            state.Tell(now, $"cleared the {UniformLabel(jobKey)} uniform");
+            Log($"{town.Name}: cleared {jobKey} uniform");
+            _dirty = true;
+            return;
+        }
+
+        var source = !from.IsNone ? from : world.Player.Selection.Count > 0 ? world.Player.Selection[0] : CharacterId.None;
+        if (source.IsNone)
+        {
+            world.Post("Select one of your characters wearing the outfit you want to use as a uniform.");
+            return;
+        }
+        var table = world.Characters;
+        if (!table.TryResolveNext(source, out int slot) || table.Cold(slot) is not { IsPlayer: true, Inventory: { } inv } cold) return;
+
+        bool isSlave = jobKey == SlaveUniformKey;
+        var entries = new List<string>();
+        foreach (var item in inv.Items)
+            if (item.ItemFunction == 6 && !item.LockedOn && item.Section is { } section && section != Carried && section != "backpack_attach")
+                entries.Add($"{section}|{item.Record}");
+        if (!isSlave && ReadyWeapon(inv) is { } weapon) entries.Add($"{WeaponSlot}|{weapon.Record}");
+        if (entries.Count == 0)
+        {
+            world.Post(isSlave
+                ? $"{cold.Name} wears no clothing or armour for the slave uniform (slaves are not issued weapons)."
+                : $"{cold.Name} wears no armour or weapon to make a uniform of.");
+            return;
+        }
+        entries.Sort(StringComparer.Ordinal);
+        state.JobUniforms[jobKey] = entries;
+        state.Tell(now, $"the {UniformLabel(jobKey)} uniform is now what {cold.Name} wears: {UniformNames(entries)}");
+        Log($"{town.Name}: {jobKey} uniform set from {cold.Name}: {string.Join(", ", entries)}");
+        _dirty = true;
+    }
+
+    /// <summary>
+    /// Short readable label for a job uniform key in town news.
+    /// </summary>
+    string UniformLabel(string jobKey) => jobKey switch
+    {
+        GuardUniformKey => "guard",
+        SlaveUniformKey => "slave",
+        CounterTitleKey => "merchant",
+        RunnerTitleKey => "porter",
+        JailorTitleKey => "jailor",
+        TraderTitleKey => "trader",
+        CaravanGuardTitleKey => "caravan guard",
+        _ when jobKey.StartsWith("record:", StringComparison.Ordinal) =>
+            _data.Db.Find(jobKey["record:".Length..].Split(':')[0])?.Name is { Length: > 0 } name ? name.ToLowerInvariant() : "job",
+        _ when jobKey.StartsWith("custom:", StringComparison.Ordinal) =>
+            FiefdomApi.FindJobKind(jobKey["custom:".Length..])?.DisplayName.ToLowerInvariant() ?? "job",
+        _ => "job",
+    };
 
     /// <summary>
     /// The weapon a character carries ready (on the back or hip), or null.
@@ -142,9 +255,9 @@ public sealed partial class FiefdomSystem
         : inv.Items.Find(i => i.Section == slot && i.Record == record);
 
     /// <summary>
-    /// Sets or clears a town's uniform from what a player-faction character standing in the town wears.
+    /// Sets or clears a town's uniform from what a player-faction character wears.
     /// </summary>
-    void ApplySetUniform(World world, PlayerTown town, TownState state, CharacterId from, double now)
+    void ApplySetUniform(World world, PlayerTown town, TownState state, CharacterId from, double now, bool requireInTown = true)
     {
         if (from.IsNone)
         {
@@ -157,11 +270,11 @@ public sealed partial class FiefdomSystem
         }
         var table = world.Characters;
         if (!table.TryResolveNext(from, out int slot) || table.Cold(slot) is not { IsPlayer: true, Inventory: { } inv } cold) return;
-        if (!InTown(table.Next[slot].Position, town)) return;
+        if (requireInTown && !InTown(table.Next[slot].Position, town)) return;
 
         var entries = new List<string>();
         foreach (var item in inv.Items)
-            if (item.ItemFunction == 6 && item.Section is { } section && section != Carried && section != "backpack_attach")
+            if (item.ItemFunction == 6 && !item.LockedOn && item.Section is { } section && section != Carried && section != "backpack_attach")
                 entries.Add($"{section}|{item.Record}");
         if (ReadyWeapon(inv) is { } weapon) entries.Add($"{WeaponSlot}|{weapon.Record}");
         if (entries.Count == 0)
@@ -180,7 +293,7 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// The uniform's pieces by name, in slot order.
     /// </summary>
-    string UniformNames(TownState state) => string.Join(", ", UniformOf(state).Select(e => _data.Db.Find(e.Record)?.Name ?? e.Record));
+    string UniformNames(TownState state) => UniformNames(state.Uniform);
 
     /// <summary>
     /// The storage boxes standing inside a guardhouse (its armory), with their ids, in id order.
@@ -444,5 +557,254 @@ public sealed partial class FiefdomSystem
             }
         }
         return null;
+    }
+
+    /// <summary>
+    /// Returns the non-guard job uniform key for resident <paramref name="id"/>, or null when they hold no non-guard job.
+    /// </summary>
+    string? JobUniformKeyOf(World world, ulong id)
+    {
+        if (_runners.ContainsKey(id)) return RunnerTitleKey;
+        if (_jailors.ContainsKey(id)) return JailorTitleKey;
+        if (_traders.ContainsKey(id)) return TraderTitleKey;
+        if (_caravanGuards.ContainsKey(id)) return CaravanGuardTitleKey;
+        if (_holders.TryGetValue(id, out var h))
+        {
+            if (FiefdomApi.FindJobKind(h.CustomKind) is { } custom) return CustomTitleKey(custom.Id);
+            if (IsMerchant(world, h)) return CounterTitleKey;
+            if (h.Site.Length > 0 && world.Buildings.Find(h.Site) is { } site) return RecordTitleKey(site.Record, h.Offer);
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Every ten seconds, for each town with per-job or slave uniforms configured: issues missing uniform pieces to active non-guard job holders
+    /// (from non-armory town stock, else bought from a town shop) and to enslaved town workers (from non-armory town stock only, armour/clothing only).
+    /// </summary>
+    void StepJobUniforms(World world)
+    {
+        if (world.Tick % 300 != 0) return;
+        var table = world.Characters;
+        foreach (var (town, state) in LiveTowns(world))
+        {
+            if (state.JobUniforms.Count == 0) continue;
+            var allArmories = new HashSet<string>(Guardhouses(world, town).SelectMany(h => ArmoriesOf(world, h.Site)).Select(a => a.Id), StringComparer.Ordinal);
+            var townBoxes = TownStock(world, town.Number)
+                .Where(b => !allArmories.Contains(b.Site.Id))
+                .Select(b => (b.Site.Id, b.Stock))
+                .ToList();
+            bool touched = false;
+
+            foreach (var (id, resident) in _residents)
+            {
+                if (resident.Town != state.Key || IsGuard(id)) continue;
+                if (JobUniformKeyOf(world, id) is not { } jobKey) continue;
+                if (!state.JobUniforms.TryGetValue(jobKey, out var entries) || entries.Count == 0) continue;
+
+                var c = world.LastingIds.Find(new LastingId(id));
+                if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) continue;
+                if (table.Cold(slot) is not { IsPlayer: true, Medical.Dead: false, Inventory: { } inv } cold) continue;
+                if (cold.InCombat || cold.Medical.Incapacitated || cold.InSomething != HeldState.None
+                    || table.Next[slot].Task == (byte)CharacterTask.Sleep) continue;
+                if (!InTown(table.Next[slot].Position, town)) continue;
+
+                foreach (var (slotName, record) in UniformEntries(entries))
+                {
+                    if (UniformPieceOn(inv, slotName, record) is not null) continue;
+                    if (!CanWear(cold, id, slotName, record)) continue;
+                    if (TryIssueJobPiece(world, town, state, cold, inv, slotName, record, townBoxes, allArmories, allowBuy: true, keepOldInPack: true, id))
+                        touched = true;
+                }
+            }
+
+            if (state.JobUniforms.TryGetValue(SlaveUniformKey, out var slaveEntries) && slaveEntries.Count > 0)
+            {
+                foreach (var (slaveId, rec) in _slaves)
+                {
+                    if (rec.Town != state.Key) continue;
+                    var c = world.LastingIds.Find(new LastingId(slaveId));
+                    if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) continue;
+                    if (table.Cold(slot) is not { IsPlayer: false, Medical.Dead: false, Inventory: { } inv } cold) continue;
+                    if (cold.SlaveState != 1 || cold.SlaveOwner != world.Player.Faction) continue;
+                    if (cold.InCombat || cold.Medical.Incapacitated || table.Next[slot].Task == (byte)CharacterTask.Sleep) continue;
+                    if (!InTown(table.Next[slot].Position, town)) continue;
+
+                    foreach (var (slotName, record) in UniformEntries(slaveEntries))
+                    {
+                        if (slotName == WeaponSlot) continue;
+                        if (UniformPieceOn(inv, slotName, record) is not null) continue;
+                        if (!CanWear(cold, slaveId, slotName, record)) continue;
+                        if (TryIssueJobPiece(world, town, state, cold, inv, slotName, record, townBoxes, allArmories, allowBuy: false, keepOldInPack: false, slaveId))
+                            touched = true;
+                    }
+                }
+            }
+
+            if (touched) world.Machines.Touch();
+        }
+    }
+
+    /// <summary>
+    /// Immediately dresses a newly enslaved character in any available slave uniform pieces from non-armory town stock.
+    /// </summary>
+    void DressSlaveInUniform(World world, int townNumber, TownState state, ulong slaveId, CharacterCold cold)
+    {
+        if (!state.JobUniforms.TryGetValue(SlaveUniformKey, out var slaveEntries) || slaveEntries.Count == 0) return;
+        if (cold.Inventory is not { } inv) return;
+        if (world.Buildings.FindTown(townNumber) is not { } town) return;
+
+        var allArmories = new HashSet<string>(Guardhouses(world, town).SelectMany(h => ArmoriesOf(world, h.Site)).Select(a => a.Id), StringComparer.Ordinal);
+        var townBoxes = TownStock(world, townNumber)
+            .Where(b => !allArmories.Contains(b.Site.Id))
+            .Select(b => (b.Site.Id, b.Stock))
+            .ToList();
+        bool touched = false;
+        foreach (var (slotName, record) in UniformEntries(slaveEntries))
+        {
+            if (slotName == WeaponSlot) continue;
+            if (UniformPieceOn(inv, slotName, record) is not null) continue;
+            if (!CanWear(cold, slaveId, slotName, record)) continue;
+            if (TryIssueJobPiece(world, town, state, cold, inv, slotName, record, townBoxes, allArmories, allowBuy: false, keepOldInPack: false, slaveId))
+                touched = true;
+        }
+        if (touched) world.Machines.Touch();
+    }
+
+    /// <summary>
+    /// Issues one uniform piece for a non-guard worker or enslaved worker from non-armory town stock (or optionally bought at a town shop).
+    /// Never unequips locked items (such as slave shackles).
+    /// </summary>
+    bool TryIssueJobPiece(World world, PlayerTown town, TownState state, CharacterCold cold, Inventory inv, string slotName, string record,
+        List<(string Id, Inventory Stock)> townBoxes, HashSet<string> allArmories, bool allowBuy, bool keepOldInPack, ulong id)
+    {
+        var old = InSlot(inv, slotName);
+        if (old is { LockedOn: true }) return false;
+
+        ItemInstance? piece = null;
+        Inventory? source = null;
+        string from = "";
+        foreach (var (boxId, stock) in townBoxes)
+        {
+            if (stock.Items.FirstOrDefault(i => i.Record == record) is { } found)
+            {
+                piece = found;
+                source = stock;
+                from = $"town stock {boxId}";
+                break;
+            }
+        }
+        (Squad Merchant, long Price)? sale = null;
+        if (piece is null && allowBuy && world.Squads.Find(cold.SquadId) is { OwnPurse: true } workerSquad)
+        {
+            foreach (var (_, merchantSquad, stock) in ActiveMerchantShops(world, town))
+            {
+                if (stock.Items.FirstOrDefault(i => i.Record == record) is not { } found) continue;
+                long price = PriceOf(found);
+                if (workerSquad.Money < price) continue;
+                piece = found;
+                source = stock;
+                sale = (merchantSquad, price);
+                from = $"a town shop for {price} cats";
+                break;
+            }
+        }
+        if (piece is null || source is null) return false;
+        if (slotName != WeaponSlot && (!piece.WearableBy(cold.Race?.StringId, false) || InventoryCommands.SectionClosed(cold, slotName)))
+        {
+            if (_unfit.Add((id, record))) Log($"{cold.Name}: cannot wear the uniform's {piece.Name}; keeps their own");
+            return false;
+        }
+
+        var one = piece.Quantity == 1 ? piece : piece.WithQuantity(1);
+        string? putOld = null;
+        Inventory? oldBox = null;
+        string oldSection = old?.Section ?? "";
+        int oldX = old?.X ?? 0, oldY = old?.Y ?? 0;
+        if (old is not null)
+        {
+            inv.Remove(old);
+            if (keepOldInPack && inv.HasRoomIn(Carried, old) && inv.AddTo(Carried, old)) putOld = "their pack";
+            else if (FindTidyBox(world, town.Number, old) is { } boxId && !allArmories.Contains(boxId)
+                && world.Machines.Find(boxId)?.Storage is { } box && box.AddTo(Carried, old))
+            {
+                putOld = $"town stock {boxId}";
+                oldBox = box;
+            }
+            if (putOld is null)
+            {
+                inv.Items.Add(old);
+                return false;
+            }
+        }
+
+        if (one == piece) source.Remove(piece);
+        else piece.Quantity -= 1;
+        if (!InventoryCommands.TryEquip(inv, one, cold))
+        {
+            if (one == piece) source.AddTo(Carried, one);
+            else piece.Quantity += 1;
+            if (old is not null)
+            {
+                if (oldBox is not null) oldBox.Remove(old);
+                else inv.Remove(old);
+                old.Section = oldSection;
+                old.X = oldX;
+                old.Y = oldY;
+                inv.Items.Add(old);
+            }
+            return false;
+        }
+
+        if (sale is { } bought && world.Squads.Find(cold.SquadId) is { } payer)
+        {
+            payer.Money -= bought.Price;
+            int cutPercent = Math.Clamp(FiefdomSettings.Current.PlayerSalesCutPercent, 0, 100);
+            long cut = bought.Price * cutPercent / 100;
+            world.Player.Money += cut;
+            bought.Merchant.Money += bought.Price - cut;
+            RecordPlayerCut(state.Key, cut);
+        }
+        Log($"{cold.Name}: put on the job uniform's {one.Name} from {from}{(old is not null ? $"; own {old.Name} to {putOld}" : "")}");
+        return true;
+    }
+
+    /// <summary>
+    /// Hands in any non-guard job uniform currently worn by resident <paramref name="id"/> back into non-armory town stock.
+    /// </summary>
+    void HandInCurrentJobUniform(World world, ulong id, string? overrideKey = null)
+    {
+        if (!_residents.TryGetValue(id, out var resident)) return;
+        string? jobKey = overrideKey ?? JobUniformKeyOf(world, id);
+        if (string.IsNullOrEmpty(jobKey)) return;
+        var c = world.LastingIds.Find(new LastingId(id));
+        if (c.IsNone || !world.Characters.TryResolveNext(c, out int slot) || world.Characters.Cold(slot) is not { } cold) return;
+        HandInJobUniform(world, cold, resident.Town, jobKey);
+    }
+
+    /// <summary>
+    /// Hands in worn uniform pieces for a non-guard job back into non-armory town stock when a resident leaves that job.
+    /// </summary>
+    void HandInJobUniform(World world, CharacterCold cold, string townKey, string? jobKey)
+    {
+        if (string.IsNullOrEmpty(jobKey) || cold.Inventory is not { } inv) return;
+        var state = TownOf(townKey);
+        if (!state.JobUniforms.TryGetValue(jobKey, out var entries) || entries.Count == 0) return;
+        var town = FindTown(world, townKey);
+        if (town is null) return;
+        var allArmories = new HashSet<string>(Guardhouses(world, town).SelectMany(h => ArmoriesOf(world, h.Site)).Select(a => a.Id), StringComparer.Ordinal);
+        foreach (var (slotName, record) in UniformEntries(entries))
+        {
+            if (UniformPieceOn(inv, slotName, record) is not { LockedOn: false } piece) continue;
+            if (FindTidyBox(world, town.Number, piece) is not { } boxId || allArmories.Contains(boxId)) continue;
+            if (world.Machines.Find(boxId)?.Storage is not { } to || !to.HasRoomIn(Carried, piece)) continue;
+            inv.Remove(piece);
+            if (!to.AddTo(Carried, piece))
+            {
+                inv.Items.Add(piece);
+                continue;
+            }
+            Log($"{cold.Name}: handed in the job uniform's {piece.Name}");
+            world.Machines.Touch();
+        }
     }
 }

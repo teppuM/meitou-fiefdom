@@ -277,6 +277,7 @@ public sealed partial class FiefdomSystem
         var c = world.LastingIds.Find(new LastingId(id));
         if (!c.IsNone && world.Characters.TryResolveNext(c, out int slot) && world.Characters.Cold(slot) is { } cold)
         {
+            HandInJobUniform(world, cold, key, JailorTitleKey);
             if (cold.Running is { Row: (TaskType)JailorRow }) TaskStart.End(world, slot, TaskEnd.Stopped);
             for (int i = cold.Jobs.Count - 1; i >= 0; i--)
                 if (cold.Jobs[i].Type == (TaskType)JailorRow) cold.Jobs.RemoveAt(i);
@@ -1164,21 +1165,24 @@ public sealed partial class FiefdomSystem
         // Shave their head as regular Kenshi slavers do (Task_ProcessNewSlave).
         if (target.Fighter is not { IsAnimal: true }) target.Shaved = true;
 
-        if (LockSystem.WornShackles(target) is not null) return changed;
-        if (_data.Items.Create(CaptiveSystem.ShacklesRecord, 1) is not { } shackles) return changed;
-
-        if (inv.Items.FirstOrDefault(i => i.Section == shackles.EquipmentSection) is { } worn && !worn.LockedOn)
+        if (LockSystem.WornShackles(target) is null && _data.Items.Create(CaptiveSystem.ShacklesRecord, 1) is { } shackles)
         {
-            var (section, x, y) = (worn.Section, worn.X, worn.Y);
-            inv.Items.Remove(worn);
-            worn.Section = "main";
-            if (!inv.Add(worn))
+            if (inv.Items.FirstOrDefault(i => i.Section == shackles.EquipmentSection) is { } worn && !worn.LockedOn)
             {
-                (worn.Section, worn.X, worn.Y) = (section, x, y);
-                inv.Items.Add(worn);
+                var (section, x, y) = (worn.Section, worn.X, worn.Y);
+                inv.Items.Remove(worn);
+                worn.Section = "main";
+                if (!inv.Add(worn))
+                {
+                    (worn.Section, worn.X, worn.Y) = (section, x, y);
+                    inv.Items.Add(worn);
+                }
             }
+            InventoryCommands.TryEquip(inv, shackles);
         }
-        InventoryCommands.TryEquip(inv, shackles);
+
+        // Dress the new slave in any configured slave uniform pieces available in town stock (e.g., slave rags).
+        if (lid != 0) DressSlaveInUniform(world, town, TownOf(townKey), lid, target);
         return changed;
     }
 

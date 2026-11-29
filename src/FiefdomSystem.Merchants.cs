@@ -463,11 +463,32 @@ public sealed partial class FiefdomSystem : IChooserOwner
     TownReserve ReserveOf(World world, int town, string key, IEnumerable<(BuildSite Site, Inventory Stock)> boxes)
     {
         var needs = MachineNeeds(world, town);
-        // The guard uniform: one of each piece for every guard of the town is kept back, so merchants never buy what the armories need.
-        if (TownOf(key) is { Uniform.Count: > 0 } state)
+        // The guard uniform and per-job/slave uniforms: keep one of each piece per active holder back, so merchants never buy what uniforms need.
+        if (TownOf(key) is { } state)
         {
-            int guards = _residents.Count(r => r.Value.Town == key && IsGuard(r.Key));
-            foreach (var (_, record) in UniformOf(state)) needs[record] = needs.GetValueOrDefault(record) + guards;
+            if (state.Uniform.Count > 0)
+            {
+                int guards = _residents.Count(r => r.Value.Town == key && IsGuard(r.Key));
+                foreach (var (_, record) in UniformOf(state)) needs[record] = needs.GetValueOrDefault(record) + guards;
+            }
+            if (state.JobUniforms.Count > 0)
+            {
+                var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+                foreach (var (id, resident) in _residents)
+                {
+                    if (resident.Town != key || IsGuard(id)) continue;
+                    if (JobUniformKeyOf(world, id) is { } jk && state.JobUniforms.ContainsKey(jk))
+                        counts[jk] = counts.GetValueOrDefault(jk) + 1;
+                }
+                if (state.JobUniforms.ContainsKey(SlaveUniformKey))
+                {
+                    int slaveCount = _slaves.Count(s => s.Value.Town == key);
+                    if (slaveCount > 0) counts[SlaveUniformKey] = slaveCount;
+                }
+                foreach (var (jk, count) in counts)
+                    foreach (var (_, record) in UniformEntries(state.JobUniforms[jk]))
+                        needs[record] = needs.GetValueOrDefault(record) + count;
+            }
         }
         return new(boxes.Select(b => b.Stock), FoodReserve(key), KitReserve(key), needs);
     }

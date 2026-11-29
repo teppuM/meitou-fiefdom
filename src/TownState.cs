@@ -83,6 +83,12 @@ public sealed class TownState
     public List<string> Uniform { get; } = [];
 
     /// <summary>
+    /// Per-job uniforms for non-guard town jobs and enslaved workers, keyed by uniform key (each work line's title key, or "slave"), each holding
+    /// "slot|record" entries in order (saved in format 21).
+    /// </summary>
+    public SortedDictionary<string, List<string>> JobUniforms { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>
     /// The game hour the next group is due (NaN: not worked out yet).
     /// </summary>
     public double NextArrival { get; set; } = double.NaN;
@@ -181,11 +187,19 @@ public sealed class TownState
         w.Write(EnslavePrisoners);
         w.Write(TraderDestination);
         w.Write((int)TraderGoods);
+        w.Write(JobUniforms.Count);
+        foreach (var (jobKey, entries) in JobUniforms)
+        {
+            w.Write(jobKey);
+            w.Write(entries.Count);
+            foreach (string entry in entries) w.Write(entry);
+        }
     }
 
     /// <summary>
     /// Reads what <see cref="Write"/> wrote, in the save data's format <paramref name="version"/> (format 2 had no hungry leavings, formats before
-    /// 7 no policies, before 8 no visits, before 15 no guard captain, before 16 no uniform, before 18 no enslave policy or trader settings).
+    /// 7 no policies, before 8 no visits, before 15 no guard captain, before 16 no uniform, before 18 no enslave policy or trader settings, before
+    /// 21 no per-job uniforms).
     /// </summary>
     public static TownState Read(BinaryReader r, int version)
     {
@@ -216,6 +230,17 @@ public sealed class TownState
             town.TraderDestination = r.ReadString();
             town.TraderGoods = (Goods)r.ReadInt32();
         }
+        if (version >= 21)
+        {
+            for (int k = r.ReadInt32(); k > 0; k--)
+            {
+                string jobKey = r.ReadString();
+                int count = r.ReadInt32();
+                var list = new List<string>(count);
+                for (int n = 0; n < count; n++) list.Add(r.ReadString());
+                if (list.Count > 0) town.JobUniforms[jobKey] = list;
+            }
+        }
         return town;
     }
 
@@ -233,6 +258,13 @@ public sealed class TownState
         h.Add((long)Steward);
         h.Add((long)Captain + 11);
         foreach (string entry in Uniform) h.Add(Meitou.Simulation.Rng.StableHash(entry));
+        h.Add(JobUniforms.Count);
+        foreach (var (jobKey, entries) in JobUniforms)
+        {
+            h.Add(Meitou.Simulation.Rng.StableHash(jobKey));
+            h.Add(entries.Count);
+            foreach (string entry in entries) h.Add(Meitou.Simulation.Rng.StableHash(entry));
+        }
         if (!double.IsNaN(NextArrival)) h.Add((long)(NextArrival * 1000));
         if (!double.IsNaN(NextVisit)) h.Add((long)(NextVisit * 1000) + 7);
         h.Add(News.Count);

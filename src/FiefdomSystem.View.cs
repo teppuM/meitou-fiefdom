@@ -132,7 +132,8 @@ public sealed record TownView(
     string TraderDestination,
     Goods TraderGoods,
     IReadOnlyList<TradeTownOption> TradeTowns,
-    IReadOnlyList<SlaveLine> Slaves);
+    IReadOnlyList<SlaveLine> Slaves,
+    string SlaveUniform);
 
 /// <summary>
 /// One enslaved town worker: who they are and what they are currently doing (working a machine, returning to cage, caged, or escaped).
@@ -166,6 +167,16 @@ public sealed record WorkLine(string Key, string Name, string Where, PostKind Ki
     /// For a shop counter line: whether the merchant buys town surplus at wholesale.
     /// </summary>
     public bool BuySurplus { get; init; }
+
+    /// <summary>
+    /// Uniform key for this work line (for guards, <see cref="FiefdomSystem.GuardUniformKey"/>; otherwise <see cref="TitleKey"/>).
+    /// </summary>
+    public string UniformKey { get; init; } = "";
+
+    /// <summary>
+    /// Formatted uniform piece names for this work line, or empty string when none is set.
+    /// </summary>
+    public string Uniform { get; init; } = "";
 
     /// <summary>
     /// For a shop counter line: the merchant shop squad's current purse (cats).
@@ -374,7 +385,8 @@ public sealed partial class FiefdomSystem
             PostLines(world, town, state, out var unposted), unposted, WorkLines(world, town, state), PeopleLines(world, state),
             _lastBill.GetValueOrDefault(state.Key).Paid, _lastBill.GetValueOrDefault(state.Key).Unpaid, PolicyLines(world, state), captain, captainId,
             state.Uniform.Count == 0 ? "" : UniformNames(state), ComputeBudget(world, state), state.EnslavePrisoners,
-            state.TraderDestination, state.TraderGoods, tradeTowns, SlaveLines(world, state));
+            state.TraderDestination, state.TraderGoods, tradeTowns, SlaveLines(world, state),
+            UniformNames(state.JobUniforms.GetValueOrDefault(SlaveUniformKey)));
     }
 
     /// <summary>
@@ -445,6 +457,8 @@ public sealed partial class FiefdomSystem
                     Purse = shopSquad?.Money ?? 0,
                     StockCount = shopSquad?.Shop?.Stock.Items.Count ?? 0,
                     TitleKey = CounterTitleKey,
+                    UniformKey = CounterTitleKey,
+                    Uniform = UniformNames(state.JobUniforms.GetValueOrDefault(CounterTitleKey)),
                 });
             }
             else
@@ -457,6 +471,8 @@ public sealed partial class FiefdomSystem
                 {
                     CustomWage = custom?.WagePerShift,
                     TitleKey = titleKey,
+                    UniformKey = titleKey,
+                    Uniform = UniformNames(state.JobUniforms.GetValueOrDefault(titleKey)),
                 });
             }
         }
@@ -471,6 +487,8 @@ public sealed partial class FiefdomSystem
             runners, [], Goods.None)
         {
             TitleKey = RunnerTitleKey,
+            UniformKey = RunnerTitleKey,
+            Uniform = UniformNames(state.JobUniforms.GetValueOrDefault(RunnerTitleKey)),
         });
         int jailorPlaces = JailorPlaces(world, town.Number);
         if (jailorPlaces > 0 || _jailors.Values.Contains(state.Key))
@@ -486,6 +504,8 @@ public sealed partial class FiefdomSystem
                 Hours.DayAndNight, jailors, [], Goods.None)
             {
                 TitleKey = JailorTitleKey,
+                UniformKey = JailorTitleKey,
+                Uniform = UniformNames(state.JobUniforms.GetValueOrDefault(JailorTitleKey)),
             });
         }
         var traders = new List<HolderLine>();
@@ -504,6 +524,8 @@ public sealed partial class FiefdomSystem
             traders, [], state.TraderGoods)
         {
             TitleKey = TraderTitleKey,
+            UniformKey = TraderTitleKey,
+            Uniform = UniformNames(state.JobUniforms.GetValueOrDefault(TraderTitleKey)),
         });
         var caravanGuards = new List<HolderLine>();
         foreach (var (id, key) in _caravanGuards)
@@ -516,6 +538,8 @@ public sealed partial class FiefdomSystem
             Math.Max(CaravanGuardPlaces(state.Key), caravanGuards.Count), Hours.DayAndNight, caravanGuards, [], Goods.None)
         {
             TitleKey = CaravanGuardTitleKey,
+            UniformKey = CaravanGuardTitleKey,
+            Uniform = UniformNames(state.JobUniforms.GetValueOrDefault(CaravanGuardTitleKey)),
         });
         int residentCount = ResidentsOf(state.Key);
         foreach (var kind in FiefdomApi.JobKinds)
@@ -530,11 +554,14 @@ public sealed partial class FiefdomSystem
                 var pay = _pay.GetValueOrDefault(id);
                 if (!c.IsNone) cholders.Add(new HolderLine(c, _residents.TryGetValue(id, out var r) ? r.Name : "someone", h.Shift, pay?.Eating ?? false, pay?.Unpaid > 0));
             }
+            string customKey = CustomTitleKey(kind.Id);
             lines.Add(new WorkLine(lineKey, kind.DisplayName, "around town", PostKind.Custom, Math.Max(0, kind.TownPlaces!(residentCount)),
                 HoursOf(state.Key, lineKey, kind.DefaultHours), cholders, [], Goods.None)
             {
                 CustomWage = kind.WagePerShift,
-                TitleKey = CustomTitleKey(kind.Id),
+                TitleKey = customKey,
+                UniformKey = customKey,
+                Uniform = UniformNames(state.JobUniforms.GetValueOrDefault(customKey)),
             });
         }
         foreach (var house in Guardhouses(world, town))
@@ -564,6 +591,8 @@ public sealed partial class FiefdomSystem
             {
                 Gate = house.Gate,
                 TitleKey = house.Gate ? GuardGateTitleKey : GuardPatrolTitleKey,
+                UniformKey = GuardUniformKey,
+                Uniform = state.Uniform.Count == 0 ? "" : UniformNames(state),
             });
         }
         return lines;

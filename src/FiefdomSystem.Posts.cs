@@ -234,6 +234,7 @@ public sealed partial class FiefdomSystem
                 {
                     TownOf(holder.Town).Tell(world.GameHours, $"{name} left the town: unpaid three days running");
                     Log($"{name}: unpaid three days, leaving");
+                    HandInCurrentJobUniform(world, id);
                     _holders.Remove(id);
                     _pay.Remove(id);
                     Evict(world, c);
@@ -425,28 +426,37 @@ public sealed partial class FiefdomSystem
                 if (_jailors.ContainsKey(id)) StopJailor(world, id);
                 if (_traders.ContainsKey(id)) StopTrader(world, id);
                 if (_caravanGuards.ContainsKey(id)) StopCaravanGuard(world, id);
+                string? oldJobKey = JobUniformKeyOf(world, id);
                 _holders.Remove(id, out var before);
                 if (!AddToLine(world, town, key, add.Line, id) && before is not null) _holders[id] = before;
+                else if (oldJobKey is not null && JobUniformKeyOf(world, id) != oldJobKey) HandInCurrentJobUniform(world, id, oldJobKey);
                 return true;
             case RemoveWorker remove:
                 var last = _holders.Where(h => h.Value.Town == key && LineOf(world, h.Value) == remove.Line)
                     .Select(h => h.Key).DefaultIfEmpty(0UL).Last();
-                if (last != 0 && _holders.Remove(last, out var was))
+                if (last != 0)
                 {
-                    TownOf(key).Tell(world.GameHours, $"{_residents[last].Name} left the post at the {NameOfPost(world, was)}");
-                    DropGiven(world, last);
-                    _dirty = true;
+                    HandInCurrentJobUniform(world, last);
+                    if (_holders.Remove(last, out var was))
+                    {
+                        TownOf(key).Tell(world.GameHours, $"{_residents[last].Name} left the post at the {NameOfPost(world, was)}");
+                        DropGiven(world, last);
+                        _dirty = true;
+                    }
                 }
                 return true;
             case SetLineHours set:
                 if (set.Hours == Hours.DayAndNight) _lineHours.Remove(key + "#" + set.Line);
                 else _lineHours[key + "#" + set.Line] = set.Hours;
                 var workers = _holders.Where(h => h.Value.Town == key && LineOf(world, h.Value) == set.Line)
-                    .Select(h => h.Key).ToList();
-                foreach (var w in workers) _holders.Remove(w);
-                foreach (var w in workers)
+                    .Select(h => (Id: h.Key, JobKey: JobUniformKeyOf(world, h.Key))).ToList();
+                foreach (var (w, _) in workers) _holders.Remove(w);
+                foreach (var (w, wKey) in workers)
                     if (!AddToLine(world, town, key, set.Line, w, tell: false))
+                    {
+                        HandInCurrentJobUniform(world, w, wKey);
                         TownOf(key).Tell(world.GameHours, $"{_residents[w].Name} has no post now: the new hours have no place for them");
+                    }
                 if (workers.Count > 0) TownOf(key).Tell(world.GameHours, $"The {set.Line[(set.Line.IndexOf('|') + 1)..]} work now keeps {set.Hours switch { Hours.Day => "day hours", Hours.Night => "night hours", Hours.TwoShifts => "two shifts", _ => "day and night" }}");
                 Log($"{town.Name}: line {set.Line} keeps {set.Hours}; {workers.Count} worker(s) placed again");
                 _dirty = true;
@@ -613,10 +623,16 @@ public sealed partial class FiefdomSystem
             case AssignPost assign:
                 Assign(world, assign);
                 return true;
-            case ClearPost clear when ResidentLasting(world, clear.Character) is var id and not 0 && _holders.Remove(id, out var was):
-                var r = _residents[id];
-                TownOf(was.Town).Tell(world.GameHours, $"{r.Name} left the post at the {NameOfPost(world, was)}");
-                DropGiven(world, id);
+            case ClearPost clear when ResidentLasting(world, clear.Character) is var id and not 0:
+                if (_holders.TryGetValue(id, out var was))
+                {
+                    if (world.Characters.TryResolveNext(clear.Character, out int pslot) && world.Characters.Cold(pslot) is { } pcold)
+                        HandInJobUniform(world, pcold, was.Town, JobUniformKeyOf(world, id));
+                    _holders.Remove(id);
+                    var r = _residents[id];
+                    TownOf(was.Town).Tell(world.GameHours, $"{r.Name} left the post at the {NameOfPost(world, was)}");
+                    DropGiven(world, id);
+                }
                 return true;
             case SetShift set when ResidentLasting(world, set.Character) is var id and not 0 && _holders.TryGetValue(id, out var holder)
                 && world.Buildings.Find(holder.Site) is { } site && PostAt(world, TownOf(world, site), holder.Site, holder.Offer) is { } post
@@ -641,8 +657,10 @@ public sealed partial class FiefdomSystem
 
         if (FreeShift(post, HoursOf(key, LineOf(post)), id) is not { } s) return;
 
+        string? oldJobKey = JobUniformKeyOf(world, id);
         DropGiven(world, id);
-        _holders[id] = new PostHolder(key, post.Site.Id, s, post.Offer);
+        _holders[id] = new PostHolder(key, post.Site.Id, s, post.Offer) { CustomKind = post.CustomKind };
+        if (oldJobKey is not null && JobUniformKeyOf(world, id) != oldJobKey) HandInCurrentJobUniform(world, id, oldJobKey);
         TownOf(key).Tell(world.GameHours, $"{_residents[id].Name} took the post at the {NameOf(post)} ({Names.Of(s)})");
         Log($"{town.Name}: {_residents[id].Name} on the {NameOf(post)} ({post.Site.Id}), {Names.Of(s)}");
     }
@@ -801,6 +819,7 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void LosePost(World world, ulong id, PostHolder holder, Resident? resident, PlayerTown? town)
     {
+        HandInCurrentJobUniform(world, id);
         _holders.Remove(id);
         DropGiven(world, id);
         _dirty = true;

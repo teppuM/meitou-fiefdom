@@ -90,6 +90,11 @@ public sealed partial class FiefdomSystem
             }
             if (now - since < limit || _player is null || !CanLeaveOrEvict(world, id)) continue;
 
+            if (table.Cold(slot) is { } leavingCold)
+            {
+                if (IsGuard(id)) HandInGuardUniform(world, leavingCold, r.Home, r.Town);
+                else HandInJobUniform(world, leavingCold, r.Town, JobUniformKeyOf(world, id));
+            }
             _player.Inputs(world, [new DismissCommand(c) { Tick = world.Tick }]);
             if (table.Cold(slot) is { IsPlayer: true }) continue;
 

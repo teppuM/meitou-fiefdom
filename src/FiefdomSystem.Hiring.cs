@@ -197,6 +197,8 @@ public sealed partial class FiefdomSystem
 
         if (wasGuard && FindTown(world, resident.Town) is { } guardTown)
             HandInUniform(world, guardTown, TownOf(resident.Town), cold, world.Buildings.Find(homeSite));
+        else
+            HandInJobUniform(world, cold, resident.Town, JobUniformKeyOf(world, id));
 
         ClearOtherRoles(world, id);
         _pay.Remove(id);

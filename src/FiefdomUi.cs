@@ -281,7 +281,11 @@ sealed class FiefdomUi : IUiExtension
             if (view.Slaves.TryGetValue(target.Id, out int slaveTown))
             {
                 var sid = target.Id;
-                return [new UiMenuVerb("Free slave", () => Send(new FreeTownSlave(slaveTown, sid) { Tick = 0 }))];
+                return
+                [
+                    new UiMenuVerb("Manage inventory", () => Send(new Meitou.Simulation.Carrying.OpenLootOrder([], sid) { Tick = 0 })),
+                    new UiMenuVerb("Free slave", () => Send(new FreeTownSlave(slaveTown, sid) { Tick = 0 })),
+                ];
             }
             return [];
         }
@@ -528,6 +532,12 @@ sealed class FiefdomUi : IUiExtension
                 break;
             case "enslave" when town is not null:
                 Send(new SetEnslavePolicy(town.Number, !town.EnslavePrisoners) { Tick = 0 });
+                break;
+            case "set-uniform" when town is not null && value.Length > 0:
+                Send(new SetJobUniform(town.Number, value, CharacterId.None, Clear: false) { Tick = 0 });
+                break;
+            case "clear-uniform" when town is not null && value.Length > 0:
+                Send(new SetJobUniform(town.Number, value, CharacterId.None, Clear: true) { Tick = 0 });
                 break;
             case "free-slave" when town is not null && Pick(town.Slaves, Number(value)) is { } freedSlave:
                 Send(new FreeTownSlave(town.Number, freedSlave.Id) { Tick = 0 });
@@ -918,9 +928,28 @@ sealed class FiefdomUi : IUiExtension
                 ? $"Buys excess matching goods from Town stock at {FiefdomSettings.Current.MerchantWholesalePercent}% wholesale to resell to visitors."
                 : "Off: stocks only from outside and never touches your town stock.", note: true);
         }
+        if (line.UniformKey.Length > 0)
+            UniformSection(sheet, "people-uniform", line.Uniform, line.UniformKey,
+                "workers wear their own; pieces are taken from town stock or bought at town shops");
         if (line.TitleKey.Length > 0)
             sheet.TitleEditor("people-title-edit", line.TitleKey, line.Holders.Count > 0 ? line.Holders[0].Name : "Bob");
         sheet.Buttons(("people-back", "Back to all work", "people-back", false));
+    }
+
+    /// <summary>
+    /// Uniform summary line and set/clear buttons for any town job or for enslaved workers.
+    /// </summary>
+    static void UniformSection(Sheet sheet, string prefix, string uniformText, string uniformKey, string emptyNote, string label = "Uniform")
+    {
+        sheet.Line(prefix, uniformText.Length == 0
+            ? $"{label}: none ({emptyNote})."
+            : $"{label}: {uniformText}.", note: true);
+        if (uniformText.Length == 0)
+            sheet.Buttons((prefix + "-set", "Use selected character's outfit", $"set-uniform:{uniformKey}", false, true));
+        else
+            sheet.Buttons(
+                (prefix + "-set", "Update from selected", $"set-uniform:{uniformKey}", false, true),
+                (prefix + "-clear", "Clear uniform", $"clear-uniform:{uniformKey}", false, true));
     }
 
     /// <summary>
@@ -933,6 +962,8 @@ sealed class FiefdomUi : IUiExtension
         sheet.Line("policy-enslave-how", town.EnslavePrisoners
             ? "On: town jailors shackle and enslave caged prisoners, let them out by day to work open town machines for free, and lock them back up at night. If no jailor is on watch, slaves outside their cages will try to escape."
             : "Off: town jailors lock downed hostiles in cages and feed them without enslaving them.", note: true);
+        UniformSection(sheet, "policy-slave-uniform", town.SlaveUniform, FiefdomSystem.SlaveUniformKey,
+            "slaves are stripped to shackles; set an outfit below and stock it in town stock to dress them", "Slave uniform");
         sheet.Line("policy-how", "Guards attack anyone of a marked race who comes inside the town.", note: true);
         sheet.Line("policy-how-2", "Attacks cost you with that race's factions. Lists who came near this week.", note: true);
         if (town.Policies.Count == 0)
@@ -975,9 +1006,8 @@ sealed class FiefdomUi : IUiExtension
             if (s_editCaptainTitle)
                 sheet.TitleEditor("people-captain-title", FiefdomSystem.CaptainTitleKey,
                     town.Captain is "none" or "away" ? "Steve" : town.Captain, "Captain title");
-            sheet.Line("people-uniform", town.Uniform.Length == 0
-                ? "Uniform: none, guards wear their own (right-click a character in town: Make their outfit the guard uniform)."
-                : $"Uniform: {town.Uniform}.", note: true);
+            UniformSection(sheet, "people-uniform", town.Uniform, FiefdomSystem.GuardUniformKey,
+                "guards wear their own; right-click a character in town or click below");
             sheet.Line("people-armory", "Guards change into it at a storage box inside this guardhouse (its armory); porters restock it from town stock, and guards buy missing pieces at town shops.", note: true);
             sheet.Line("people-orders", "Guards are not yours to command: like residents, they keep to their duty on their own.", note: true);
         }
@@ -1026,6 +1056,9 @@ sealed class FiefdomUi : IUiExtension
                     sheet.Buttons([.. town.Unposted.Skip(i).Take(3).Select((p, k) => ($"people-person-{i + k}", p.Name, $"add-name:{i + k}", false, true))]);
         }
         else sheet.Line("people-full", guards ? "Every bed is taken: build more beds in this building for more guards." : "Every place is filled.", note: true);
+        if (!guards && line.UniformKey.Length > 0)
+            UniformSection(sheet, "people-uniform", line.Uniform, line.UniformKey,
+                "workers wear their own; pieces are taken from town stock or bought at town shops");
         if (line.TitleKey.Length > 0)
             sheet.TitleEditor("people-title-edit", line.TitleKey, line.Holders.Count > 0 ? line.Holders[0].Name : "Bob");
         sheet.Buttons(("people-back", "Back to all work", "people-back", false));

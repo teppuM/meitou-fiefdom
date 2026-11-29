@@ -181,6 +181,7 @@ public sealed partial class FiefdomSystem
                 if (!table.TryResolveNext(m, out int slot) || table.Cold(slot) is not { LastingId.IsNone: false } cold) continue;
                 ulong id = cold.LastingId.Value;
                 if (lent.Role == LendRole.Guards) HandInGuardUniform(world, cold, lent.HomeSite, lent.TownKey);
+                else HandInJobUniform(world, cold, lent.TownKey, JobUniformKeyOf(world, id));
                 _holders.Remove(id);
                 _runners.Remove(id);
                 _pay.Remove(id);

@@ -65,10 +65,9 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     const string OldTag = "town";
 
     /// <summary>
-    /// The save data's format number (1: purposes and marks; 2: also towns, groups, residents and the serial counter; 3: also the day residents
-    /// were last paid, who is starving since when, and each town's hungry leavings; 4: rules in place of purposes, what each counter sells and the residents' posts; 5: also the goods each merchant carries for their counter; 6: also each line's hours and each worker's pay record; 7: also the food runners and each town's policies; 8: also when visitors are next due and which groups visit; 9: also whether visitors have shopped; 10: also each post's offered job and the jobs Fiefdom gave each townsperson; 11: also what each merchant is owed of the takings and what each town's merchants kept today; 12: also per-counter merchant shop state, trickle timers, BuySurplus flag and player sales cut today; 13: also whether each resident came from the player's squad; 14: also whether visiting groups stayed the night at an inn and when they leave; 15: also each town's guard captain; 16: also each town's guard uniform; 17: also custom job kind ids on post holders and lent squads from other mods).
+    /// The save data's format number (1..19: prior formats; 20: town slaves; 21: per-job and slave uniforms).
     /// </summary>
-    const int SaveVersion = 20;
+    const int SaveVersion = 21;
 
     /// <summary>
     /// How often, in ticks, the view is rebuilt when nothing the system knows of has changed.
@@ -445,6 +444,12 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     /// </summary>
     void ClearOtherRoles(World world, ulong id)
     {
+        if (_residents.TryGetValue(id, out var res) && JobUniformKeyOf(world, id) is { } oldKey)
+        {
+            var c = world.LastingIds.Find(new LastingId(id));
+            if (!c.IsNone && world.Characters.TryResolveNext(c, out int slot) && world.Characters.Cold(slot) is { } cold)
+                HandInJobUniform(world, cold, res.Town, oldKey);
+        }
         if (_holders.Remove(id)) DropGiven(world, id);
         if (_runners.ContainsKey(id)) StopRunner(world, id);
         if (_jailors.ContainsKey(id)) StopJailor(world, id);

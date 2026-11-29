@@ -288,6 +288,7 @@ public sealed partial class FiefdomSystem
             AppointSteward c => c.Town,
             AppointCaptain c => c.Town,
             SetUniform c => c.Town,
+            SetJobUniform c => c.Town,
             StockTownUniform c => c.Town,
             SettleMember c => c.Town,
             BringSettlers c => c.Town,
@@ -340,6 +341,9 @@ public sealed partial class FiefdomSystem
                 break;
             case SetUniform uniform:
                 ApplySetUniform(world, town, state, uniform.From, now);
+                break;
+            case SetJobUniform jobUniform:
+                ApplySetJobUniform(world, town, state, jobUniform.JobKey, jobUniform.From, jobUniform.Clear, now);
                 break;
             case StockTownUniform stockUniform:
                 ApplyStockUniform(world, town, state, stockUniform.Where);
@@ -480,6 +484,7 @@ public sealed partial class FiefdomSystem
         }
 
         if (IsGuard(cold.LastingId.Value)) HandInGuardUniform(world, cold, resident.Home, resident.Town);
+        else HandInJobUniform(world, cold, resident.Town, JobUniformKeyOf(world, cold.LastingId.Value));
         _player.Inputs(world, [new DismissCommand(character) { Tick = world.Tick }]);
         if (cold.IsPlayer) return;
 
@@ -627,6 +632,7 @@ public sealed partial class FiefdomSystem
         StepMedics(world);
         StepGuardPatrols(world);
         StepGuardArmory(world);
+        StepJobUniforms(world);
         StepLife(world);
         if (world.Tick % (SettlerEvery * 30) == 0)
         {
