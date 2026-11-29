@@ -63,6 +63,8 @@ sealed class FiefdomUi : IUiExtension
     /// </summary>
     static int s_peoplePage;
     const int PeoplePerPage = 12;
+    static int s_slavePage;
+    const int SlavesPerPage = 12;
 
     /// <summary>
     /// The Policies tab's page and how many races a page shows.
@@ -273,9 +275,17 @@ sealed class FiefdomUi : IUiExtension
     static IEnumerable<UiMenuVerb> MenuRows(UiMenuContext context)
     {
         var target = context.Target;
-        if (!target.IsPlayer) return [];
-
         var view = FiefdomSystem.View;
+        if (!target.IsPlayer)
+        {
+            if (view.Slaves.TryGetValue(target.Id, out int slaveTown))
+            {
+                var sid = target.Id;
+                return [new UiMenuVerb("Free slave", () => Send(new FreeTownSlave(slaveTown, sid) { Tick = 0 }))];
+            }
+            return [];
+        }
+
         var rows = new List<UiMenuVerb>();
         if (view.Residents.TryGetValue(target.Id, out int home) && view.Details.TryGetValue(home, out var homeTown))
         {
@@ -518,6 +528,12 @@ sealed class FiefdomUi : IUiExtension
                 break;
             case "enslave" when town is not null:
                 Send(new SetEnslavePolicy(town.Number, !town.EnslavePrisoners) { Tick = 0 });
+                break;
+            case "free-slave" when town is not null && Pick(town.Slaves, Number(value)) is { } freedSlave:
+                Send(new FreeTownSlave(town.Number, freedSlave.Id) { Tick = 0 });
+                break;
+            case "slave-page":
+                s_slavePage = Math.Max(0, s_slavePage + Number(value));
                 break;
             case "trader-dest" when town is not null:
                 string nextDest = NextTradeDestination(town);
@@ -768,6 +784,22 @@ sealed class FiefdomUi : IUiExtension
                     ("people-next", "Next page", "people-page:1", false));
         }
 
+        if (town.Slaves.Count > 0)
+        {
+            int slavePages = (town.Slaves.Count + SlavesPerPage - 1) / SlavesPerPage;
+            s_slavePage = Math.Min(s_slavePage, slavePages - 1);
+            sheet.Line("res-slaves-head", $"Enslaved workers ({town.Slaves.Count}):", note: true);
+            for (int i = s_slavePage * SlavesPerPage; i < Math.Min(town.Slaves.Count, (s_slavePage + 1) * SlavesPerPage); i++)
+            {
+                var s = town.Slaves[i];
+                sheet.Cells(($"res-slave-{i}", $"   {s.Name}: {s.Status}", null, 6.4f, false),
+                    ($"res-free-slave-{i}", "Free", $"free-slave:{i}", 1.6f, false));
+            }
+            if (slavePages > 1)
+                sheet.Buttons(("slave-prev", "Previous page", "slave-page:-1", false), ("slave-pages", $"Page {s_slavePage + 1} of {slavePages}", "slave-page:0", false),
+                    ("slave-next", "Next page", "slave-page:1", false));
+        }
+
         foreach (var group in town.Groups)
         {
             sheet.Line($"res-group-{group.Serial}", group.Text);
@@ -899,7 +931,7 @@ sealed class FiefdomUi : IUiExtension
     {
         sheet.Buttons(("policy-enslave", town.EnslavePrisoners ? "Enslave caged prisoners: On" : "Enslave caged prisoners: Off", "enslave", town.EnslavePrisoners, true));
         sheet.Line("policy-enslave-how", town.EnslavePrisoners
-            ? "On: town jailors shackle and enslave non-player prisoners held in your town's cages."
+            ? "On: town jailors shackle and enslave caged prisoners, let them out by day to work open town machines for free, and lock them back up at night. If no jailor is on watch, slaves outside their cages will try to escape."
             : "Off: town jailors lock downed hostiles in cages and feed them without enslaving them.", note: true);
         sheet.Line("policy-how", "Guards attack anyone of a marked race who comes inside the town.", note: true);
         sheet.Line("policy-how-2", "Attacks cost you with that race's factions. Lists who came near this week.", note: true);
@@ -951,7 +983,7 @@ sealed class FiefdomUi : IUiExtension
         }
         else if (line.Kind == PostKind.Jailor)
         {
-            sheet.Line("people-jailor-how", "Day and night they carry downed hostiles into free town cages, feed hungry prisoners from town stock, and shackle prisoners when the enslaving policy is on.", note: true);
+            sheet.Line("people-jailor-how", "Day and night they cage downed hostiles and escaped slaves, feed hungry prisoners and slaves from town stock, and when the enslaving policy is on, shackle prisoners and let them out to work open machines by day.", note: true);
             sheet.Line("people-jailor-wage", $"Paid two shifts a day ({FiefdomSettings.Current.WagePerShift * 2} cats). One jailor for every four cages (at least one).", note: true);
         }
         else if (line.Kind == PostKind.Trader)

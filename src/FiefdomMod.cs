@@ -33,6 +33,7 @@ public sealed class FiefdomMod : IMod
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.VisitorSitRow, "Sitting in town");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.TraderRow, "Town trader");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.JailorRow, "Jailor");
+        context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.SlaveCageRow, "Returning to cage");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.StandPostRow, "Working at post");
         context.AddSystem(FiefdomSystem.ModId, FiefdomSystem.Create, SystemAnchor.End);
         context.AddUi(new FiefdomUi());
@@ -64,6 +65,8 @@ public sealed class FiefdomMod : IMod
         context.AddDebugCommand("Fiefdom: open hire talk with first resident (testing)", HireTalkNow);
         context.AddDebugCommand("Fiefdom: hire first resident (testing)", HireResidentNow);
         context.AddDebugCommand("Fiefdom: manage inventory of first resident (testing)", ManageInventoryNow);
+        context.AddDebugCommand("Fiefdom: spawn caged prisoner (testing)", SpawnPrisonerNow);
+        context.AddDebugCommand("Fiefdom: free first town slave (testing)", FreeSlaveNow);
         context.Log($"{FiefdomSystem.RuleRecords.Count} buildings can take rules, {FiefdomSystem.StorageRecords.Count} are storage; {settlers}");
     }
 
@@ -339,6 +342,28 @@ public sealed class FiefdomMod : IMod
             return $"{town.Name}: enslave prisoners policy {(next ? "ON" : "OFF")}.";
         }
         return "No Fiefdom town.";
+    }
+
+    static string SpawnPrisonerNow(DebugCommandContext context)
+    {
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+        {
+            context.Enqueue(new SpawnTestPrisoner(town.Number) { Tick = context.Tick });
+            return $"Spawning a caged test prisoner in {town.Name}.";
+        }
+        return "No Fiefdom town.";
+    }
+
+    static string FreeSlaveNow(DebugCommandContext context)
+    {
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+            if (town.Slaves.Count > 0)
+            {
+                var slave = town.Slaves[0];
+                context.Enqueue(new FreeTownSlave(town.Number, slave.Id) { Tick = context.Tick });
+                return $"Freeing {slave.Name} in {town.Name}.";
+            }
+        return "No enslaved town workers to free.";
     }
 
     static string HireTalkNow(DebugCommandContext context)

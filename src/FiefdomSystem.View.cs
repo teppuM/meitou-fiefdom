@@ -27,7 +27,8 @@ public sealed record FiefdomView(
     IReadOnlyDictionary<string, JobTitle> Titles,
     IReadOnlySet<string> CosmeticPosts,
     IReadOnlySet<string> CosmeticEligible,
-    HireTalkView? HireTalk)
+    HireTalkView? HireTalk,
+    IReadOnlyDictionary<CharacterId, int> Slaves)
 {
     /// <summary>
     /// Nothing yet: no towns.
@@ -35,7 +36,7 @@ public sealed record FiefdomView(
     public static readonly FiefdomView Empty = new(new HashSet<int>(), new Dictionary<string, int>(), new Dictionary<string, BuildingRule>(),
         new Dictionary<string, StorageMark>(), new HashSet<string>(), new Dictionary<int, TownCounts>(), new Dictionary<int, TownView>(),
         new Dictionary<CharacterId, int>(), new HashSet<CharacterId>(), [], new Dictionary<string, CounterShopView>(),
-        new Dictionary<string, JobTitle>(), new HashSet<string>(), new HashSet<string>(), null);
+        new Dictionary<string, JobTitle>(), new HashSet<string>(), new HashSet<string>(), null, new Dictionary<CharacterId, int>());
 }
 
 /// <summary>
@@ -130,7 +131,13 @@ public sealed record TownView(
     bool EnslavePrisoners,
     string TraderDestination,
     Goods TraderGoods,
-    IReadOnlyList<TradeTownOption> TradeTowns);
+    IReadOnlyList<TradeTownOption> TradeTowns,
+    IReadOnlyList<SlaveLine> Slaves);
+
+/// <summary>
+/// One enslaved town worker: who they are and what they are currently doing (working a machine, returning to cage, caged, or escaped).
+/// </summary>
+public sealed record SlaveLine(CharacterId Id, string Name, string Status);
 
 /// <summary>
 /// A race (people or animals) for the Policies tab: its id and name, whether the guards attack it on sight, and when it was last seen near town.
@@ -246,7 +253,7 @@ public sealed partial class FiefdomSystem
         RebuildTitles(world);
         return new FiefdomView(towns, siteTown, new Dictionary<string, BuildingRule>(_rules), marks, inStorehouse, Count(siteTown, marks), details,
             ResidentIds(world), ReclaimableIds(world), areas, shops, SnapshotTitles(),
-            new HashSet<string>(_cosmeticPosts, StringComparer.Ordinal), cosmeticEligible, BuildHireTalkView(world));
+            new HashSet<string>(_cosmeticPosts, StringComparer.Ordinal), cosmeticEligible, BuildHireTalkView(world), SlaveIds(world));
     }
 
     /// <summary>
@@ -367,7 +374,7 @@ public sealed partial class FiefdomSystem
             PostLines(world, town, state, out var unposted), unposted, WorkLines(world, town, state), PeopleLines(world, state),
             _lastBill.GetValueOrDefault(state.Key).Paid, _lastBill.GetValueOrDefault(state.Key).Unpaid, PolicyLines(world, state), captain, captainId,
             state.Uniform.Count == 0 ? "" : UniformNames(state), ComputeBudget(world, state), state.EnslavePrisoners,
-            state.TraderDestination, state.TraderGoods, tradeTowns);
+            state.TraderDestination, state.TraderGoods, tradeTowns, SlaveLines(world, state));
     }
 
     /// <summary>
@@ -734,5 +741,43 @@ public sealed partial class FiefdomSystem
             counts[group.Key] = new TownCounts(buildings.Count, homes, stores, boxes.Count, boxes.Count(m => m == StorageMark.TownStock));
         }
         return counts;
+    }
+
+    /// <summary>
+    /// Live enslaved town workers mapped to their town's number, for the right-click menu.
+    /// </summary>
+    Dictionary<CharacterId, int> SlaveIds(World world)
+    {
+        var map = new Dictionary<CharacterId, int>();
+        var table = world.Characters;
+        foreach (var (id, rec) in _slaves)
+        {
+            if (FindTown(world, rec.Town) is not { } town) continue;
+            var c = world.LastingIds.Find(new LastingId(id));
+            if (c.IsNone || !table.TryResolveNext(c, out int s) || table.Cold(s) is not { Medical.Dead: false }) continue;
+            map[c] = town.Number;
+        }
+        return map;
+    }
+
+    /// <summary>
+    /// The town's enslaved workers for the Residents tab: name and current status.
+    /// </summary>
+    List<SlaveLine> SlaveLines(World world, TownState state)
+    {
+        var list = new List<SlaveLine>();
+        var table = world.Characters;
+        foreach (var (id, rec) in _slaves)
+        {
+            if (rec.Town != state.Key) continue;
+            var c = world.LastingIds.Find(new LastingId(id));
+            if (c.IsNone || !table.TryResolveNext(c, out int s) || table.Cold(s) is not { Medical.Dead: false } cold) continue;
+            string status = cold.SlaveState >= 2 ? "escaped"
+                : cold.IsImprisoned ? "in cage"
+                : rec.WorkSite.Length > 0 && world.Buildings.Find(rec.WorkSite) is { } site ? $"working at {site.Name} (unpaid)"
+                : "returning to cage";
+            list.Add(new SlaveLine(c, cold.Name, status));
+        }
+        return list;
     }
 }

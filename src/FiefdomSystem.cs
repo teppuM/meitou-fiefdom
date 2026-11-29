@@ -68,7 +68,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     /// The save data's format number (1: purposes and marks; 2: also towns, groups, residents and the serial counter; 3: also the day residents
     /// were last paid, who is starving since when, and each town's hungry leavings; 4: rules in place of purposes, what each counter sells and the residents' posts; 5: also the goods each merchant carries for their counter; 6: also each line's hours and each worker's pay record; 7: also the food runners and each town's policies; 8: also when visitors are next due and which groups visit; 9: also whether visitors have shopped; 10: also each post's offered job and the jobs Fiefdom gave each townsperson; 11: also what each merchant is owed of the takings and what each town's merchants kept today; 12: also per-counter merchant shop state, trickle timers, BuySurplus flag and player sales cut today; 13: also whether each resident came from the player's squad; 14: also whether visiting groups stayed the night at an inn and when they leave; 15: also each town's guard captain; 16: also each town's guard uniform; 17: also custom job kind ids on post holders and lent squads from other mods).
     /// </summary>
-    const int SaveVersion = 19;
+    const int SaveVersion = 20;
 
     /// <summary>
     /// How often, in ticks, the view is rebuilt when nothing the system knows of has changed.
@@ -410,6 +410,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             StepSettlers(world);
             StepCosmeticPosts(world);
             StepJailors(world);
+            StepSlaves(world);
             StepTraders(world);
         }
 
@@ -470,6 +471,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _rounds.Clear();
         _cosmeticWalking.Clear();
         _jailorRounds.Clear();
+        _slaveUnwatchedSince.Clear();
         _traderCooldown.Clear();
         _hireTalkId = 0;
         _reattach = true;
@@ -649,6 +651,15 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             w.Write(id);
             w.Write(key);
         }
+        w.Write(_slaves.Count);
+        foreach (var (id, s) in _slaves)
+        {
+            w.Write(id);
+            w.Write(s.Town);
+            w.Write(s.Name);
+            w.Write(s.CageId);
+            w.Write(s.WorkSite);
+        }
     }
 
     /// <summary>
@@ -682,6 +693,8 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _cosmeticWalking.Clear();
         _jailors.Clear();
         _jailorRounds.Clear();
+        _slaves.Clear();
+        _slaveUnwatchedSince.Clear();
         _traders.Clear();
         _caravanGuards.Clear();
         _traderTrips.Clear();
@@ -788,6 +801,11 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         if (version >= 19)
         {
             for (int n = r.ReadInt32(); n > 0; n--) _caravanGuards[r.ReadUInt64()] = r.ReadString();
+        }
+        if (version >= 20)
+        {
+            for (int n = r.ReadInt32(); n > 0; n--)
+                _slaves[r.ReadUInt64()] = new SlaveRecord { Town = r.ReadString(), Name = r.ReadString(), CageId = r.ReadString(), WorkSite = r.ReadString() };
         }
         _dirty = true;
     }
@@ -947,6 +965,13 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         {
             hasher.Add(Rng.StableHash(key));
             hasher.Add(t.Total + 950);
+        }
+        foreach (var (id, s) in _slaves)
+        {
+            hasher.Add(id);
+            hasher.Add(Rng.StableHash(s.Town) + 960);
+            hasher.Add(Rng.StableHash(s.CageId));
+            hasher.Add(Rng.StableHash(s.WorkSite));
         }
     }
 
