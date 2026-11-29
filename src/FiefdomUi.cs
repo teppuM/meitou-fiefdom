@@ -279,6 +279,8 @@ sealed class FiefdomUi : IUiExtension
         var rows = new List<UiMenuVerb>();
         if (view.Residents.TryGetValue(target.Id, out int home) && view.Details.TryGetValue(home, out var homeTown))
         {
+            var tid = target.Id;
+            rows.Add(new UiMenuVerb("Manage inventory", () => Send(new Meitou.Simulation.Carrying.OpenLootOrder([], tid) { Tick = 0 })));
             var who = new Confirm(target.Id, target.Name, homeTown.Name);
             rows.Add(new UiMenuVerb("Evict from town", () => s_confirm = who));
             if (view.Reclaimable.Contains(target.Id))
