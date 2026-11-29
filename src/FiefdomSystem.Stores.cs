@@ -1,3 +1,4 @@
+using Meitou.Data.Fcs;
 using Meitou.Simulation;
 using Meitou.Simulation.Construction;
 using Meitou.Simulation.Items;
@@ -6,9 +7,9 @@ namespace Fiefdom;
 
 /// <summary>
 /// Which of the player's storage boxes Fiefdom's townspeople may use when the game picks one for them, built in the serial slow step and read from
-/// the AI's worker threads: each of the mod's squads (homes and guardhouses) with its town, and each of the player's complete storage boxes with
-/// the town whose town stock it is (0 for a box kept for the player). Never changed once built; a new one replaces it, so reading it from any
-/// thread is safe.
+/// the AI's worker threads: each of the mod's squads (homes and guardhouses) with its town, each of the player's complete storage boxes with
+/// the town whose town stock it is (0 for a box kept for the player), and which of those boxes are specialized (restricted by item list or item
+/// type rather than general storage). Never changed once built; a new one replaces it, so reading it from any thread is safe.
 /// </summary>
 sealed class TownStores
 {
@@ -18,9 +19,9 @@ sealed class TownStores
     public const int NoTown = -1;
 
     /// <summary>
-    /// None: no Fiefdom squads, so every storage is allowed.
+    /// None: no Fiefdom squads or town slaves, so every storage is allowed.
     /// </summary>
-    public static readonly TownStores Empty = new([], new Dictionary<string, int>(StringComparer.Ordinal));
+    public static readonly TownStores Empty = new([], [], new Dictionary<string, int>(StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal));
 
     /// <summary>
     /// Each of the mod's squads, by squad id, with its town's number (<see cref="NoTown"/> when its building is gone).
@@ -28,39 +29,78 @@ sealed class TownStores
     readonly Dictionary<int, int> _squadTown;
 
     /// <summary>
+    /// Each live enslaved town worker, by character id, with their town's number.
+    /// </summary>
+    readonly Dictionary<CharacterId, int> _slaveTown;
+
+    /// <summary>
     /// Each of the player's complete storage boxes, by building id, with the number of the town whose town stock it is (0 for a kept box).
     /// </summary>
     readonly Dictionary<string, int> _boxTown;
 
     /// <summary>
-    /// A snapshot of the squads and boxes; the dictionaries are never changed afterwards.
+    /// Complete player storage boxes that are specialized (<c>StorageLimit.Count &gt; 0</c> or <c>ItemTypeLimit != Item</c>).
     /// </summary>
-    public TownStores(Dictionary<int, int> squadTown, Dictionary<string, int> boxTown)
+    readonly HashSet<string> _specialized;
+
+    /// <summary>
+    /// A snapshot of the squads, town slaves, boxes, and specialized box ids; the collections are never changed afterwards.
+    /// </summary>
+    public TownStores(Dictionary<int, int> squadTown, Dictionary<CharacterId, int> slaveTown, Dictionary<string, int> boxTown, HashSet<string> specialized)
     {
         _squadTown = squadTown;
+        _slaveTown = slaveTown;
         _boxTown = boxTown;
+        _specialized = specialized;
+    }
+
+    bool TryTownOf(World world, CharacterId who, out int town)
+    {
+        if (_slaveTown.Count > 0 && _slaveTown.TryGetValue(who, out town)) return true;
+        if (_squadTown.Count > 0)
+        {
+            var table = world.Characters;
+            if (table.IsAlive(who) && table.Cold(who.Slot) is { } cold && _squadTown.TryGetValue(cold.SquadId, out town))
+                return true;
+        }
+        town = 0;
+        return false;
     }
 
     /// <summary>
-    /// Whether <paramref name="who"/> may use <paramref name="storage"/>: anyone not of the mod's squads may use anything (the game's own rules);
-    /// a townsperson or guard may use any storage that is not one of the player's boxes (a machine, someone else's container) and, of the player's
-    /// boxes, only the town stock of their own town. Reads only the last finished tick's state (<see cref="CharacterTable.IsAlive"/> and the
-    /// character's cold data, which the parallel steps do not change). Thread-safe, and allocates nothing.
+    /// Whether <paramref name="who"/> may use <paramref name="storage"/>: anyone not of the mod's squads or town slaves may use anything (the
+    /// game's own rules); a townsperson, guard, or enslaved town worker may use any storage that is not one of the player's boxes (a machine,
+    /// someone else's container) and, of the player's boxes, only the town stock of their own town. Reads only the last finished tick's state
+    /// (<see cref="CharacterTable.IsAlive"/> and the character's cold data, which the parallel steps do not change). Thread-safe, and allocates nothing.
     /// </summary>
     public bool Allows(World world, CharacterId who, string storage)
     {
-        if (_squadTown.Count == 0) return true;
+        if (_squadTown.Count == 0 && _slaveTown.Count == 0) return true;
         if (!_boxTown.TryGetValue(storage, out int boxTown)) return true;
-
-        var table = world.Characters;
-        if (!table.IsAlive(who) || table.Cold(who.Slot) is not { } cold) return true;
-        if (!_squadTown.TryGetValue(cold.SquadId, out int town)) return true;
+        if (!TryTownOf(world, who, out int town)) return true;
 
         return boxTown == town;
     }
+
+    /// <summary>
+    /// For <see cref="StorageUse.Put"/> by a Fiefdom townsperson or enslaved worker into their own town's town stock, ranks general storage chests
+    /// (and guardhouse armories) as <see cref="StoragePriority.Deferred"/> so specialized storage containers (<see cref="StoragePriority.Normal"/>)
+    /// win over them regardless of distance, while any player-set box priority (such as <see cref="StoragePriority.Preferred"/> on a general chest)
+    /// still outranks unset specialized containers in <see cref="World.StorageRank(CharacterId, string, StorageUse, string?)"/>. Thread-safe, and
+    /// allocates nothing.
+    /// </summary>
+    public StoragePriority Priority(World world, CharacterId who, string storage, StorageUse use)
+    {
+        if (use != StorageUse.Put || (_squadTown.Count == 0 && _slaveTown.Count == 0)) return StoragePriority.Normal;
+        if (!_boxTown.TryGetValue(storage, out int boxTown)) return StoragePriority.Normal;
+        if (!TryTownOf(world, who, out int town)) return StoragePriority.Normal;
+        if (boxTown != town) return StoragePriority.Forbidden;
+
+        return _specialized.Contains(storage) ? StoragePriority.Normal : StoragePriority.Deferred;
+    }
 }
 
-public sealed partial class FiefdomSystem : IStorageFilter, IDitchItemFilter
+public sealed partial class FiefdomSystem : IStorageFilter, IStoragePriority, IDitchItemFilter
 {
     #region Storage use
 
@@ -94,6 +134,13 @@ public sealed partial class FiefdomSystem : IStorageFilter, IDitchItemFilter
     public bool Allows(World world, CharacterId who, string storage, StorageUse use, string? record) => _stores.Allows(world, who, storage);
 
     /// <summary>
+    /// Ranks specialized town-stock storage ahead of general storage chests when a Fiefdom townsperson deposits items (<see cref="StorageUse.Put"/>),
+    /// so ditched resources and hauled outputs land in dedicated containers before general chests. Player-set box priorities still win.
+    /// </summary>
+    public StoragePriority Priority(World world, CharacterId who, string storage, StorageUse use, string? record) =>
+        _stores.Priority(world, who, storage, use);
+
+    /// <summary>
     /// Builds a new snapshot from the mod's squads and the player's boxes, and tells a Fiefdom town with townspeople and no town stock how to
     /// give them some. Runs in the serial slow step once a game second, and when a save has loaded or a new game started.
     /// </summary>
@@ -116,15 +163,32 @@ public sealed partial class FiefdomSystem : IStorageFilter, IDitchItemFilter
         }
 
         var squads = SquadTowns(world);
-        if (squads.Count == 0)
+        var slaves = SlaveTowns(world);
+        if (squads.Count == 0 && slaves.Count == 0)
         {
             _stores = TownStores.Empty;
             return;
         }
 
-        var boxes = BoxTowns(world);
-        _stores = new TownStores(squads, boxes);
+        var (boxes, specialized) = BoxTowns(world);
+        _stores = new TownStores(squads, slaves, boxes, specialized);
         TellNoStock(world, squads, boxes);
+    }
+
+    /// <summary>
+    /// Each live enslaved town worker with the number of the town they belong to (<see cref="TownStores.NoTown"/> when that town is gone).
+    /// </summary>
+    Dictionary<CharacterId, int> SlaveTowns(World world)
+    {
+        var map = new Dictionary<CharacterId, int>();
+        if (_slaves.Count == 0) return map;
+        foreach (var (id, rec) in _slaves)
+        {
+            var c = world.LastingIds.Find(new LastingId(id));
+            if (c.IsNone) continue;
+            map[c] = FindTown(world, rec.Town) is { } town ? town.Number : TownStores.NoTown;
+        }
+        return map;
     }
 
     /// <summary>
@@ -157,20 +221,23 @@ public sealed partial class FiefdomSystem : IStorageFilter, IDitchItemFilter
     }
 
     /// <summary>
-    /// Each of the player's complete storage boxes, with the number of the town whose town stock it is, or 0 when it is kept for the player or
-    /// stands in no town.
+    /// Each of the player's complete storage boxes, with the number of the town whose town stock it is (0 when kept for the player or standing in
+    /// no town), and the set of boxes that are specialized (restricted by item list or item type).
     /// </summary>
-    Dictionary<string, int> BoxTowns(World world)
+    (Dictionary<string, int> Boxes, HashSet<string> Specialized) BoxTowns(World world)
     {
         var boxes = new Dictionary<string, int>(StringComparer.Ordinal);
+        var specialized = new HashSet<string>(StringComparer.Ordinal);
         foreach (var m in world.Machines.All)
         {
             if (!m.Data.IsStorage || m.Storage is null) continue;
             if (world.Buildings.Find(m.Site) is not { Complete: true } site || site.Owner != world.Player.Faction) continue;
 
             boxes[site.Id] = IsTownStock(site) ? TownOf(world, site) : 0;
+            if (!IsArmory(site) && (m.Data.StorageLimit.Count > 0 || m.Data.ItemTypeLimit != FcsRecordType.Item))
+                specialized.Add(site.Id);
         }
-        return boxes;
+        return (boxes, specialized);
     }
 
     /// <summary>
