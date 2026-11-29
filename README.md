@@ -32,20 +32,32 @@ A code mod for [MeitouClient](https://meitou.kenshi.wiki) that turns one of your
   - Traitorous stewards take bribes.
   - Dumb or maniacal stewards sometimes just get it wrong.
 - Residents get their own squads. They aren't led by you and don't count toward your squad limit. They live in the house, sleep in its beds and keep a purse of their own. Robotic races (anything marked as a robot in game data, including modded robot races) need a residents' building and room under the town cap, not a bed; the same applies to robotic guards in a guardhouse.
-- Right-click one of your own squad members standing in town to choose **Settle in town**, turning them into a townsperson marked as a former squad member. You can take them back later from their right-click menu (**Rejoin squad**) or from the **Residents** tab; ordinary townspeople who arrived on their own cannot be taken into your squad.
+- Right-click one of your own squad members standing in town to choose **Settle in town**, turning them into a townsperson marked as a former squad member. You can take them back later from their right-click menu (**Rejoin squad**) or from the **Residents** tab.
+- Right-click any townsperson and choose **Talk / Hire into squad** to open a personality-tailored hiring conversation and recruit them into your squad for a skill-based fee.
+- Right-click any resident, guard, or merchant and choose **Manage inventory** to open their personal inventory, equipment, backpack, and limbs window (a merchant's shop stock stays separate).
 - Right-click a resident to **Evict** them.
 - Your own faction's living races always appear in both the **Races** tab and the **Policies** tab so you can set recruitment rules and town laws for them even before outsiders of those races arrive.
 
-### Work, wages and shops
+### Work, wages, uniforms, titles and shops
 
-- The **Work** tab lists every kind of work in town, building by building. Give a line its hours: Day and night, Day only, Night only, or Two shifts. Then put residents on it with plus and minus.
-- Workers get the game's own job for their post while on shift, and step away to eat when hungry.
+- The **Work** tab lists every kind of work in town, building by building, along with a daily budget estimator (also shown on the **Town** tab) projecting daily wages, recent takings, and daily net. Give a line its hours: Day and night, Day only, Night only, or Two shifts. Then put residents on it with plus and minus.
+- Click eligible decorative furniture inside a Fiefdom town to toggle **Work post: Yes/No**, allowing a resident to staff it (sitting on seats or standing at the post).
+- **Per-job and slave uniforms**: open any work line's **People** view on the Work tab and click **Use selected character's outfit** to set a uniform for that job (or **Clear uniform** to stop it). Non-guard workers equip missing pieces from town stock or town shops and hand them back to town stock when leaving or switching jobs. You can also set a **Slave uniform** on the **Policies** tab (clothing and armor only, never weapons) so jailors dress enslaved workers from town stock while keeping shackles locked.
+- **Display-only job titles**: every work line's People view (plus Steward on the Settlers tab and Guard Captain on the guardhouse view) lets you set Prefix and Suffix titles shared across all settlements, with a live gold preview. Titles update immediately even while paused without modifying saved character names.
+- Workers get the game's own job for their post while on shift, clear leftover materials into town stock via resource ditching, and step away to eat when hungry.
 - A worker tends their own machine first, then any other machine of the same kind in town that needs work (any field for a farmer), so nobody stands idle while a machine waits.
-- Other mods' jobs show up too: a job another mod lets you give from a building's right-click menu gets its own line on that building, and your residents work it like any other post.
+- Other mods' jobs show up too: a job another mod lets you give from a building's right-click menu gets its own line on that building, and your residents work it like any other post. Other code mods can also lend squads, share guardhouses, and register custom job kinds through `FiefdomApi`.
 - Fiefdom only ever takes away the jobs it gave, so a job another mod gives one of your townspeople stays.
 - Wages are paid at each day change, per shift worked, from your money into the worker's home purse. Unpaid workers stop, and leave after three unpaid days.
 - Residents without a post earn a small outside income instead.
-- A resident assigned to a **shop counter** (inside a building or outdoors as a market stall) becomes its merchant and runs their own shop. They get their own squad, purse and protected shop stock (so their stock cannot be stolen or looted), restock slowly from outside matching the stall's category (food, medicine, drugs, weapons, armor, bags, robotics or general goods), and give you a 15% discount when you buy from them (while paying 15% less than city traders when you sell to them). Active stocked merchants also draw more visitors to town and raise town pull. When visitors buy from a merchant, 15% goes to your money and the merchant keeps the rest in their shop purse. Changing a shop's category wipes its current stock so new goods trickle in slowly. By default, merchants never touch your town stock; you can switch **Buy town surplus** on per counter if you want them to buy excess town-stock goods (above your town's meal, first aid kit and machine reserves) at 40% wholesale to resell to visitors. Click any shop counter in the world to open its shop settings directly. Unstaffed counters stay yours at 100% takings.
+- **Town traders and caravan guards**: assign **Town traders** on the Work tab to load surplus goods from town stock (above town reserves) and walk to a chosen or nearest friendly town to sell them straight into your cats. Assign **Caravan guards** (two per trader, minimum two) to escort walking traders and fight off road threats.
+- A resident assigned to a **shop counter** (inside a building or outdoors as a market stall) becomes its merchant and runs their own shop. They get their own squad, purse and protected shop stock (so their stock cannot be stolen or looted), restock slowly from outside matching the stall's category (food, medicine, drugs, weapons, armor, bags, robotics or general goods), and give you a 15% discount when you buy from them (while paying 15% less than city traders when you sell to them). Active stocked merchants also draw more visitors to town and raise town pull. When visitors buy from a merchant, 15% goes to your money and the merchant keeps the rest in their shop purse. Changing a shop's category wipes its current stock so new goods trickle in slowly. By default, merchants never touch your town stock; you can switch **Buy town surplus** on per counter if you want them to buy excess town-stock goods (above your town's meal, first aid kit, uniform and machine reserves) at 40% wholesale to resell to visitors. Click any shop counter in the world to open its shop settings directly. Unstaffed counters stay yours at 100% takings.
+
+### Jailors and town slavery
+
+- Build prisoner cages in town and assign **Jailors** on the Work tab (one per four cages). Jailors cage downed hostiles and escaped slaves and feed hungry prisoners and slaves from town stock.
+- Switch **Enslave caged prisoners** on in the **Policies** tab to have jailors strip worn gear into town stock, shave heads, equip locked shackles, dress prisoners in any configured slave uniform, let them out by day to work open town machines for free, and lock them back into cages at night.
+- Enslaved workers stay out of your faction and are not attacked by your guards while obedient. If no conscious jailor is on duty while slaves are outside their cages, they will try to escape after a short time unwatched. Free any slave from the **Residents** tab or by right-clicking them (**Free slave**).
 
 ### Guards
 
@@ -88,6 +100,8 @@ On the Settings screen's Mods page:
 | Merchant wholesale rate for town surplus, percent | 40 | 10 to 80 |
 | Hours between outside stock deliveries | 4 | 1 to 24 |
 | Inn bed price per night, cats | 100 | 0 to 500 |
+| Hours between settler groups at full pull | 72 | 12 to 240 |
+| Base fee to hire a townsperson, cats | 2000 | 0 to 20000 |
 
 ## Getting started
 
@@ -104,7 +118,7 @@ On the Settings screen's Mods page:
 
 Or subscribe on the [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3843652260) and turn it on the same way.
 
-It needs MeitouClient 0.22.2 from the second nightly of 2026-11-22 on. Older builds lack what the mod is built on and refuse to load it.
+It needs MeitouClient 0.24.0 or newer (verified on 0.24.0, 0.24.1, and 0.24.3). Older builds lack what the mod is built on and refuse to load it.
 
 ## Known limits
 
