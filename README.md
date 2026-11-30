@@ -50,8 +50,10 @@ A code mod for [MeitouClient](https://meitou.kenshi.wiki) that turns one of your
 - Fiefdom only ever takes away the jobs it gave, so a job another mod gives one of your townspeople stays.
 - Wages are paid at each day change, per shift worked, from your money into the worker's home purse. Unpaid workers stop, and leave after three unpaid days.
 - Residents without a post earn a small outside income instead.
-- **Town traders and caravan guards**: assign **Town traders** on the Work tab to load surplus goods from town stock (above town reserves) and walk to a chosen or nearest friendly town to sell them straight into your cats. Assign **Caravan guards** (two per trader, minimum two) to escort walking traders and fight off road threats.
-- A resident assigned to a **shop counter** (inside a building or outdoors as a market stall) becomes its merchant and runs their own shop. They get their own squad, purse and protected shop stock (so their stock cannot be stolen or looted), restock slowly from outside matching the stall's category (food, medicine, drugs, weapons, armor, bags, robotics or general goods), and give you a 15% discount when you buy from them (while paying 15% less than city traders when you sell to them). Active stocked merchants also draw more visitors to town and raise town pull. When visitors buy from a merchant, 15% goes to your money and the merchant keeps the rest in their shop purse. Changing a shop's category wipes its current stock so new goods trickle in slowly. By default, merchants never touch your town stock; you can switch **Buy town surplus** on per counter if you want them to buy excess town-stock goods (above your town's meal, first aid kit, uniform and machine reserves) at 40% wholesale to resell to visitors. Click any shop counter in the world to open its shop settings directly. Unstaffed counters stay yours at 100% takings.
+- **Caravan traders and caravan guards**: assign **Caravan traders** on the Work tab to load the highest-value surplus goods from town stock (above town reserves, skipping worthless items such as Water, up to 36 units when wearing a backpack) and travel to a chosen or nearest friendly town to sell them straight into your cats (including backpack cargo). Assign **Caravan guards** (two per trader, minimum two) to escort traders and fight off road threats.
+- **Town animals and beast handlers**: set an **Animal cap** on the Settlers tab and right-click your organic or robotic animals in town to **Settle in town** (they live in an uncounted town animal squad and can be reclaimed with **Rejoin squad** or managed on the Residents tab). Assign **Beast handlers** on the Work tab to feed hungry organic town animals from town stock, top up Animal Feeders, and coach town animals up to the configurable training cap. Assign town animals as **Caravan pack animals** (carrying up to 40 surplus goods alongside Caravan traders), **Guard animals**, **Caravan guard animals**, or other mods' animal job offers.
+- A resident assigned to a **shop counter** (inside a building or outdoors as a market stall) becomes its merchant and runs their own shop. They get their own squad, purse and protected shop stock (so their stock cannot be stolen or looted), restock slowly from outside matching the stall's category (food, medicine, drugs, weapons, armor, bags, robotics or general goods), and give you a 15% discount when you buy from them (while paying 15% less than city traders when you sell to them). Focused counters earn **Specialty** bonuses (1 category: faster restocking, higher stock budget, and stronger visitor draw), **Mixed** counters (2 to 3 categories) stay at baseline, and **Overstretched** counters (4 or more categories) restock slower with lower draw. Active stocked merchants also draw more visitors to town and raise town pull. When visitors buy from a merchant, 15% goes to your money and the merchant keeps the rest in their shop purse. Changing a shop's category wipes its current stock so new goods trickle in slowly. By default, merchants never touch your town stock; you can switch **Buy town surplus** on per counter if you want them to buy excess town-stock goods (above your town's meal, first aid kit, uniform and machine reserves) at 40% wholesale to resell to visitors. Click any shop counter in the world to open its shop settings directly. Unstaffed counters stay yours at 100% takings.
+- Player-customized building and workstation names (MeitouClient 0.24.4 or newer) appear automatically across the Work tab, Town tab homes list, guardhouses, resident post labels, and town news without resetting shifts or assignments.
 
 ### Jailors and town slavery
 
@@ -81,7 +83,7 @@ A code mod for [MeitouClient](https://meitou.kenshi.wiki) that turns one of your
 
 ### Visitors and policies
 
-- While the town is open to the public, a group of visitors comes about once a day. They walk to your shop, buy something each, pay you, and move on after a few hours. A group still in town at nightfall (18:00) rents beds for the night if the town has a public building marked **Lives here: Guests** with free beds, and moves on at 8 in the morning.
+- While the town is open to the public, visitor arrival cadence and concurrent group count (1 to 4 groups) scale with your town's weighted shop draw and open inns (shown on the Town tab). Visitors carry draw-scaled purses, browse 1 to 3 distinct stocked shops per visit, and move on after a few hours. A group still in town at nightfall (18:00) rents beds for the night if the town has a public building marked **Lives here: Guests** with free beds, and leaves cleanly at 8 in the morning.
 - The **Policies** tab lists every race seen in or near the town in the last week. Set any of them to **Attack on sight** and your guards will go after them. The game's usual relation costs apply.
 
 ### Settings
@@ -101,7 +103,9 @@ On the Settings screen's Mods page:
 | Hours between outside stock deliveries | 4 | 1 to 24 |
 | Inn bed price per night, cats | 100 | 0 to 500 |
 | Hours between settler groups at full pull | 72 | 12 to 240 |
-| Base fee to hire a townsperson, cats | 2000 | 0 to 20000 |
+| Base fee to hire a townsperson, cats | 3000 | 0 to 25000 |
+| Beast handler training cap (0 to turn off) | 25 | 0 to 50 |
+| Hide town residents on the world map (0.24.4+) | Off | On / Off |
 
 ## Getting started
 
@@ -118,7 +122,7 @@ On the Settings screen's Mods page:
 
 Or subscribe on the [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3843652260) and turn it on the same way.
 
-It needs MeitouClient 0.24.0 or newer (verified on 0.24.0, 0.24.1, and 0.24.3). Older builds lack what the mod is built on and refuse to load it.
+It needs MeitouClient 0.24.0 or newer (verified on 0.24.0, 0.24.3, and 0.24.4; custom building names, town slave inventory access, and world map hiding activate automatically on 0.24.4 or newer). Older builds lack what the mod is built on and refuse to load it.
 
 ## Known limits
 
