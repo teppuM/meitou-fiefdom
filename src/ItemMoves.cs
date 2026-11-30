@@ -19,6 +19,7 @@ static class ItemMoves
         units = Math.Min(units, item.Quantity);
         if (units <= 0) return 0;
 
+        string origSection = item.Section;
         var part = units == item.Quantity ? item : item.WithQuantity(units);
         if (part == item) from.Remove(item);
         else item.Quantity -= units;
@@ -29,7 +30,7 @@ static class ItemMoves
         // The add left the units that did not fit in the part: they go back where they came from.
         int left = part.Quantity;
         if (part != item) item.Quantity += left;
-        else if (!from.AddTo(item.Section, item))
+        else if (!from.AddTo(origSection, item))
             Console.WriteLine($"mod       fiefdom: {left} {item.Name} did not fit back where they came from and were lost");
 
         return units - left;

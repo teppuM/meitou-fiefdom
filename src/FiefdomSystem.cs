@@ -731,6 +731,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _handlerRounds.Clear();
         _animalTrainedTick.Clear();
         _packManifests.Clear();
+        _packCargoRepairPending = true;
         _traders.Clear();
         _caravanGuards.Clear();
         _traderTrips.Clear();

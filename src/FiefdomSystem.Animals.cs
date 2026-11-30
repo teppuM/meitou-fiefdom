@@ -127,6 +127,7 @@ public sealed partial class FiefdomSystem
     readonly Dictionary<ulong, HandlerRound> _handlerRounds = [];
     readonly Dictionary<ulong, long> _animalTrainedTick = [];
     readonly Dictionary<ulong, List<string>> _packManifests = [];
+    bool _packCargoRepairPending = true;
 
     static readonly StatsEnumerated[] BeastTrainStats =
     [
@@ -714,7 +715,7 @@ public sealed partial class FiefdomSystem
         if (table.Cold(aslot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, InCombat: false, IsImprisoned: false, Inventory: { } ainv } acold) return 0;
         if (!acold.CarriedBy.IsNone || !HasBackpack(acold)) return 0;
 
-        var destInv = ainv.Backpack?.Contents ?? ainv;
+        if (ainv.Backpack?.Contents is not { } bagInv) return 0;
         var manifest = _packManifests.TryGetValue(animalId, out var m) ? m : _packManifests[animalId] = [];
         int capLeft = Math.Max(0, 40 - manifest.Count);
         if (capLeft <= 0) return 0;
@@ -732,7 +733,7 @@ public sealed partial class FiefdomSystem
                 if (mainOnly && item.Section != "main") continue;
                 if (!wanted.TryGetValue(item.Record, out int need) || need <= 0) continue;
                 int want = Math.Min(need, capLeft - movedTotal);
-                int moved = ItemMoves.Move(src, item, want, destInv, null);
+                int moved = ItemMoves.Move(src, item, want, bagInv, "backpack_content");
                 if (moved <= 0) continue;
                 movedTotal += moved;
                 wanted[item.Record] = need - moved;
@@ -953,11 +954,55 @@ public sealed partial class FiefdomSystem
         }
     }
 
+    /// <summary>
+    /// One-time post-load repair: recovers any items placed into a Pack animal's backpack with the wrong section (e.g. <c>main</c> from 0.5.3) or
+    /// into the animal's hidden <c>main</c> grid (from 0.5.2) and places them properly into <c>backpack_content</c> so they are visible and sellable.
+    /// </summary>
+    void RepairMisplacedPackAnimalCargo(World world)
+    {
+        if (!_packCargoRepairPending) return;
+        _packCargoRepairPending = false;
+        var table = world.Characters;
+        foreach (var (aid, rec) in _animals)
+        {
+            var ac = world.LastingIds.Find(new LastingId(aid));
+            if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive) continue;
+            if (table.Cold(aslot) is not { IsPlayer: true, Inventory: { } ainv } || ainv.Backpack?.Contents is not { } bagInv) continue;
+
+            int recovered = 0;
+            // 1. Items inside Backpack.Contents with a non-backpack_content section (invisible in the backpack grid UI).
+            var wrongSection = bagInv.Items.Where(i => i.Section != "backpack_content" && i.Quantity > 0).ToList();
+            foreach (var it in wrongSection)
+            {
+                bagInv.Remove(it);
+                int qty = it.Quantity;
+                if (bagInv.AddTo("backpack_content", it))
+                {
+                    recovered += qty;
+                }
+                else
+                {
+                    // Partial fit or full: restore any leftover units so nothing is lost.
+                    recovered += qty - it.Quantity;
+                    if (it.Quantity > 0) bagInv.Items.Add(it);
+                }
+            }
+            // 2. Non-death items sitting in the animal's hidden main grid.
+            var mainItems = ainv.Items.Where(i => i.Section == "main" && !i.Death && i.Quantity > 0).ToList();
+            foreach (var it in mainItems)
+                recovered += ItemMoves.Move(ainv, it, it.Quantity, bagInv, "backpack_content");
+
+            if (recovered > 0)
+                Log($"{rec.Town}: recovered {recovered} misplaced cargo unit(s) into pack animal {rec.Name}'s backpack");
+        }
+    }
+
     /// <summary>Periodic animal role driver: keeps Guard, Pack, CaravanGuard, and ModJob town animals on their assignments.</summary>
     void StepAnimals(World world)
     {
         if (world.Tick % 60 != 0) return;
         if (_animals.Count == 0 && _handlers.Count == 0) return;
+        RepairMisplacedPackAnimalCargo(world);
 
         var table = world.Characters;
         foreach (var (id, rec) in _animals.ToList())
