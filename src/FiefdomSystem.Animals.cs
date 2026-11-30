@@ -602,7 +602,7 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>Sells cargo carried by Pack animals accompanying a trader arriving at destination, returning proceeds and units sold.</summary>
-    (long Proceeds, int Units) SellPackAnimalCargo(World world, string townKey, float bonusFactor)
+    (long Proceeds, int Units) SellPackAnimalCargo(World world, string townKey, float bonusFactor, Meitou.Simulation.Trading.Market? market = null, Meitou.Simulation.Trading.Trader? shopTerms = null)
     {
         long proceeds = 0;
         int soldUnits = 0;
@@ -619,15 +619,15 @@ public sealed partial class FiefdomSystem
             }
             var wanted = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (string r in manifest) wanted[r] = wanted.GetValueOrDefault(r) + 1;
-            SellFromInventory(inv, mainOnly: true, wanted, bonusFactor, ref proceeds, ref soldUnits);
+            SellFromInventory(inv, mainOnly: true, wanted, bonusFactor, ref proceeds, ref soldUnits, market, shopTerms);
             if (inv.Backpack?.Contents is { } bag)
-                SellFromInventory(bag, mainOnly: false, wanted, bonusFactor, ref proceeds, ref soldUnits);
+                SellFromInventory(bag, mainOnly: false, wanted, bonusFactor, ref proceeds, ref soldUnits, market, shopTerms);
             manifest.Clear();
         }
         return (proceeds, soldUnits);
     }
 
-    void SellFromInventory(Inventory target, bool mainOnly, Dictionary<string, int> wanted, float bonusFactor, ref long proceeds, ref int soldUnits)
+    void SellFromInventory(Inventory target, bool mainOnly, Dictionary<string, int> wanted, float bonusFactor, ref long proceeds, ref int soldUnits, Meitou.Simulation.Trading.Market? market = null, Meitou.Simulation.Trading.Trader? shopTerms = null)
     {
         for (int i = target.Items.Count - 1; i >= 0; i--)
         {
@@ -635,7 +635,8 @@ public sealed partial class FiefdomSystem
             if (mainOnly && item.Section != "main") continue;
             if (!wanted.TryGetValue(item.Record, out int need) || need <= 0) continue;
             int sell = Math.Min(need, item.Quantity);
-            proceeds += (long)Math.Round(PriceOf(item) * sell * bonusFactor);
+            float shopMult = ShopPriceMultiplier(market, shopTerms, item);
+            proceeds += (long)Math.Round(PriceOf(item) * sell * bonusFactor * shopMult);
             soldUnits += sell;
             wanted[item.Record] = need - sell;
             if (sell >= item.Quantity) target.Items.RemoveAt(i);

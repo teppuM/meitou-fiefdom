@@ -66,23 +66,36 @@ public sealed partial class FiefdomSystem
     static bool IsFirstAidKit(ItemInstance item) => TownReserve.IsFirstAidKit(item);
 
     /// <summary>
-    /// The first aid kits a town keeps in stock for its guards and residents: two for each guard, or at least two when a town has residents and
-    /// no guards yet (so a resident can grab a kit if someone is downed).
+    /// Whether an inventory carries at least one first aid kit (in the main pack or worn backpack).
+    /// </summary>
+    static bool HasFirstAidKit(Inventory inv) =>
+        inv.Items.Any(IsFirstAidKit) || (inv.Backpack?.Contents?.Items.Any(IsFirstAidKit) ?? false);
+
+    /// <summary>
+    /// Whether a resident carries their own first aid kit on duty (town guards, caravan guards, and town traders).
+    /// </summary>
+    bool CarriesKitOnDuty(ulong id) => IsGuard(id) || _caravanGuards.ContainsKey(id) || _traders.ContainsKey(id);
+
+    /// <summary>
+    /// The first aid kits a town keeps in stock for its guards, caravan crew, and residents: two for each town guard, plus one for each
+    /// caravan guard or trader, or at least two when a town has residents and no guards yet (so a resident can grab a kit if someone is downed).
     /// </summary>
     int KitReserve(string key)
     {
-        int guards = 0, residents = 0;
+        int guards = 0, caravan = 0, residents = 0;
         foreach (var (id, r) in _residents)
         {
             if (r.Town != key) continue;
             residents++;
             if (IsGuard(id)) guards++;
+            else if (_caravanGuards.ContainsKey(id) || _traders.ContainsKey(id)) caravan++;
         }
-        return guards > 0 ? 2 * guards : (residents > 0 ? 2 : 0);
+        int need = 2 * guards + caravan;
+        return need > 0 ? need : (residents > 0 ? 2 : 0);
     }
 
     /// <summary>
-    /// The serial part of the guards' first aid: the kit job and kit fetches, then sending guards to patients.
+    /// The serial part of the guards' first aid: the kit job and kit fetches, town medics, and caravan road first aid.
     /// </summary>
     void StepMedics(World world)
     {
@@ -91,6 +104,7 @@ public sealed partial class FiefdomSystem
         foreach (var (town, state) in LiveTowns(world)) live[state.Key] = town;
         StepKits(world, live);
         foreach (var (key, town) in live) SendMedics(world, key, town);
+        StepCaravanFirstAid(world);
     }
 
     /// <summary>
@@ -112,8 +126,8 @@ public sealed partial class FiefdomSystem
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive
                 || table.Cold(slot) is not { IsPlayer: true, Medical.Dead: false } cold) continue;
 
-            bool guard = IsGuard(id);
-            if (!guard && !_kitTrips.ContainsKey(id))
+            bool needsKit = CarriesKitOnDuty(id);
+            if (!needsKit && !_kitTrips.ContainsKey(id))
             {
                 DropKitJob(world, c, slot, cold);
                 continue;
@@ -129,8 +143,8 @@ public sealed partial class FiefdomSystem
 
             if (!_kitTrips.TryGetValue(id, out var boxId))
             {
-                if (!guard) continue;
-                if (inv.Items.Any(IsFirstAidKit) || cold.Medical is not { Incapacitated: false } || cold.InCombat
+                if (!needsKit) continue;
+                if (HasFirstAidKit(inv) || cold.Medical is not { Incapacitated: false } || cold.InCombat
                     || table.Next[slot].Task == (byte)CharacterTask.Sleep || _pay.TryGetValue(id, out var pay) && pay.Unpaid > 0) continue;
                 if (!InTown(table.Next[slot].Position, town)) continue;
                 var box = TownStock(world, town.Number).FirstOrDefault(b => b.Stock.Items.Any(IsFirstAidKit));
@@ -266,7 +280,7 @@ public sealed partial class FiefdomSystem
             if (cold.InCombat || cold.Inventory is not { } inv || PlayerOrders.Holds(world, slot)) continue;
             var at = table.Next[slot].Position;
             if (!InTown(at, town)) continue;
-            if (inv.Items.Any(IsFirstAidKit))
+            if (HasFirstAidKit(inv))
             {
                 if (guard) freeGuards.Add((id, c, at));
                 else freeResidents.Add((id, c, at));
@@ -399,6 +413,89 @@ public sealed partial class FiefdomSystem
         if (cold.Running is { Row: (TaskType)KitRow }) TaskStart.End(world, slot, TaskEnd.Stopped);
         for (int i = cold.Jobs.Count - 1; i >= 0; i--)
             if (cold.Jobs[i].Type == (TaskType)KitRow) _production?.Inputs(world, [new RemoveJob(c, i) { Tick = world.Tick }]);
+    }
+
+    /// <summary>
+    /// Lets caravan guards and town traders bandage themselves and nearby injured caravan mates (traders, caravan guards, and pack animals of the
+    /// same town within 450 units) day or night, so wounded caravan crews heal instead of bleeding out on the road.
+    /// </summary>
+    void StepCaravanFirstAid(World world)
+    {
+        if (_traders.Count == 0 && _caravanGuards.Count == 0) return;
+
+        var table = world.Characters;
+        var medics = new List<(ulong Id, string Town, CharacterId C, Vector3 At, string Name)>();
+        var patients = new List<(ulong Id, string Town, CharacterId C, Vector3 At, string Name)>();
+        var busyPatients = new HashSet<ulong>(_treating.Values.Select(v => v.Patient));
+
+        void Inspect(ulong id, string townKey)
+        {
+            var c = world.LastingIds.Find(new LastingId(id));
+            if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive
+                || table.Cold(slot) is not { IsPlayer: true, Medical.Dead: false } cold) return;
+            var at = table.Next[slot].Position;
+            if (!cold.InCombat && !busyPatients.Contains(id) && !_treatRetry.ContainsKey(id)
+                && FirstAidSystem.NeedsFirstAid(world, cold))
+            {
+                patients.Add((id, townKey, c, at, cold.Name));
+            }
+            if (!_treating.ContainsKey(id) && !_kitTrips.ContainsKey(id)
+                && cold.Medical is { Incapacitated: false } && !cold.InCombat && !cold.IsImprisoned
+                && cold.CarriedBy.IsNone && table.Next[slot].Task != (byte)CharacterTask.Treat
+                && !PlayerOrders.Holds(world, slot)
+                && cold.Inventory is { } inv && HasFirstAidKit(inv))
+            {
+                medics.Add((id, townKey, c, at, cold.Name));
+            }
+        }
+
+        foreach (var (id, key) in _caravanGuards) Inspect(id, key);
+        foreach (var (id, key) in _traders) Inspect(id, key);
+        foreach (var (aid, rec) in _animals)
+        {
+            if (rec.Role is not (AnimalRole.Pack or AnimalRole.CaravanGuard)) continue;
+            var ac = world.LastingIds.Find(new LastingId(aid));
+            if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive
+                || table.Cold(aslot) is not { IsPlayer: true, Medical.Dead: false, InCombat: false } acold) continue;
+            if (!busyPatients.Contains(aid) && !_treatRetry.ContainsKey(aid) && FirstAidSystem.NeedsFirstAid(world, acold))
+                patients.Add((aid, rec.Town, ac, table.Next[aslot].Position, acold.Name));
+        }
+
+        if (patients.Count == 0 || medics.Count == 0) return;
+        patients.Sort((a, b) => a.Id.CompareTo(b.Id));
+
+        const float MaxRangeSq = 450f * 450f;
+        foreach (var patient in patients)
+        {
+            int best = -1;
+            float bestD2 = float.MaxValue;
+            for (int i = 0; i < medics.Count; i++)
+            {
+                if (medics[i].Town != patient.Town) continue;
+                float d2 = Vector3.DistanceSquared(medics[i].At, patient.At);
+                if (d2 > MaxRangeSq) continue;
+                if (d2 < bestD2 || (d2 == bestD2 && medics[i].Id < medics[best].Id))
+                {
+                    best = i;
+                    bestD2 = d2;
+                }
+            }
+            if (best < 0) continue;
+
+            var medic = medics[best];
+            var check = SendToPatient(world, medic.C, patient.C, patient.At);
+            if (check.Verdict == OrderVerdict.Run)
+            {
+                Log($"{medic.Name}: road first aid for {patient.Name}: Run");
+                medics.RemoveAt(best);
+                _treating[medic.Id] = (patient.Id, world.Tick);
+            }
+            else
+            {
+                _treatRetry[patient.Id] = world.Tick + TreatRetryTicks;
+                if (check.Verdict == OrderVerdict.Blocked) world.Commands.Enqueue(new StopCommand([medic.C]) { Tick = world.Tick + 1 });
+            }
+        }
     }
 
     /// <summary>

@@ -925,7 +925,7 @@ sealed class FiefdomUi : IUiExtension
                     : line.Kind is PostKind.Runner or PostKind.Jailor or PostKind.Trader or PostKind.CaravanGuard or PostKind.BeastHandler or PostKind.AnimalRole or PostKind.AnimalOffer ? ($"work-hours-{i}", "Day and night", null, 2.1f, false)
                     : ($"work-hours-{i}", HoursName(line.Hours), $"hours:{i}", 2.1f, line.Hours != Hours.DayAndNight),
                 ($"work-minus-{i}", "-", $"minus:{i}", 0.7f, false),
-                ($"work-n-{i}", $"{line.Holders.Count}/{line.Capacity}", null, 1.2f, false),
+                ($"work-n-{i}", line.Kind == PostKind.CaravanGuard ? $"{line.Holders.Count}" : $"{line.Holders.Count}/{line.Capacity}", null, 1.2f, false),
                 ($"work-plus-{i}", "+", $"plus:{i}", 0.7f, false),
                 ($"work-people-{i}", "People", $"people:{i}", 1.4f, false));
         }
@@ -941,7 +941,9 @@ sealed class FiefdomUi : IUiExtension
     static void PeopleView(Sheet sheet, TownView town, WorkLine line)
     {
         sheet.Line("people-title", $"{line.Name}, {line.Where}");
-        sheet.Line("people-count", $"{line.Holders.Count} of {line.Capacity} places filled.", note: true);
+        sheet.Line("people-count", line.Kind == PostKind.CaravanGuard
+            ? $"{line.Holders.Count} assigned (no limit)."
+            : $"{line.Holders.Count} of {line.Capacity} places filled.", note: true);
         if (line.Kind is PostKind.Guard or PostKind.Runner or PostKind.Jailor or PostKind.Trader or PostKind.CaravanGuard or PostKind.BeastHandler or PostKind.AnimalRole or PostKind.AnimalOffer)
         {
             GuardView(sheet, town, line);
@@ -1091,8 +1093,8 @@ sealed class FiefdomUi : IUiExtension
         }
         else if (line.Kind == PostKind.CaravanGuard)
         {
-            sheet.Line("people-cguard-how", "Walks with your caravan traders on caravan runs and fights off threats along the road. Rests in town between trips.", note: true);
-            sheet.Line("people-cguard-wage", $"Paid two shifts a day ({FiefdomSettings.Current.WagePerShift * 2} cats). Two places per caravan trader (at least two).", note: true);
+            sheet.Line("people-cguard-how", "Walks with your caravan traders, fights off road threats, bandages wounds, and attempts a rescue if a trader is downed or captured. Returns home day or night if a trader is lost.", note: true);
+            sheet.Line("people-cguard-wage", $"Paid two shifts a day ({FiefdomSettings.Current.WagePerShift * 2} cats). No cap: assign as many residents as you like.", note: true);
         }
         else if (line.Kind == PostKind.BeastHandler)
         {

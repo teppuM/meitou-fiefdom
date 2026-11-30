@@ -225,8 +225,16 @@ public sealed partial class FiefdomSystem : IStorageFilter, IStoragePriority, ID
         else
         {
             var hidden = new HashSet<CharacterId>();
+            var chars = world.Characters;
             foreach (ulong id in _residents.Keys)
-                if (world.LastingIds.Find(new LastingId(id)) is { IsNone: false } c) hidden.Add(c);
+            {
+                if (world.LastingIds.Find(new LastingId(id)) is not { IsNone: false } c) continue;
+                // Keep enslaved, imprisoned, or kidnapped residents visible on the world map so the player can find and rescue them.
+                if (chars.TryResolveNext(c, out int rslot) && chars.Cold(rslot) is { } rcold
+                    && (rcold.SlaveState > 0 || rcold.IsImprisoned || !rcold.CarriedBy.IsNone))
+                    continue;
+                hidden.Add(c);
+            }
             foreach (ulong id in _animals.Keys)
                 if (world.LastingIds.Find(new LastingId(id)) is { IsNone: false } c) hidden.Add(c);
             foreach (ulong id in _slaves.Keys)

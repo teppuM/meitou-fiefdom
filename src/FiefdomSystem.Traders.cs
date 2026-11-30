@@ -4,12 +4,15 @@ using Meitou.Data.Gameplay.Construction;
 using Meitou.Simulation;
 using Meitou.Simulation.Aggro;
 using Meitou.Simulation.Ai;
+using Meitou.Simulation.Carrying;
 using Meitou.Simulation.Construction;
+using Meitou.Simulation.Factions;
 using Meitou.Simulation.Items;
 using Meitou.Simulation.Movement;
 using Meitou.Simulation.Player;
 using Meitou.Simulation.Population;
 using Meitou.Simulation.Production;
+using Meitou.Simulation.Trading;
 
 namespace Fiefdom;
 
@@ -31,10 +34,12 @@ public enum TraderStage : byte
     Loading = 0,
     Outbound = 1,
     Returning = 2,
+    Shopping = 3,
+    WaitingAtBar = 4,
 }
 
 /// <summary>
-/// A town trader's active caravan trip (saved in format 18).
+/// A town trader's active caravan trip (saved in format 18; Shopping/WaitingAtBar reuse the same byte Stage).
 /// </summary>
 public sealed class TraderTrip
 {
@@ -53,6 +58,15 @@ public sealed class TraderTrip
     public bool BoxTriedFlat;
     public int PathRetries;
     public HashSet<string> SkippedBoxes { get; } = new(StringComparer.Ordinal);
+    public string? TargetShopBuilding;
+    public string? TargetShopName;
+    public Vector3 TargetShopPos;
+    public Trader? TargetShopTerms;
+    public string? WaitBarBuilding;
+    public Vector3 WaitBarPos;
+    public double WaitStartedAt;
+    public long NextShopCheckTick;
+    public bool WaitAnnounced;
 
     public void Write(BinaryWriter w)
     {
@@ -169,14 +183,30 @@ public sealed partial class FiefdomSystem
     readonly Dictionary<ulong, double> _traderCooldown = [];
 
     /// <summary>
+    /// Last tick a stranded caravan guard or trader was ordered to walk home, with retry count for unstuck nudges (not saved).
+    /// </summary>
+    readonly Dictionary<ulong, (long Tick, int Retries)> _caravanReturnWalk = [];
+
+    /// <summary>
+    /// Cached read-only <see cref="Market"/> for the current world seed, used to rank open destination shops by best sell value.
+    /// </summary>
+    ulong _traderMarketSeed;
+    Market? _traderMarket;
+
+    Market TraderMarket(World world)
+    {
+        if (_traderMarket is null || _traderMarketSeed != world.Seed)
+        {
+            _traderMarketSeed = world.Seed;
+            _traderMarket = new Market(_data, world.Seed);
+        }
+        return _traderMarket;
+    }
+
+    /// <summary>
     /// How many town traders a town may have: one to start, plus one for every ten residents.
     /// </summary>
     int TraderPlaces(string key) => Math.Max(1, ResidentsOf(key) / 10 + 1);
-
-    /// <summary>
-    /// How many caravan guards a town may have: two per assigned town trader (at least two).
-    /// </summary>
-    int CaravanGuardPlaces(string key) => Math.Max(2, _traders.Count(t => t.Value == key) * 2);
 
     /// <summary>
     /// Lists friendly or neutral NPC towns reachable for trading, sorted by distance from <paramref name="town"/>.
@@ -291,7 +321,7 @@ public sealed partial class FiefdomSystem
             case AddWorker add when add.Line.StartsWith(CaravanGuardLine, StringComparison.Ordinal):
                 if (world.Buildings.FindTown(add.Town) is not { } ctown || !IsFiefdom(world, ctown) || KeyOf(ctown) is not { } ckey) return true;
                 ulong cgid = add.Character.IsNone ? IdleResidents(world, ckey).FirstOrDefault() : ResidentLasting(world, add.Character);
-                if (cgid == 0 || _residents[cgid].Town != ckey || IsGuard(cgid) || _caravanGuards.Count(g => g.Value == ckey) >= CaravanGuardPlaces(ckey)) return true;
+                if (cgid == 0 || _residents[cgid].Town != ckey || IsGuard(cgid)) return true;
                 ClearOtherRoles(world, cgid);
                 _caravanGuards[cgid] = ckey;
                 TownOf(ckey).Tell(world.GameHours, $"{_residents[cgid].Name} is now a caravan guard");
@@ -539,7 +569,7 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Steps town traders once a second: maintains their job list and drives loading, outbound travel, selling at the destination, and returning home.
+    /// Steps town traders once a second: maintains their job list and drives loading, outbound travel, open-shop trading, bar waiting, and returning home.
     /// </summary>
     void StepTraders(World world)
     {
@@ -559,6 +589,16 @@ public sealed partial class FiefdomSystem
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || table.Cold(slot) is not { } cold) continue;
 
+            if (cold.Medical is { Dead: true })
+            {
+                if (_traderTrips.Remove(id, out var deadTrip))
+                {
+                    TownOf(key).Tell(world.GameHours, $"{r.Name} was killed on the road to {deadTrip.DestinationName}");
+                    Log($"{town.Name}: trader {r.Name} died on road to {deadTrip.DestinationName}; caravan guards aborting");
+                }
+                continue;
+            }
+
             var pay = PayOf(id);
             bool hungry = TooHungry(cold, pay, r.Name);
             bool on = (!hungry || _traderTrips.ContainsKey(id)) && pay.Unpaid == 0;
@@ -575,9 +615,19 @@ public sealed partial class FiefdomSystem
 
             if (on)
             {
+                var pos = table.Next[slot].Position;
                 if (!_traderTrips.TryGetValue(id, out var trip))
                 {
+                    if (!InTown(pos, town))
+                    {
+                        // Never start a fresh caravan trip from the wilderness: walk the stranded trader back home first.
+                        OrderStrandedCaravanMemberHome(world, town, id, c, slot, cold, pos);
+                        continue;
+                    }
+                    _caravanReturnWalk.Remove(id);
+
                     if (!cold.InCombat && cold.Medical is not { Incapacitated: true } && !cold.IsImprisoned
+                        && cold.SlaveState == 0 && cold.CarriedBy.IsNone
                         && (!_traderCooldown.TryGetValue(id, out double until) || world.GameHours >= until))
                     {
                         var state = TownOf(key);
@@ -603,7 +653,8 @@ public sealed partial class FiefdomSystem
                     }
                 }
                 else if (cold.Running is { Row: (TaskType)TraderRow }
-                    && !cold.InCombat && cold.Medical is not { Incapacitated: true } && !cold.IsImprisoned)
+                    && !cold.InCombat && cold.Medical is not { Incapacitated: true } && !cold.IsImprisoned
+                    && cold.SlaveState == 0 && cold.CarriedBy.IsNone)
                 {
                     DriveTraderTrip(world, town, TownOf(key), id, slot, cold, trip);
                 }
@@ -614,34 +665,120 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Pairs each assigned caravan guard with an active trader trip in their town via the game's Bodyguard job, so guards walk beside the trader
-    /// on caravan runs, fight off threats along the road, and rest in town between trips.
+    /// Orders an unescorted caravan guard or stranded trader back to their home town day or night, overriding resident sleep stalls and applying
+    /// a lateral unstuck step when local navigation mesh obstacles block the direct path.
+    /// </summary>
+    void OrderStrandedCaravanMemberHome(World world, PlayerTown town, ulong id, CharacterId c, int slot, CharacterCold cold, Vector3 pos)
+    {
+        if (cold.InCombat || cold.Medical is { Incapacitated: true } or { Dead: true }
+            || cold.IsImprisoned || !cold.CarriedBy.IsNone || cold.SlaveState == 1) return;
+        byte task = world.Characters.Next[slot].Task;
+        if (task is (byte)CharacterTask.Treat or (byte)CharacterTask.PickUp or (byte)CharacterTask.PutDown) return;
+        if (PlayerOrders.Holds(world, slot)) return;
+        if (task == (byte)CharacterTask.GoTo && cold.WalkEnd == WalkEnd.None) return;
+
+        var rec = _caravanReturnWalk.GetValueOrDefault(id);
+        if (world.Tick - rec.Tick < 150) return;
+
+        int retries = cold.WalkEnd is WalkEnd.Failed or WalkEnd.Finished ? rec.Retries + 1 : 0;
+        var home = Centre(town);
+        var homePoint = new Vector3(home.X, town.Position.Y, home.Y);
+        var target = (retries > 0 && retries % 2 == 1) ? UnstuckStep(pos, homePoint, id, retries) : homePoint;
+
+        world.GiveOrder(c, TaskType.MoveCusOrdered, point: target);
+        _caravanReturnWalk[id] = (world.Tick, retries);
+    }
+
+    /// <summary>
+    /// Computes a deterministic 95-unit lateral step away from a blocked straight-line path toward <paramref name="goal"/> so a character snagged
+    /// on a local navigation mesh edge steps around it before resuming the main route.
+    /// </summary>
+    static Vector3 UnstuckStep(Vector3 from, Vector3 goal, ulong seedId, int retry)
+    {
+        var delta = new Vector2(goal.X - from.X, goal.Z - from.Z);
+        float len = delta.Length();
+        var fwd = len > 1f ? delta / len : new Vector2(1f, 0f);
+        float sign = ((seedId + (ulong)retry) & 1UL) == 0 ? 1f : -1f;
+        var perp = new Vector2(-fwd.Y * sign, fwd.X * sign);
+        // Step ~75u sideways and ~55u slightly back/forward depending on retry phase.
+        float forwardMix = (retry % 4 == 1) ? 0.35f : -0.35f;
+        var dir = Vector2.Normalize(perp + fwd * forwardMix);
+        return new Vector3(from.X + dir.X * 95f, from.Y, from.Z + dir.Y * 95f);
+    }
+
+    /// <summary>
+    /// Pairs each assigned caravan guard with an active trader trip in their town: escorts healthy traders, attempts rescue when a trader is
+    /// kidnapped, critically injured, or enslaved, and returns home day or night when a trader is killed or no trip is active.
     /// </summary>
     void StepCaravanGuards(World world)
     {
         if (_caravanGuards.Count == 0) return;
 
-        var activeByTown = new Dictionary<string, List<CharacterId>>(StringComparer.Ordinal);
+        var table = world.Characters;
+        var activeByTown = new Dictionary<string, List<(ulong TraderId, CharacterId CharId, int Slot, CharacterCold Cold)>>(StringComparer.Ordinal);
         foreach (var (tid, trip) in _traderTrips)
         {
             var tc = world.LastingIds.Find(new LastingId(tid));
-            if (tc.IsNone || !world.Characters.TryResolveNext(tc, out int tslot) || world.Characters.Cold(tslot) is not { Medical.Dead: false }) continue;
+            if (tc.IsNone || !table.TryResolveNext(tc, out int tslot) || !table.Next[tslot].Alive
+                || table.Cold(tslot) is not { Medical.Dead: false } tcold) continue;
             if (!activeByTown.TryGetValue(trip.Town, out var list)) activeByTown[trip.Town] = list = [];
-            list.Add(tc);
+            list.Add((tid, tc, tslot, tcold));
+        }
+
+        // Track traders already being carried or picked up by a rescuer so only one guard lifts them.
+        var rescuerAssigned = new HashSet<ulong>();
+        foreach (var (gid, _) in _caravanGuards)
+        {
+            var gc = world.LastingIds.Find(new LastingId(gid));
+            if (gc.IsNone || !table.TryResolveNext(gc, out int gs) || table.Cold(gs) is not { } gcold) continue;
+            if (!gcold.Carrying.IsNone && table.TryResolveNext(gcold.Carrying, out int bs) && table.Cold(bs) is { LastingId.IsNone: false } bc)
+                rescuerAssigned.Add(bc.LastingId.Value);
+            if (table.Next[gs].Task == (byte)CharacterTask.PickUp && !gcold.CarryTarget.IsNone
+                && table.TryResolveNext(gcold.CarryTarget, out int ts2) && table.Cold(ts2) is { LastingId.IsNone: false } tc2)
+                rescuerAssigned.Add(tc2.LastingId.Value);
         }
 
         var townIndex = new Dictionary<string, int>(StringComparer.Ordinal);
-        var table = world.Characters;
         foreach (var (id, key) in _caravanGuards.ToList())
         {
-            if (!_residents.TryGetValue(id, out var r) || r.Town != key || FindTown(world, key) is null)
+            if (!_residents.TryGetValue(id, out var r) || r.Town != key || FindTown(world, key) is not { } town)
             {
                 StopCaravanGuard(world, id);
                 continue;
             }
 
             var c = world.LastingIds.Find(new LastingId(id));
-            if (c.IsNone || !table.TryResolveNext(c, out int slot) || table.Cold(slot) is not { } cold) continue;
+            if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive || table.Cold(slot) is not { } cold) continue;
+            if (cold.Medical is { Dead: true }) continue;
+
+            var pos = table.Next[slot].Position;
+
+            // If this guard is carrying a rescued trader, bring them home day or night and set them down inside town.
+            if (!cold.Carrying.IsNone && table.TryResolveNext(cold.Carrying, out int carriedSlot)
+                && table.Cold(carriedSlot) is { LastingId.IsNone: false } carriedCold && _traders.ContainsKey(carriedCold.LastingId.Value))
+            {
+                if (InTown(pos, town))
+                {
+                    if (table.Next[slot].Task != (byte)CharacterTask.PutDown && !PlayerOrders.Holds(world, slot))
+                    {
+                        var putCheck = world.GiveOrder(c, TaskType.PutDownObject, target: cold.Carrying);
+                        if (putCheck.Verdict == OrderVerdict.Run)
+                        {
+                            ulong carriedId = carriedCold.LastingId.Value;
+                            _traderTrips.Remove(carriedId);
+                            _traderCooldown[carriedId] = world.GameHours + TraderCooldownHours;
+                            TownOf(key).Tell(world.GameHours, $"{r.Name} carried {carriedCold.Name} safely back to town");
+                            Log($"{town.Name}: caravan guard {r.Name} delivered rescued trader {carriedCold.Name} home");
+                        }
+                    }
+                    _caravanReturnWalk.Remove(id);
+                }
+                else
+                {
+                    OrderStrandedCaravanMemberHome(world, town, id, c, slot, cold, pos);
+                }
+                continue;
+            }
 
             var pay = PayOf(id);
             bool hasActive = activeByTown.TryGetValue(key, out var targets) && targets.Count > 0;
@@ -650,23 +787,101 @@ public sealed partial class FiefdomSystem
             if (!on)
             {
                 ClearCaravanBodyguardJob(world, id);
+                if (!InTown(pos, town))
+                    OrderStrandedCaravanMemberHome(world, town, id, c, slot, cold, pos);
+                else
+                    _caravanReturnWalk.Remove(id);
                 continue;
             }
 
+            _caravanReturnWalk.Remove(id);
             int idx = townIndex.GetValueOrDefault(key);
             townIndex[key] = idx + 1;
             var target = targets![idx % targets.Count];
 
+            // Keep Bodyguard + StayCloseToTarget jobs on the assigned trader.
             int bgIdx = cold.Jobs.FindIndex(j => j.Type == TaskType.Bodyguard);
             int folIdx = cold.Jobs.FindIndex(j => j.Type == TaskType.StayCloseToTarget);
-            if (bgIdx >= 0 && cold.Jobs[bgIdx].Character == target && folIdx >= 0 && cold.Jobs[folIdx].Character == target) continue;
-            for (int i = cold.Jobs.Count - 1; i >= 0; i--)
-                if (cold.Jobs[i].Type is TaskType.Bodyguard or TaskType.StayCloseToTarget) cold.Jobs.RemoveAt(i);
-            cold.Jobs.Add(PermaJob.OfCharacter(TaskType.Bodyguard, target));
-            cold.Jobs.Add(PermaJob.OfCharacter(TaskType.StayCloseToTarget, target));
-            DecisionSystem.Request(cold);
-            string traderName = table.TryResolveNext(target, out int ts) && table.Cold(ts) is { } tc ? tc.Name : "trader";
-            Log($"{FindTown(world, key)?.Name ?? key}: caravan guard {r.Name} escorting {traderName}");
+            if (bgIdx < 0 || cold.Jobs[bgIdx].Character != target.CharId || folIdx < 0 || cold.Jobs[folIdx].Character != target.CharId)
+            {
+                for (int i = cold.Jobs.Count - 1; i >= 0; i--)
+                    if (cold.Jobs[i].Type is TaskType.Bodyguard or TaskType.StayCloseToTarget) cold.Jobs.RemoveAt(i);
+                cold.Jobs.Add(PermaJob.OfCharacter(TaskType.Bodyguard, target.CharId));
+                cold.Jobs.Add(PermaJob.OfCharacter(TaskType.StayCloseToTarget, target.CharId));
+                DecisionSystem.Request(cold);
+                Log($"{town.Name}: caravan guard {r.Name} escorting {target.Cold.Name}");
+            }
+
+            // Active rescue when the assigned trader is kidnapped, caged, enslaved, or critically injured.
+            if (cold.InCombat || cold.Medical is { Incapacitated: true } || cold.IsImprisoned || !cold.CarriedBy.IsNone) continue;
+            byte guardTask = table.Next[slot].Task;
+            if (guardTask is (byte)CharacterTask.Treat or (byte)CharacterTask.PickUp or (byte)CharacterTask.PutDown) continue;
+
+            var tc = target.Cold;
+            // 1. Kidnapped (carried by a non-player): attack the kidnapper to free the trader.
+            if (!tc.CarriedBy.IsNone && table.TryResolveNext(tc.CarriedBy, out int kslot)
+                && table.Cold(kslot) is { IsPlayer: false, Medical.Dead: false })
+            {
+                if (!PlayerOrders.Holds(world, slot))
+                    world.GiveOrder(c, TaskType.FocusedMeleeAttack, target: tc.CarriedBy);
+                continue;
+            }
+
+            // 2. Imprisoned in a cage: pick lock if locked, else lift them out and carry home.
+            if (tc.IsImprisoned && tc.InWhat is { Length: > 0 } cageId && world.Fixtures.Find(cageId) is { } cage)
+            {
+                if (cage.Lock is { EffectivelyLocked: true })
+                {
+                    if (!PlayerOrders.Holds(world, slot))
+                        world.GiveOrder(c, TaskType.PickLock, site: cageId);
+                }
+                else if (cold.Carrying.IsNone && rescuerAssigned.Add(target.TraderId))
+                {
+                    world.Commands.Enqueue(new PickUpOrder([c], target.CharId) { Tick = world.Tick + 1 });
+                    Log($"{town.Name}: caravan guard {r.Name} lifting {tc.Name} from unlocked cage {cageId}");
+                }
+                continue;
+            }
+
+            // 3. Enslaved (not caged): attack nearby hostile slavers around the trader.
+            if (tc.SlaveState == 1)
+            {
+                var tpos = table.Next[target.Slot].Position;
+                CharacterId captor = CharacterId.None;
+                float bestD2 = 350f * 350f;
+                for (int s = 0; s < table.HighWater; s++)
+                {
+                    if (!table.Next[s].Alive || table.Cold(s) is not { IsPlayer: false, Medical: { Dead: false, Incapacitated: false } } other) continue;
+                    bool isCaptor = other.Faction == tc.SlaveOwner || AggroSystem.IsEnemy(_data.Relations, world.Player.Faction, other.Faction);
+                    if (!isCaptor) continue;
+                    float d2 = Vector3.DistanceSquared(table.Next[s].Position, tpos);
+                    if (d2 < bestD2)
+                    {
+                        bestD2 = d2;
+                        captor = table.IdOf(s);
+                    }
+                }
+                if (!captor.IsNone && !PlayerOrders.Holds(world, slot))
+                    world.GiveOrder(c, TaskType.FocusedMeleeAttack, target: captor);
+                continue;
+            }
+
+            // 4. Critically injured / incapacitated on the ground outside town: after bandaging (or if no kit / medic blocked), pick them up and carry home.
+            var traderPos = table.Next[target.Slot].Position;
+            if (tc.Medical is { Incapacitated: true } && tc.CarriedBy.IsNone && !tc.IsImprisoned && !InTown(traderPos, town))
+            {
+                bool needsAid = Meitou.Simulation.FirstAid.FirstAidSystem.NeedsFirstAid(world, tc);
+                bool canRoadBandage = needsAid && !tc.InCombat && !_treatRetry.ContainsKey(target.TraderId)
+                    && !_kitTrips.ContainsKey(id) && Vector3.DistanceSquared(pos, traderPos) <= 450f * 450f
+                    && cold.Inventory is { } ginv && HasFirstAidKit(ginv);
+                if (canRoadBandage)
+                    continue; // StepCaravanFirstAid will bandage them first.
+                if (cold.Carrying.IsNone && !PlayerOrders.Holds(world, slot) && rescuerAssigned.Add(target.TraderId))
+                {
+                    world.Commands.Enqueue(new PickUpOrder([c], target.CharId) { Tick = world.Tick + 1 });
+                    Log($"{town.Name}: caravan guard {r.Name} rescuing downed trader {tc.Name}");
+                }
+            }
         }
     }
 
@@ -774,9 +989,15 @@ public sealed partial class FiefdomSystem
 
             case TraderStage.Outbound:
                 float distToDest = Vector2.Distance(new Vector2(pos.X, pos.Z), new Vector2(trip.DestinationPos.X, trip.DestinationPos.Z));
-                if (distToDest <= TraderArriveRadius || (cold.WalkEnd == WalkEnd.Finished && distToDest <= 600f))
+                if (distToDest <= 700f || (cold.WalkEnd == WalkEnd.Finished && distToDest <= 1000f))
                 {
-                    CompleteTradeAtDestination(world, town, state, slot, cold, trip);
+                    trip.Stage = TraderStage.Shopping;
+                    trip.ExpectedArrive = Math.Max(trip.ExpectedArrive, world.GameHours + 8.0);
+                    trip.PathRetries = 0;
+                    trip.TargetShopBuilding = null;
+                    trip.TargetShopName = null;
+                    trip.TargetShopTerms = null;
+                    trip.LastWalkTick = 0;
                     return;
                 }
                 if (!TraderStillCarriesCargo(world, cold, trip, state))
@@ -795,11 +1016,12 @@ public sealed partial class FiefdomSystem
                 }
                 if (table.Next[slot].Task != (byte)CharacterTask.GoTo)
                 {
+                    if (table.Next[slot].Task == (byte)CharacterTask.Treat || PlayerOrders.Holds(world, slot) || _treating.ContainsKey(id)) return;
                     if (world.Tick - trip.LastWalkTick < 150) return;
                     if (cold.WalkEnd is WalkEnd.Failed or WalkEnd.Finished)
                     {
                         trip.PathRetries++;
-                        if (trip.PathRetries >= 5)
+                        if (trip.PathRetries >= 8)
                         {
                             state.Tell(world.GameHours, $"{cold.Name} could not find a road to {trip.DestinationName} and turned back");
                             Log($"{town.Name}: trader {cold.Name} failed to path to {trip.DestinationName} after {trip.PathRetries} tries ({distToDest:0}u away), returning");
@@ -807,8 +1029,186 @@ public sealed partial class FiefdomSystem
                             return;
                         }
                     }
+                    var nextPoint = (trip.PathRetries > 0 && trip.PathRetries % 2 == 1)
+                        ? UnstuckStep(pos, trip.DestinationPos, id, trip.PathRetries)
+                        : trip.DestinationPos;
+                    WalkTraderTo(world, slot, cold, nextPoint, (byte)SpeedMode.Run);
+                    trip.LastWalkTick = world.Tick;
+                }
+                break;
+
+            case TraderStage.Shopping:
+                if (IsTradeDestinationHostile(world, trip.DestinationId))
+                {
+                    state.Tell(world.GameHours, $"{cold.Name} turned back from {trip.DestinationName}: faction is hostile");
+                    Log($"{town.Name}: trader {cold.Name} aborted at {trip.DestinationName} (hostile)");
+                    BeginTraderReturn(world, town, slot, cold, trip);
+                    return;
+                }
+                if (!TraderStillCarriesCargo(world, cold, trip, state))
+                {
+                    state.Tell(world.GameHours, $"{cold.Name} turned back from {trip.DestinationName}: no trade goods left to sell");
+                    BeginTraderReturn(world, town, slot, cold, trip);
+                    return;
+                }
+                if (world.GameHours >= trip.ExpectedArrive)
+                {
+                    state.Tell(world.GameHours, $"{cold.Name} could not finish trading in {trip.DestinationName} and turned back");
+                    BeginTraderReturn(world, town, slot, cold, trip);
+                    return;
+                }
+
+                var (bestShop, totalShops) = EvaluateTownShops(world, trip, cold, state, pos);
+                if (bestShop is { } chosen)
+                {
+                    if (trip.TargetShopBuilding != chosen.BuildingId)
+                    {
+                        trip.TargetShopBuilding = chosen.BuildingId;
+                        trip.TargetShopName = chosen.ShopName;
+                        trip.TargetShopPos = chosen.Pos;
+                        trip.TargetShopTerms = chosen.Terms;
+                        trip.PathRetries = 0;
+                        WalkTraderTo(world, slot, cold, chosen.Pos, (byte)SpeedMode.Run);
+                        trip.LastWalkTick = world.Tick;
+                        Log($"{town.Name}: trader {cold.Name} heading to open shop {chosen.ShopName} in {trip.DestinationName}");
+                        return;
+                    }
+
+                    float distToShop = Vector2.Distance(new Vector2(pos.X, pos.Z), new Vector2(chosen.Pos.X, chosen.Pos.Z));
+                    if (distToShop <= 105f || (cold.WalkEnd == WalkEnd.Finished && distToShop <= 190f))
+                    {
+                        CompleteTradeAtDestination(world, town, state, slot, cold, trip, chosen.Terms, chosen.ShopName);
+                        return;
+                    }
+
+                    if (table.Next[slot].Task != (byte)CharacterTask.GoTo)
+                    {
+                        if (world.Tick - trip.LastWalkTick < 150) return;
+                        if (cold.WalkEnd is WalkEnd.Failed or WalkEnd.Finished)
+                        {
+                            trip.PathRetries++;
+                            if (trip.PathRetries >= 6)
+                            {
+                                // Close enough to the town's shop district: sell at this open shop's terms if within 350u, else return.
+                                if (distToShop <= 350f)
+                                {
+                                    CompleteTradeAtDestination(world, town, state, slot, cold, trip, chosen.Terms, chosen.ShopName);
+                                    return;
+                                }
+                                Log($"{town.Name}: trader {cold.Name} could not reach shop {chosen.ShopName} in {trip.DestinationName}, returning");
+                                BeginTraderReturn(world, town, slot, cold, trip);
+                                return;
+                            }
+                        }
+                        var step = (trip.PathRetries > 0 && trip.PathRetries % 2 == 1)
+                            ? UnstuckStep(pos, chosen.Pos, id, trip.PathRetries)
+                            : chosen.Pos;
+                        WalkTraderTo(world, slot, cold, step, (byte)SpeedMode.Run);
+                        trip.LastWalkTick = world.Tick;
+                    }
+                    return;
+                }
+
+                if (totalShops > 0)
+                {
+                    // Shops exist in this town, but all are currently closed (e.g. night): wait in a nearby open bar until one opens.
+                    trip.Stage = TraderStage.WaitingAtBar;
+                    trip.WaitStartedAt = world.GameHours;
+                    trip.WaitAnnounced = false;
+                    trip.WaitBarBuilding = null;
+                    trip.NextShopCheckTick = world.Tick + 300;
+                    trip.PathRetries = 0;
+                    trip.LastWalkTick = 0;
+                    return;
+                }
+
+                // Fallback for settlements with no registered shop squads: complete trade at the town center.
+                float distCentre = Vector2.Distance(new Vector2(pos.X, pos.Z), new Vector2(trip.DestinationPos.X, trip.DestinationPos.Z));
+                if (distCentre <= TraderArriveRadius || (cold.WalkEnd == WalkEnd.Finished && distCentre <= 600f))
+                {
+                    CompleteTradeAtDestination(world, town, state, slot, cold, trip, null, null);
+                    return;
+                }
+                if (table.Next[slot].Task != (byte)CharacterTask.GoTo && world.Tick - trip.LastWalkTick >= 150)
+                {
                     WalkTraderTo(world, slot, cold, trip.DestinationPos, (byte)SpeedMode.Run);
                     trip.LastWalkTick = world.Tick;
+                }
+                break;
+
+            case TraderStage.WaitingAtBar:
+                if (IsTradeDestinationHostile(world, trip.DestinationId))
+                {
+                    state.Tell(world.GameHours, $"{cold.Name} left {trip.DestinationName}: faction is hostile");
+                    BeginTraderReturn(world, town, slot, cold, trip);
+                    return;
+                }
+                if (!TraderStillCarriesCargo(world, cold, trip, state))
+                {
+                    BeginTraderReturn(world, town, slot, cold, trip);
+                    return;
+                }
+                if (trip.WaitStartedAt <= 0) trip.WaitStartedAt = world.GameHours;
+                if (world.GameHours - trip.WaitStartedAt >= 16.0)
+                {
+                    state.Tell(world.GameHours, $"{cold.Name} left {trip.DestinationName}: shops stayed closed");
+                    Log($"{town.Name}: trader {cold.Name} waited 16h in {trip.DestinationName} with no open shop, returning");
+                    BeginTraderReturn(world, town, slot, cold, trip);
+                    return;
+                }
+
+                if (world.Tick >= trip.NextShopCheckTick)
+                {
+                    trip.NextShopCheckTick = world.Tick + 300;
+                    var (reopened, _) = EvaluateTownShops(world, trip, cold, state, pos);
+                    if (reopened is not null)
+                    {
+                        trip.Stage = TraderStage.Shopping;
+                        trip.ExpectedArrive = Math.Max(trip.ExpectedArrive, world.GameHours + 8.0);
+                        trip.TargetShopBuilding = null;
+                        trip.PathRetries = 0;
+                        trip.LastWalkTick = 0;
+                        Log($"{town.Name}: trader {cold.Name}: shops opened in {trip.DestinationName}, heading to {reopened.Value.ShopName}");
+                        return;
+                    }
+                }
+
+                if (trip.WaitBarBuilding is null)
+                {
+                    var bar = FindOpenTownBar(world, trip.DestinationId, trip.DestinationPos, pos);
+                    if (bar is { } foundBar)
+                    {
+                        trip.WaitBarBuilding = foundBar.BuildingId;
+                        trip.WaitBarPos = foundBar.Pos;
+                        if (!trip.WaitAnnounced)
+                        {
+                            trip.WaitAnnounced = true;
+                            state.Tell(world.GameHours, $"{cold.Name} is waiting at the bar in {trip.DestinationName} for shops to open");
+                            Log($"{town.Name}: trader {cold.Name} waiting at bar {foundBar.BuildingId} in {trip.DestinationName} for shops to open");
+                        }
+                        WalkTraderTo(world, slot, cold, foundBar.Pos, (byte)SpeedMode.Walk);
+                        trip.LastWalkTick = world.Tick;
+                    }
+                    else
+                    {
+                        trip.WaitBarBuilding = "";
+                        trip.WaitBarPos = trip.DestinationPos;
+                        if (!trip.WaitAnnounced)
+                        {
+                            trip.WaitAnnounced = true;
+                            state.Tell(world.GameHours, $"{cold.Name} is waiting in {trip.DestinationName} for shops to open");
+                            Log($"{town.Name}: trader {cold.Name} waiting outside in {trip.DestinationName} (no open bar) for shops to open");
+                        }
+                    }
+                }
+                else if (trip.WaitBarBuilding.Length > 0)
+                {
+                    float distBar = Vector2.Distance(new Vector2(pos.X, pos.Z), new Vector2(trip.WaitBarPos.X, trip.WaitBarPos.Z));
+                    if (distBar > 95f && table.Next[slot].Task != (byte)CharacterTask.GoTo && world.Tick - trip.LastWalkTick >= 150)
+                    {
+                        WalkTraderTo(world, slot, cold, trip.WaitBarPos, (byte)SpeedMode.Walk);
+                        trip.LastWalkTick = world.Tick;
+                    }
                 }
                 break;
 
@@ -824,7 +1224,7 @@ public sealed partial class FiefdomSystem
                     if (cold.Running is { Row: (TaskType)TraderRow }) TaskStart.End(world, slot, TaskEnd.Stopped);
                     return;
                 }
-                if (world.GameHours >= trip.ExpectedArrive || trip.PathRetries >= 8)
+                if (world.GameHours >= trip.ExpectedArrive || trip.PathRetries >= 10)
                 {
                     state.Tell(world.GameHours, $"{cold.Name} ended the return trip from {trip.DestinationName}");
                     Log($"{town.Name}: trader {cold.Name} ended return from {trip.DestinationName} ({distHome:0}u from town, retries {trip.PathRetries})");
@@ -835,14 +1235,179 @@ public sealed partial class FiefdomSystem
                 }
                 if (table.Next[slot].Task != (byte)CharacterTask.GoTo)
                 {
+                    if (table.Next[slot].Task == (byte)CharacterTask.Treat || PlayerOrders.Holds(world, slot) || _treating.ContainsKey(id)) return;
                     if (world.Tick - trip.LastWalkTick < 150) return;
                     if (cold.WalkEnd is WalkEnd.Failed or WalkEnd.Finished) trip.PathRetries++;
                     var homePoint = new Vector3(home.X, town.Position.Y, home.Y);
-                    WalkTraderTo(world, slot, cold, homePoint, (byte)SpeedMode.Run);
+                    var nextHome = (trip.PathRetries > 0 && trip.PathRetries % 2 == 1)
+                        ? UnstuckStep(pos, homePoint, id, trip.PathRetries)
+                        : homePoint;
+                    WalkTraderTo(world, slot, cold, nextHome, (byte)SpeedMode.Run);
                     trip.LastWalkTick = world.Tick;
                 }
                 break;
         }
+    }
+
+    static float ShopPriceMultiplier(Market? market, Trader? terms, ItemInstance item)
+    {
+        if (market is null || terms is not { } t) return 1.0f;
+        float mult = market.CulturePrice(item.Record, t) * market.MarketFactor(t.Site, item.Record);
+        return Math.Clamp(mult, 0.75f, 1.85f);
+    }
+
+    TownSite? FindDestinationSite(string destId)
+    {
+        foreach (var site in _data.Sites)
+        {
+            string id = !string.IsNullOrEmpty(site.InstanceId) ? site.InstanceId : site.Town.Id;
+            if (id == destId) return site;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Evaluates every non-hostile NPC shop in <paramref name="trip"/>'s destination town, checking whether its doors are unlocked/open and at
+    /// least one shopkeeper is awake, and picks the open shop offering the highest total sell value for the trader's carried cargo.
+    /// </summary>
+    ((string BuildingId, string ShopName, Vector3 Pos, Trader Terms, long Score)? BestOpen, int TotalShops) EvaluateTownShops(
+        World world, TraderTrip trip, CharacterCold cold, TownState state, Vector3 traderPos)
+    {
+        var site = FindDestinationSite(trip.DestinationId);
+        int siteIndex = site?.Index ?? -1;
+        var buildingPositions = new Dictionary<string, Vector3>(StringComparer.Ordinal);
+        if (site is not null)
+        {
+            foreach (var b in site.Buildings)
+                if (!string.IsNullOrEmpty(b.InstanceId)) buildingPositions[b.InstanceId] = b.Position;
+        }
+
+        var market = TraderMarket(world);
+        var table = world.Characters;
+        int playerFaction = world.Player.Faction;
+        int totalShops = 0;
+        (string BuildingId, string ShopName, Vector3 Pos, Trader Terms, long Score)? best = null;
+        float bestDistSq = float.MaxValue;
+
+        foreach (var squad in world.Squads.All)
+        {
+            if (squad.Dead || squad.Shop is not { } shop) continue;
+            if (squad.Faction < 0 || squad.Faction == playerFaction) continue;
+            if (AggroSystem.IsEnemy(_data.Relations, playerFaction, squad.Faction)) continue;
+
+            string bId = shop.Building ?? squad.HomeBuilding?.InstanceId ?? "";
+            bool inTown = (siteIndex >= 0 && shop.Terms.Site == siteIndex)
+                || (bId.Length > 0 && buildingPositions.ContainsKey(bId));
+
+            Vector3 shopPos = trip.DestinationPos;
+            bool hasPos = false;
+            if (bId.Length > 0 && buildingPositions.TryGetValue(bId, out var bp))
+            {
+                shopPos = bp;
+                hasPos = true;
+            }
+            else if (bId.Length > 0 && world.Buildings.Find(bId) is { } bs)
+            {
+                shopPos = bs.Position;
+                hasPos = true;
+                if (!inTown && Vector2.Distance(new(bs.Position.X, bs.Position.Z), new(trip.DestinationPos.X, trip.DestinationPos.Z)) <= 1200f)
+                    inTown = true;
+            }
+            if (!inTown) continue;
+
+            // Locate an awake shopkeeper if the squad's members are loaded.
+            bool anyLoaded = false;
+            bool anyAwake = false;
+            foreach (var m in squad.Members)
+            {
+                if (!table.TryResolveNext(m, out int ms) || !table.Next[ms].Alive || table.Cold(ms) is not { Medical.Dead: false } mc) continue;
+                anyLoaded = true;
+                if (!mc.Medical.Incapacitated && !mc.IsImprisoned && table.Next[ms].Task != (byte)CharacterTask.Sleep)
+                {
+                    anyAwake = true;
+                    if (!hasPos) { shopPos = table.Next[ms].Position; hasPos = true; }
+                }
+            }
+            if (!hasPos) continue;
+
+            totalShops++;
+
+            bool doorsClosed = bId.Length > 0 && (world.Fixtures.IsShut(bId) || world.Fixtures.AllDoorsLocked(bId));
+            bool open = !doorsClosed && (!anyLoaded || anyAwake);
+            if (!open) continue;
+
+            long score = EstimateCargoValueAtShop(market, shop.Terms, cold, trip, state, playerFaction);
+            float d2 = Vector3.DistanceSquared(traderPos, shopPos);
+            string shopName = !string.IsNullOrWhiteSpace(squad.Name) ? squad.Name : "shop";
+            if (best is null || score > best.Value.Score
+                || (score == best.Value.Score && d2 < bestDistSq)
+                || (score == best.Value.Score && MathF.Abs(d2 - bestDistSq) < 1f && string.CompareOrdinal(bId, best.Value.BuildingId) < 0))
+            {
+                best = (bId, shopName, shopPos, shop.Terms, score);
+                bestDistSq = d2;
+            }
+        }
+
+        return (best, totalShops);
+    }
+
+    long EstimateCargoValueAtShop(Market market, Trader terms, CharacterCold cold, TraderTrip trip, TownState state, int playerFaction)
+    {
+        if (cold.Inventory is not { } inv) return 0;
+        long total = 0;
+        var manifestCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (string rec in trip.Manifest) manifestCounts[rec] = manifestCounts.GetValueOrDefault(rec) + 1;
+
+        void ScoreContainer(Inventory container, bool mainOnly, bool checkExtra)
+        {
+            Goods bagAllowed = state.TraderGoods & ~(Goods.Weapons | Goods.Armour);
+            foreach (var item in container.Items)
+            {
+                if (mainOnly && item.Section != "main") continue;
+                bool matched = manifestCounts.TryGetValue(item.Record, out int need) && need > 0;
+                if (!matched && (!checkExtra || bagAllowed == Goods.None || PriceOf(item) < TraderMinUnitValue || (KindOf(item) & bagAllowed) == 0))
+                    continue;
+                int qty = matched ? Math.Min(need, item.Quantity) : item.Quantity;
+                if (matched) manifestCounts[item.Record] = need - qty;
+                long marketStack = market.StackPrice(item, sell: true, terms, playerFaction);
+                long scaled = (long)Math.Round(PriceOf(item) * qty * ShopPriceMultiplier(market, terms, item));
+                total += Math.Max(marketStack, scaled);
+            }
+        }
+
+        if (inv.Backpack?.Contents is { } bag) ScoreContainer(bag, mainOnly: false, checkExtra: true);
+        ScoreContainer(inv, mainOnly: true, checkExtra: false);
+        return total;
+    }
+
+    /// <summary>
+    /// Finds the nearest open bar (<c>Designation == 3</c>, unlocked and not shut) in the destination town so a trader arriving at night can wait
+    /// inside until shops open.
+    /// </summary>
+    (string BuildingId, Vector3 Pos)? FindOpenTownBar(World world, string destId, Vector3 destPos, Vector3 traderPos)
+    {
+        const int DesignationBar = 3;
+        var site = FindDestinationSite(destId);
+        (string BuildingId, Vector3 Pos)? best = null;
+        float bestD2 = float.MaxValue;
+
+        if (site is not null)
+        {
+            foreach (var b in site.Buildings)
+            {
+                string id = b.InstanceId;
+                if (string.IsNullOrEmpty(id)) continue;
+                if (world.Fixtures.RecordOf(id)?.Designation != DesignationBar) continue;
+                if (world.Fixtures.IsShut(id) || world.Fixtures.AllDoorsLocked(id)) continue;
+                float d2 = Vector3.DistanceSquared(traderPos, b.Position);
+                if (best is null || d2 < bestD2 || (MathF.Abs(d2 - bestD2) < 1f && string.CompareOrdinal(id, best.Value.BuildingId) < 0))
+                {
+                    best = (id, b.Position);
+                    bestD2 = d2;
+                }
+            }
+        }
+        return best;
     }
 
     static void WalkTraderTo(World world, int slot, CharacterCold cold, Vector3 target, byte speedMode)
@@ -866,12 +1431,14 @@ public sealed partial class FiefdomSystem
         trip.Stage = TraderStage.Returning;
         trip.ExpectedArrive = world.GameHours + returnHours;
         trip.PathRetries = 0;
+        trip.TargetShopBuilding = null;
+        trip.WaitBarBuilding = null;
         var homePoint = new Vector3(home.X, town.Position.Y, home.Y);
         WalkTraderTo(world, slot, cold, homePoint, (byte)SpeedMode.Run);
         trip.LastWalkTick = world.Tick;
     }
 
-    void CompleteTradeAtDestination(World world, PlayerTown town, TownState state, int slot, CharacterCold cold, TraderTrip trip)
+    void CompleteTradeAtDestination(World world, PlayerTown town, TownState state, int slot, CharacterCold cold, TraderTrip trip, Trader? shopTerms, string? shopName)
     {
         var home = Centre(town);
         float returnDist = Vector2.Distance(new Vector2(trip.DestinationPos.X, trip.DestinationPos.Z), home);
@@ -884,6 +1451,7 @@ public sealed partial class FiefdomSystem
             return;
         }
 
+        var market = shopTerms is not null ? TraderMarket(world) : null;
         // Deterministic regional distance bonus: +5% to +20% for longer routes.
         float bonusFactor = 1.0f + Math.Clamp(returnDist / 40000f, 0.05f, 0.20f);
         long proceeds = 0;
@@ -897,8 +1465,8 @@ public sealed partial class FiefdomSystem
                 foreach (string rec in trip.Manifest) wanted[rec] = wanted.GetValueOrDefault(rec) + 1;
 
                 if (inv.Backpack?.Contents is { } bag)
-                    SellFromInventory(bag, mainOnly: false, wanted, bonusFactor, ref proceeds, ref soldUnits);
-                SellFromInventory(inv, mainOnly: true, wanted, bonusFactor, ref proceeds, ref soldUnits);
+                    SellFromInventory(bag, mainOnly: false, wanted, bonusFactor, ref proceeds, ref soldUnits, market, shopTerms);
+                SellFromInventory(inv, mainOnly: true, wanted, bonusFactor, ref proceeds, ref soldUnits, market, shopTerms);
             }
 
             // Also sell any extra player-packed trade goods in the trader's backpack matching TraderGoods (excluding personal weapons/armour,
@@ -927,7 +1495,8 @@ public sealed partial class FiefdomSystem
                         sell -= save;
                     }
                     if (sell <= 0) continue;
-                    proceeds += (long)Math.Round(PriceOf(item) * sell * bonusFactor);
+                    float shopMult = ShopPriceMultiplier(market, shopTerms, item);
+                    proceeds += (long)Math.Round(PriceOf(item) * sell * bonusFactor * shopMult);
                     soldUnits += sell;
                     if (sell >= item.Quantity) extraBag.Items.RemoveAt(i);
                     else item.Quantity -= sell;
@@ -935,19 +1504,20 @@ public sealed partial class FiefdomSystem
             }
         }
 
-        var packSale = SellPackAnimalCargo(world, state.Key, bonusFactor);
+        var packSale = SellPackAnimalCargo(world, state.Key, bonusFactor, market, shopTerms);
         proceeds += packSale.Proceeds;
         soldUnits += packSale.Units;
 
         trip.Manifest.Clear();
         trip.CargoUnits = 0;
 
+        string where = !string.IsNullOrWhiteSpace(shopName) ? $"{shopName} in {trip.DestinationName}" : trip.DestinationName;
         if (proceeds > 0)
         {
             world.Player.Money += proceeds;
             RecordTraderProfit(state.Key, proceeds);
-            state.Tell(world.GameHours, $"{cold.Name} sold {soldUnits} goods in {trip.DestinationName} for {proceeds} cats");
-            Log($"{town.Name}: trader {cold.Name} sold {soldUnits} units in {trip.DestinationName} for {proceeds} cats");
+            state.Tell(world.GameHours, $"{cold.Name} sold {soldUnits} goods at {where} for {proceeds} cats");
+            Log($"{town.Name}: trader {cold.Name} sold {soldUnits} units at {where} for {proceeds} cats");
         }
         else
         {

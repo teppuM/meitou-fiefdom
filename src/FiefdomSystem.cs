@@ -480,6 +480,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _jailorRounds.Clear();
         _slaveUnwatchedSince.Clear();
         _traderCooldown.Clear();
+        _caravanReturnWalk.Clear();
         _hireTalkId = 0;
         _reattach = true;
         ReattachLent(world);
@@ -732,6 +733,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _caravanGuards.Clear();
         _traderTrips.Clear();
         _traderCooldown.Clear();
+        _caravanReturnWalk.Clear();
         _directTakingsToday.Clear();
         _traderProfitToday.Clear();
         _yesterdayTakings.Clear();

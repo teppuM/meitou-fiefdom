@@ -559,9 +559,18 @@ public sealed partial class FiefdomSystem
             var c = world.LastingIds.Find(new LastingId(id));
             if (key == state.Key && !c.IsNone && _residents.TryGetValue(id, out var r))
             {
-                string label = _traderTrips.TryGetValue(id, out var trip)
-                    ? $"{r.Name} ({trip.Stage.ToString().ToLowerInvariant()} {trip.DestinationName})"
-                    : r.Name;
+                string stageLabel = _traderTrips.TryGetValue(id, out var trip)
+                    ? trip.Stage switch
+                    {
+                        TraderStage.Loading => $"loading for {trip.DestinationName}",
+                        TraderStage.Outbound => $"outbound to {trip.DestinationName}",
+                        TraderStage.Shopping => $"shopping in {trip.DestinationName}",
+                        TraderStage.WaitingAtBar => $"waiting in {trip.DestinationName}",
+                        TraderStage.Returning => $"returning from {trip.DestinationName}",
+                        _ => trip.DestinationName,
+                    }
+                    : "";
+                string label = stageLabel.Length > 0 ? $"{r.Name} ({stageLabel})" : r.Name;
                 traders.Add(new HolderLine(c, label, Shift.Always, false, _pay.GetValueOrDefault(id)?.Unpaid > 0));
             }
         }
@@ -580,7 +589,7 @@ public sealed partial class FiefdomSystem
                 caravanGuards.Add(new HolderLine(c, r.Name, Shift.Always, false, _pay.GetValueOrDefault(id)?.Unpaid > 0));
         }
         lines.Add(new WorkLine(CaravanGuardLine + state.Key, "Caravan guards", "escorting traders", PostKind.CaravanGuard,
-            Math.Max(CaravanGuardPlaces(state.Key), caravanGuards.Count), Hours.DayAndNight, caravanGuards, [], Goods.None)
+            int.MaxValue, Hours.DayAndNight, caravanGuards, [], Goods.None)
         {
             TitleKey = CaravanGuardTitleKey,
             UniformKey = CaravanGuardTitleKey,
