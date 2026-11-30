@@ -992,7 +992,6 @@ public sealed partial class FiefdomSystem
                 var wantTask = rec.Role == AnimalRole.CaravanGuard ? TaskType.Bodyguard : TaskType.StayCloseToTarget;
                 if (!trader.IsNone)
                 {
-                    _caravanReturnWalk.Remove(id);
                     if (!cold.Jobs.Any(j => j.Type == wantTask && j.Character == trader))
                     {
                         cold.Jobs.Clear();
@@ -1001,6 +1000,37 @@ public sealed partial class FiefdomSystem
                             cold.Jobs.Add(PermaJob.OfCharacter(TaskType.Bodyguard, trader));
                         cold.Jobs.Add(PermaJob.OfCharacter(TaskType.StayCloseToTarget, trader));
                         DecisionSystem.Request(cold);
+                    }
+                    // If the follow target is a caravan guard carrying the trader home and this animal stalled idle/wandering behind them, nudge it along.
+                    if (table.TryResolveNext(trader, out int tslot)
+                        && table.Cold(tslot) is { Carrying.IsNone: false, LastingId.IsNone: false } tcold
+                        && _caravanGuards.ContainsKey(tcold.LastingId.Value)
+                        && !cold.InCombat && cold.Medical is not { Incapacitated: true }
+                        && !cold.IsImprisoned && cold.CarriedBy.IsNone && !PlayerOrders.Holds(world, slot))
+                    {
+                        var apos = table.Next[slot].Position;
+                        var tpos = table.Next[tslot].Position;
+                        float distToCarrier = Vector2.Distance(new Vector2(apos.X, apos.Z), new Vector2(tpos.X, tpos.Z));
+                        byte curTask = table.Next[slot].Task;
+                        if (distToCarrier > 180f && curTask is (byte)CharacterTask.Idle or (byte)CharacterTask.Wander)
+                        {
+                            var walkRec = _caravanReturnWalk.GetValueOrDefault(id);
+                            if (world.Tick - walkRec.Tick >= 150)
+                            {
+                                int retries = cold.WalkEnd == WalkEnd.Failed ? walkRec.Retries + 1 : 0;
+                                var step = (retries > 0 && retries % 2 == 1) ? UnstuckStep(apos, tpos, id, retries) : tpos;
+                                world.GiveOrder(c, TaskType.MoveCusOrdered, point: step);
+                                _caravanReturnWalk[id] = (world.Tick, retries);
+                            }
+                        }
+                        else if (distToCarrier <= 140f)
+                        {
+                            _caravanReturnWalk.Remove(id);
+                        }
+                    }
+                    else
+                    {
+                        _caravanReturnWalk.Remove(id);
                     }
                 }
                 else
@@ -1061,9 +1091,18 @@ public sealed partial class FiefdomSystem
             if (trip.Town != townKey) continue;
             var tc = world.LastingIds.Find(new LastingId(tid));
             if (tc.IsNone || !world.Characters.TryResolveNext(tc, out int ts) || !world.Characters.Next[ts].Alive
-                || world.Characters.Cold(ts) is not { Medical.Dead: false }) continue;
-            if (trip.Stage != TraderStage.Returning) return tc;
-            if (returningFallback.IsNone) returningFallback = tc;
+                || world.Characters.Cold(ts) is not { Medical.Dead: false } tcold) continue;
+            // If a caravan guard is carrying this trader home, follow the rescuer instead of the carried trader.
+            CharacterId followId = tc;
+            if (!tcold.CarriedBy.IsNone && world.Characters.TryResolveNext(tcold.CarriedBy, out int cs)
+                && world.Characters.Next[cs].Alive
+                && world.Characters.Cold(cs) is { IsPlayer: true, Medical.Dead: false, LastingId.IsNone: false } carrierCold
+                && _caravanGuards.ContainsKey(carrierCold.LastingId.Value))
+            {
+                followId = tcold.CarriedBy;
+            }
+            if (trip.Stage != TraderStage.Returning) return followId;
+            if (returningFallback.IsNone) returningFallback = followId;
         }
         return returningFallback;
     }

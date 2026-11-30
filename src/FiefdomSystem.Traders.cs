@@ -790,10 +790,13 @@ public sealed partial class FiefdomSystem
 
             var pos = table.Next[slot].Position;
 
-            // If this guard is carrying a rescued trader, bring them home day or night and set them down inside town.
+            // If this guard is carrying a rescued trader or fellow caravan guard, bring them home day or night and set them down inside town.
             if (!cold.Carrying.IsNone && table.TryResolveNext(cold.Carrying, out int carriedSlot)
-                && table.Cold(carriedSlot) is { LastingId.IsNone: false } carriedCold && _traders.ContainsKey(carriedCold.LastingId.Value))
+                && table.Cold(carriedSlot) is { LastingId.IsNone: false } carriedCold
+                && (_traders.ContainsKey(carriedCold.LastingId.Value) || _caravanGuards.ContainsKey(carriedCold.LastingId.Value)))
             {
+                bool carryingTrader = _traders.ContainsKey(carriedCold.LastingId.Value);
+                ClearCaravanBodyguardJob(world, id);
                 if (InTown(pos, town))
                 {
                     if (table.Next[slot].Task != (byte)CharacterTask.PutDown && !PlayerOrders.Holds(world, slot))
@@ -802,10 +805,13 @@ public sealed partial class FiefdomSystem
                         if (putCheck.Verdict == OrderVerdict.Run)
                         {
                             ulong carriedId = carriedCold.LastingId.Value;
-                            _traderTrips.Remove(carriedId);
-                            _traderCooldown[carriedId] = world.GameHours + TraderCooldownHours;
+                            if (carryingTrader)
+                            {
+                                _traderTrips.Remove(carriedId);
+                                _traderCooldown[carriedId] = world.GameHours + TraderCooldownHours;
+                            }
                             TownOf(key).Tell(world.GameHours, $"{r.Name} carried {carriedCold.Name} safely back to town");
-                            Log($"{town.Name}: caravan guard {r.Name} delivered rescued trader {carriedCold.Name} home");
+                            Log($"{town.Name}: caravan guard {r.Name} delivered rescued {(carryingTrader ? "trader" : "caravan guard")} {carriedCold.Name} home");
                         }
                     }
                     _caravanReturnWalk.Remove(id);
@@ -831,22 +837,66 @@ public sealed partial class FiefdomSystem
                 continue;
             }
 
-            _caravanReturnWalk.Remove(id);
             int idx = townIndex.GetValueOrDefault(key);
             townIndex[key] = idx + 1;
             var target = targets![idx % targets.Count];
+            var tc = target.Cold;
 
-            // Keep Bodyguard + StayCloseToTarget jobs on the assigned trader.
+            // If another caravan guard is carrying the trader back to town, escort that carrier instead of the carried trader
+            // so the remaining guards stay with the rescue party rather than standing where the trader was picked up.
+            CharacterId escortCharId = target.CharId;
+            string escortName = tc.Name;
+            bool traderCarriedHome = false;
+            Vector3 escortPos = table.Next[target.Slot].Position;
+            if (!tc.CarriedBy.IsNone && tc.CarriedBy != c && table.TryResolveNext(tc.CarriedBy, out int carrierSlot)
+                && table.Next[carrierSlot].Alive
+                && table.Cold(carrierSlot) is { IsPlayer: true, Medical.Dead: false, LastingId.IsNone: false } carrierCold
+                && _caravanGuards.ContainsKey(carrierCold.LastingId.Value))
+            {
+                escortCharId = tc.CarriedBy;
+                escortName = carrierCold.Name;
+                traderCarriedHome = true;
+                escortPos = table.Next[carrierSlot].Position;
+            }
+
+            // Keep Bodyguard + StayCloseToTarget jobs on the active escort target (the trader, or the guard carrying them home).
             int bgIdx = cold.Jobs.FindIndex(j => j.Type == TaskType.Bodyguard);
             int folIdx = cold.Jobs.FindIndex(j => j.Type == TaskType.StayCloseToTarget);
-            if (bgIdx < 0 || cold.Jobs[bgIdx].Character != target.CharId || folIdx < 0 || cold.Jobs[folIdx].Character != target.CharId)
+            if (bgIdx < 0 || cold.Jobs[bgIdx].Character != escortCharId || folIdx < 0 || cold.Jobs[folIdx].Character != escortCharId)
             {
                 for (int i = cold.Jobs.Count - 1; i >= 0; i--)
                     if (cold.Jobs[i].Type is TaskType.Bodyguard or TaskType.StayCloseToTarget) cold.Jobs.RemoveAt(i);
-                cold.Jobs.Add(PermaJob.OfCharacter(TaskType.Bodyguard, target.CharId));
-                cold.Jobs.Add(PermaJob.OfCharacter(TaskType.StayCloseToTarget, target.CharId));
+                cold.Jobs.Add(PermaJob.OfCharacter(TaskType.Bodyguard, escortCharId));
+                cold.Jobs.Add(PermaJob.OfCharacter(TaskType.StayCloseToTarget, escortCharId));
                 DecisionSystem.Request(cold);
-                Log($"{town.Name}: caravan guard {r.Name} escorting {target.Cold.Name}");
+                Log($"{town.Name}: caravan guard {r.Name} escorting {escortName}");
+            }
+
+            // If the trader is being carried home and this escort guard stalled idle/wandering behind the carrier, nudge them along.
+            if (traderCarriedHome && !cold.InCombat && cold.Medical is not { Incapacitated: true }
+                && !cold.IsImprisoned && cold.CarriedBy.IsNone && !PlayerOrders.Holds(world, slot))
+            {
+                byte curTask = table.Next[slot].Task;
+                float distToCarrier = Vector2.Distance(new Vector2(pos.X, pos.Z), new Vector2(escortPos.X, escortPos.Z));
+                if (distToCarrier > 180f && curTask is (byte)CharacterTask.Idle or (byte)CharacterTask.Wander)
+                {
+                    var rec = _caravanReturnWalk.GetValueOrDefault(id);
+                    if (world.Tick - rec.Tick >= 150)
+                    {
+                        int retries = cold.WalkEnd == WalkEnd.Failed ? rec.Retries + 1 : 0;
+                        var step = (retries > 0 && retries % 2 == 1) ? UnstuckStep(pos, escortPos, id, retries) : escortPos;
+                        world.GiveOrder(c, TaskType.MoveCusOrdered, point: step);
+                        _caravanReturnWalk[id] = (world.Tick, retries);
+                    }
+                }
+                else if (distToCarrier <= 140f)
+                {
+                    _caravanReturnWalk.Remove(id);
+                }
+            }
+            else
+            {
+                _caravanReturnWalk.Remove(id);
             }
 
             // Active rescue when the assigned trader is kidnapped, caged, enslaved, or critically injured.
@@ -854,7 +904,6 @@ public sealed partial class FiefdomSystem
             byte guardTask = table.Next[slot].Task;
             if (guardTask is (byte)CharacterTask.Treat or (byte)CharacterTask.PickUp or (byte)CharacterTask.PutDown) continue;
 
-            var tc = target.Cold;
             // 1. Kidnapped (carried by a non-player): attack the kidnapper to free the trader.
             if (!tc.CarriedBy.IsNone && table.TryResolveNext(tc.CarriedBy, out int kslot)
                 && table.Cold(kslot) is { IsPlayer: false, Medical.Dead: false })
@@ -903,7 +952,7 @@ public sealed partial class FiefdomSystem
                 continue;
             }
 
-            // 4. Critically injured / incapacitated on the ground outside town: after bandaging (or if no kit / medic blocked), pick them up and carry home.
+            // 4. Critically injured / incapacitated trader on the ground outside town: after bandaging (or if no kit / medic blocked), pick them up and carry home.
             var traderPos = table.Next[target.Slot].Position;
             if (tc.Medical is { Incapacitated: true } && tc.CarriedBy.IsNone && !tc.IsImprisoned && !InTown(traderPos, town))
             {
@@ -917,6 +966,37 @@ public sealed partial class FiefdomSystem
                 {
                     world.Commands.Enqueue(new PickUpOrder([c], target.CharId) { Tick = world.Tick + 1 });
                     Log($"{town.Name}: caravan guard {r.Name} rescuing downed trader {tc.Name}");
+                    continue;
+                }
+            }
+
+            // 5. Critically injured / incapacitated fellow caravan guard outside town: one free guard carries them back to town while the trader
+            // and remaining guards continue with the caravan mission.
+            if (cold.Carrying.IsNone && !PlayerOrders.Holds(world, slot))
+            {
+                foreach (var (otherId, otherKey) in _caravanGuards)
+                {
+                    if (otherId == id || otherKey != key || rescuerAssigned.Contains(otherId)) continue;
+                    var oc = world.LastingIds.Find(new LastingId(otherId));
+                    if (oc.IsNone || !table.TryResolveNext(oc, out int oslot) || !table.Next[oslot].Alive) continue;
+                    if (table.Cold(oslot) is not { Medical: { Dead: false, Incapacitated: true }, CarriedBy.IsNone: true, IsImprisoned: false } ocold) continue;
+                    var opos = table.Next[oslot].Position;
+                    if (InTown(opos, town)) continue;
+                    if (Vector3.DistanceSquared(pos, opos) > 1200f * 1200f) continue;
+
+                    bool needsAid = Meitou.Simulation.FirstAid.FirstAidSystem.NeedsFirstAid(world, ocold);
+                    bool canRoadBandage = needsAid && !ocold.InCombat && !_treatRetry.ContainsKey(otherId)
+                        && !_kitTrips.ContainsKey(id) && Vector3.DistanceSquared(pos, opos) <= 450f * 450f
+                        && cold.Inventory is { } ginv && HasFirstAidKit(ginv);
+                    if (canRoadBandage)
+                        break; // StepCaravanFirstAid will bandage the downed guard first.
+
+                    if (rescuerAssigned.Add(otherId))
+                    {
+                        world.Commands.Enqueue(new PickUpOrder([c], oc) { Tick = world.Tick + 1 });
+                        Log($"{town.Name}: caravan guard {r.Name} rescuing downed caravan guard {ocold.Name}");
+                        break;
+                    }
                 }
             }
         }
