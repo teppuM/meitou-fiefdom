@@ -1,10 +1,13 @@
 using System.Numerics;
 using Meitou.Data.Gameplay.Ai;
+using Meitou.Data.World;
 using Meitou.Simulation;
 using Meitou.Simulation.Ai;
+using Meitou.Simulation.Bodies;
 using Meitou.Simulation.Construction;
 using Meitou.Simulation.FirstAid;
 using Meitou.Simulation.Items;
+using Meitou.Simulation.Locks;
 using Meitou.Simulation.Movement;
 using Meitou.Simulation.Player;
 using Meitou.Simulation.Production;
@@ -496,6 +499,221 @@ public sealed partial class FiefdomSystem
                 if (check.Verdict == OrderVerdict.Blocked) world.Commands.Enqueue(new StopCommand([medic.C]) { Tick = world.Tick + 1 });
             }
         }
+    }
+
+    /// <summary>
+    /// Townspeople (organic residents/guards and robotic characters alike) currently sent to a town bed or Skeleton Repair Bed to heal, mapped to
+    /// their claimed bed fixture id so no second healer or off-shift guard is sent to the same bed while they are walking to it.
+    /// Runtime-only; cleared on load (a one-time post-load scan re-registers injured sleepers and robots in repair beds).
+    /// </summary>
+    readonly Dictionary<ulong, string> _bedHealing = [];
+    bool _bedHealingReloadPending = true;
+
+    /// <summary>
+    /// Every five seconds: sends injured in-town Fiefdom residents, guards, merchants, and caravan guards to a free town bed to heal
+    /// (regular beds in Resident/Guard buildings for organic characters once bandaged; powered Skeleton Repair Beds in Resident/Guard buildings or
+    /// outdoors in town for <c>IsRobot</c> characters), and wakes them once fully healed without disturbing healthy residents' normal night sleep.
+    /// </summary>
+    void StepTownBedHealing(World world)
+    {
+        if (world.Tick % 150 != 0 || _residents.Count == 0) return;
+
+        var table = world.Characters;
+
+        // One-time post-load scan: re-adopt injured sleepers (and any robot in a repair bed, since robots never sleep normally) into _bedHealing
+        // without ever waking healthy organic residents sleeping at night.
+        if (_bedHealingReloadPending)
+        {
+            _bedHealingReloadPending = false;
+            foreach (var (id, _) in _residents)
+            {
+                if (_bedHealing.ContainsKey(id)) continue;
+                var c = world.LastingIds.Find(new LastingId(id));
+                if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) continue;
+                if (table.Cold(slot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, InSomething: HeldState.Bed } cold) continue;
+                if (table.Next[slot].Task != (byte)CharacterTask.Sleep) continue;
+                if (IsRobot(cold) || StillNeedsBedHeal(cold))
+                    _bedHealing[id] = cold.InWhat ?? "";
+            }
+        }
+
+        // 1. Check active bed-healers: drop interrupted ones first, and wake sleepers once fully healed.
+        foreach (ulong id in _bedHealing.Keys.ToList())
+        {
+            var c = world.LastingIds.Find(new LastingId(id));
+            if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive
+                || table.Cold(slot) is not { IsPlayer: true, Medical.Dead: false } cold)
+            {
+                _bedHealing.Remove(id);
+                continue;
+            }
+            byte task = table.Next[slot].Task;
+            bool inOrHeadingToBed = cold.InSomething == HeldState.Bed || task == (byte)CharacterTask.Sleep;
+            if (!inOrHeadingToBed)
+            {
+                // Interrupted or no longer sleeping/walking to bed: release tracking without touching their current orders.
+                if (!PlayerOrders.Holds(world, slot)) _bedHealing.Remove(id);
+                continue;
+            }
+            if (!StillNeedsBedHeal(cold))
+            {
+                WakeFromHealingBed(world, c, slot, cold);
+                _bedHealing.Remove(id);
+            }
+        }
+
+        // 2. Send injured in-town townspeople to an appropriate free town bed (regular bed for organics, powered repair bed for IsRobot).
+        var claimedBeds = new HashSet<string>(_bedHealing.Values, StringComparer.Ordinal);
+        foreach (var (id, r) in _residents)
+        {
+            if (_bedHealing.ContainsKey(id)) continue;
+            if (FindTown(world, r.Town) is not { } town) continue;
+            if (_mustered.ContainsKey(r.Town)) continue;
+
+            var c = world.LastingIds.Find(new LastingId(id));
+            if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) continue;
+            if (table.Cold(slot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, InCombat: false, IsImprisoned: false, CarriedBy.IsNone: true, Carrying.IsNone: true } cold) continue;
+            if (!InTown(table.Next[slot].Position, town)) continue;
+            if (_treating.ContainsKey(id) || _kitTrips.ContainsKey(id) || _hunts.ContainsKey(c) || _traderTrips.ContainsKey(id)) continue;
+            if (_caravanGuards.ContainsKey(id) && _traderTrips.Values.Any(t => t.Town == r.Town && t.Stage == TraderStage.Loading)) continue;
+            if (table.Next[slot].Task == (byte)CharacterTask.Sleep || cold.InSomething == HeldState.Bed || PlayerOrders.Holds(world, slot)) continue;
+
+            bool robot = IsRobot(cold);
+            if (!WantsBedHeal(world, cold, robot)) continue;
+
+            var bed = FindFreeHealingBed(world, town, r, robot, claimedBeds);
+            if (bed is null) continue;
+
+            var res = world.GiveOrder(c, TaskType.UseBed, site: bed.Id);
+            if (res.Verdict == OrderVerdict.Run)
+            {
+                claimedBeds.Add(bed.Id);
+                _bedHealing[id] = bed.Id;
+                Log($"{town.Name}: {r.Name} heading to {(robot ? "repair bed" : "bed")} {bed.Id} to heal");
+            }
+        }
+    }
+
+    static void WakeFromHealingBed(World world, CharacterId c, int slot, CharacterCold cold)
+    {
+        cold.OrderQueue.Clear();
+        if (cold.InSomething == HeldState.Bed) world.Fixtures.GetOutOfBed(world, c);
+        if (world.Characters.Next[slot].Task == (byte)CharacterTask.Sleep)
+            TaskStart.End(world, slot, TaskEnd.Done);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="cold"/> is injured enough to seek a bed to heal: organic characters must be bandaged first and have at least one
+    /// intact non-robotic part at or below 90% effective health; robotic (<c>IsRobot</c>) characters need a powered Skeleton Repair Bed when any
+    /// intact robotic part has wear above 2 or effective health at or below 90%.
+    /// </summary>
+    static bool WantsBedHeal(World world, CharacterCold cold, bool robot)
+    {
+        if (cold.Race is not { } race || cold.Medical is not { Dead: false } med) return false;
+        if (!robot)
+        {
+            if (FirstAidSystem.OrganicAidNeed(world, cold) > 0) return false;
+            foreach (var p in med.Parts)
+            {
+                if (p.IsRobotic(race) || p.Limb is LimbState.Stump or LimbState.Crushed || p.MaxHp <= 0.5f) continue;
+                float eff = p.Flesh - p.Stun;
+                if (eff < p.MaxHp - 0.5f && 100f / p.MaxHp * eff <= 90f) return true;
+            }
+            return false;
+        }
+        foreach (var p in med.Parts)
+        {
+            if (!p.IsRobotic(race) || p.Limb is LimbState.Stump or LimbState.Crushed || p.MaxHp <= 0.5f) continue;
+            if (p.Wear > 2f) return true;
+            float eff = p.Flesh - p.Stun;
+            if (eff < p.MaxHp - 0.5f && 100f / p.MaxHp * eff <= 90f) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="cold"/> still has remaining injury or wear to heal in bed (hysteresis: once in bed, heal all the way within 0.5 HP
+    /// and 0.5 wear of full before getting up).
+    /// </summary>
+    static bool StillNeedsBedHeal(CharacterCold cold)
+    {
+        if (cold.Race is not { } race || cold.Medical is not { Dead: false } med) return false;
+        bool robot = IsRobot(cold);
+        foreach (var p in med.Parts)
+        {
+            if (p.Limb is LimbState.Stump or LimbState.Crushed || p.MaxHp <= 0.5f) continue;
+            if (robot)
+            {
+                if (!p.IsRobotic(race)) continue;
+                if (p.Wear > 0.5f || (p.MaxHp - (p.Flesh - p.Stun)) > 0.5f) return true;
+            }
+            else
+            {
+                if (p.IsRobotic(race)) continue;
+                if ((p.MaxHp - (p.Flesh - p.Stun)) > 0.5f) return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Finds a free, eligible bed in <paramref name="town"/> for <paramref name="r"/>:
+    /// <list type="bullet">
+    /// <item>For <c>IsRobot</c> characters: a free, powered Skeleton Repair Bed (<see cref="TownBuildings.SkeletonBedFunction"/>) inside a Resident
+    /// or Guard building, or outdoors in town (never in a Guest inn or unmarked private player house).</item>
+    /// <item>For organic characters: a free regular bed inside their home first, else any Resident or Guard building in town (never a Skeleton
+    /// Repair Bed, Guest inn, or unmarked private player house).</item>
+    /// </list>
+    /// </summary>
+    Fixture? FindFreeHealingBed(World world, PlayerTown town, Resident r, bool robot, HashSet<string> claimedBeds)
+    {
+        Fixture? fallback = null;
+        string? fallbackId = null;
+        Fixture? preferred = null;
+        string? preferredId = null;
+
+        foreach (var site in world.Buildings.All)
+        {
+            if (!site.Complete || site.Destroyed || site.Ruined || site.Owner != world.Player.Faction) continue;
+            if (TownOf(world, site) != town.Number) continue;
+            if (world.Fixtures.Find(site.Id + "@bed0") is not { Kind: FixtureKind.Bed, Occupant.IsNone: true } bed) continue;
+            if (claimedBeds.Contains(bed.Id)) continue;
+
+            bool isRepairBed = bed.Bed.Function == TownBuildings.SkeletonBedFunction;
+            if (isRepairBed != robot) continue;
+
+            if (isRepairBed && world.Machines.Find(bed.Building) is not { Data.IsConsumer: false } and not { HasPower: true })
+                continue;
+
+            bool isPreferred = false;
+            if (string.IsNullOrEmpty(site.Parent))
+            {
+                // Outdoor beds: allow Skeleton Repair Beds placed outdoors in town; regular beds must be in Resident/Guard buildings.
+                if (!robot) continue;
+            }
+            else
+            {
+                var rule = _rules.GetValueOrDefault(site.Parent);
+                if ((rule & (BuildingRule.Residents | BuildingRule.Guards)) == 0) continue;
+                if (site.Parent == r.Home) isPreferred = true;
+            }
+
+            if (isPreferred)
+            {
+                if (preferred is null || string.CompareOrdinal(bed.Id, preferredId) < 0)
+                {
+                    preferred = bed;
+                    preferredId = bed.Id;
+                }
+            }
+            else if (fallback is null || string.CompareOrdinal(bed.Id, fallbackId) < 0)
+            {
+                fallback = bed;
+                fallbackId = bed.Id;
+            }
+        }
+
+        return preferred ?? fallback;
     }
 
     /// <summary>

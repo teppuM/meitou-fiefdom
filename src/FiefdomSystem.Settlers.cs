@@ -634,6 +634,7 @@ public sealed partial class FiefdomSystem
         StepMerchants(world);
         StepRunners(world);
         StepMedics(world);
+        StepTownBedHealing(world);
         StepGuardPatrols(world);
         StepGuardArmory(world);
         StepJobUniforms(world);
@@ -969,6 +970,7 @@ public sealed partial class FiefdomSystem
             StopWalk(world, slot);
             if (!_population!.JoinPlayerSquad(world, id, homeSquad.Id)) continue;
             GiveOwnName(world, id, cold);
+            CapSettlerCombatStats(world, id, cold);
 
             home.Members++;
             if (!robot) home.BedUsers++;
@@ -1002,6 +1004,51 @@ public sealed partial class FiefdomSystem
 
         ulong roll = Rng.Hash(world.Seed, world.LastingIds.GetOrGive(id).Value, RollPurpose, 0x4A3E);
         if (source.RandomName(cold.Appearance?.Female ?? false, roll) is { Length: > 0 } name) cold.Name = name;
+    }
+
+    static readonly Meitou.Data.Gameplay.Bodies.StatsEnumerated[] SettlerCombatStats =
+    [
+        Meitou.Data.Gameplay.Bodies.StatsEnumerated.Strength,
+        Meitou.Data.Gameplay.Bodies.StatsEnumerated.Dexterity,
+        Meitou.Data.Gameplay.Bodies.StatsEnumerated.Toughness,
+        Meitou.Data.Gameplay.Bodies.StatsEnumerated.Perception,
+        Meitou.Data.Gameplay.Bodies.StatsEnumerated.MeleeAttack,
+        Meitou.Data.Gameplay.Bodies.StatsEnumerated.MeleeDefence,
+        Meitou.Data.Gameplay.Bodies.StatsEnumerated.Dodge,
+        Meitou.Data.Gameplay.Bodies.StatsEnumerated.MartialArts,
+        Meitou.Data.Gameplay.Bodies.StatsEnumerated.Katanas,
+        Meitou.Data.Gameplay.Bodies.StatsEnumerated.Sabres,
+        Meitou.Data.Gameplay.Bodies.StatsEnumerated.Hackers,
+        Meitou.Data.Gameplay.Bodies.StatsEnumerated.HeavyWeapons,
+        Meitou.Data.Gameplay.Bodies.StatsEnumerated.Blunt,
+        Meitou.Data.Gameplay.Bodies.StatsEnumerated.Polearms,
+        Meitou.Data.Gameplay.Bodies.StatsEnumerated.Crossbows,
+        Meitou.Data.Gameplay.Bodies.StatsEnumerated.FriendlyFire,
+        Meitou.Data.Gameplay.Bodies.StatsEnumerated.Turrets,
+    ];
+
+    /// <summary>
+    /// Trims a newly arriving wandering settler's combat stats down to <see cref="FiefdomSettings.SettlerCombatStatCap"/> (with a small deterministic
+    /// spread of 0 to 4 points below the cap) when the cap is enabled. Leaves stats at or below the cap and all civilian work skills untouched.
+    /// </summary>
+    static void CapSettlerCombatStats(World world, CharacterId id, CharacterCold cold)
+    {
+        int cap = FiefdomSettings.Current.SettlerCombatStatCap;
+        if (cap <= 0 || cold.Stats is not { } stats) return;
+
+        ulong lid = world.LastingIds.GetOrGive(id).Value;
+        int maxSpread = Math.Min(4, Math.Max(0, cap - 1));
+        int trimmed = 0;
+        foreach (var stat in SettlerCombatStats)
+        {
+            if (stats.Stored(stat) <= cap) continue;
+            ulong roll = Rng.Hash(world.Seed, lid, RollPurpose, 0x57A7u + (ulong)stat);
+            int spread = maxSpread > 0 ? Rng.Int(roll, maxSpread + 1) : 0;
+            stats[stat] = cap - spread;
+            trimmed++;
+        }
+        if (trimmed > 0)
+            Log($"settler {cold.Name}: trimmed {trimmed} combat stat(s) to cap {cap}");
     }
 
     /// <summary>

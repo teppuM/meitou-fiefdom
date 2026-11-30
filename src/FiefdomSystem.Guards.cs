@@ -500,7 +500,9 @@ public sealed partial class FiefdomSystem
                     foreach (var site in world.Buildings.All)
                     {
                         if (site.Parent != house.Site.Id || !site.Complete || site.Destroyed) continue;
-                        if (world.Fixtures.Find(site.Id + "@bed0") is { Kind: FixtureKind.Bed, Occupant.IsNone: true } bed) freeBeds.Add(bed);
+                        if (world.Fixtures.Find(site.Id + "@bed0") is { Kind: FixtureKind.Bed, Occupant.IsNone: true } bed
+                            && bed.Bed.Function != Meitou.Data.World.TownBuildings.SkeletonBedFunction
+                            && !_bedHealing.ContainsValue(bed.Id)) freeBeds.Add(bed);
                     }
                     freeBeds.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Id, b.Id));
                 }
@@ -514,7 +516,7 @@ public sealed partial class FiefdomSystem
                     if (!table.TryResolveNext(m, out int slot) || !table.Next[slot].Alive) continue;
                     if (table.Cold(slot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, LastingId.IsNone: false } cold) continue;
                     ulong id = cold.LastingId.Value;
-                    if (cold.InCombat || _treating.ContainsKey(id) || _kitTrips.ContainsKey(id) || _hunts.ContainsKey(m)) continue;
+                    if (cold.InCombat || _treating.ContainsKey(id) || _kitTrips.ContainsKey(id) || _bedHealing.ContainsKey(id) || _hunts.ContainsKey(m)) continue;
                     if (_pay.TryGetValue(id, out var pay) && pay.Unpaid > 0) continue;
 
                     bool onShift = hours switch

@@ -92,6 +92,12 @@ public sealed class FiefdomSettings
     public int BeastTrainingCap { get; set; } = 25;
 
     /// <summary>
+    /// Maximum combat stat level for newly arriving wandering settlers (0 turns the cap off; does not affect your own squad members settled in town).
+    /// </summary>
+    [Setting("Settler combat stat cap (0 to turn off)", Hint = "Trims newly arriving wandering settlers' combat stats down to this cap (with a small random spread below it) so elite patrols do not overshadow your squad. 0 turns the cap off.", Min = 0, Max = 100, Step = 5)]
+    public int SettlerCombatStatCap { get; set; } = 20;
+
+    /// <summary>
     /// Whether to hide unselected Fiefdom town residents, guards, merchants, animals, and town slaves' blue dots on the world map (requires MeitouClient 0.24.4+).
     /// </summary>
     [Setting("Hide town residents on the world map", Hint = "Hides Fiefdom residents, guards, merchants, town animals, and town slaves on the world map (selected characters still show). Requires MeitouClient 0.24.4 or newer.")]

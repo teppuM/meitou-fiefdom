@@ -481,6 +481,8 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _slaveUnwatchedSince.Clear();
         _traderCooldown.Clear();
         _caravanReturnWalk.Clear();
+        _bedHealing.Clear();
+        _bedHealingReloadPending = true;
         _hireTalkId = 0;
         _reattach = true;
         ReattachLent(world);
@@ -734,6 +736,8 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _traderTrips.Clear();
         _traderCooldown.Clear();
         _caravanReturnWalk.Clear();
+        _bedHealing.Clear();
+        _bedHealingReloadPending = true;
         _directTakingsToday.Clear();
         _traderProfitToday.Clear();
         _yesterdayTakings.Clear();

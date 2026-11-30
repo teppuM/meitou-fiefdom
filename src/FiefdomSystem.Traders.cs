@@ -652,6 +652,7 @@ public sealed partial class FiefdomSystem
             if (on)
             {
                 var pos = table.Next[slot].Position;
+                if (_bedHealing.ContainsKey(id) && InTown(pos, town)) continue;
                 if (!_traderTrips.TryGetValue(id, out var trip))
                 {
                     if (!InTown(pos, town))
@@ -789,6 +790,13 @@ public sealed partial class FiefdomSystem
             if (cold.Medical is { Dead: true }) continue;
 
             var pos = table.Next[slot].Position;
+
+            // Leave a wounded caravan guard resting in a town bed until StepTownBedHealing wakes them.
+            if (_bedHealing.ContainsKey(id) && InTown(pos, town))
+            {
+                ClearCaravanBodyguardJob(world, id);
+                continue;
+            }
 
             // If this guard is carrying a rescued trader or fellow caravan guard, bring them home day or night and set them down inside town.
             if (!cold.Carrying.IsNone && table.TryResolveNext(cold.Carrying, out int carriedSlot)
