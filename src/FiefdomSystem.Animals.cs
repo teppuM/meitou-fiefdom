@@ -571,7 +571,53 @@ public sealed partial class FiefdomSystem
         }
     }
 
-    /// <summary>Loads surplus town-stock goods into backpacks of assigned Pack animals accompanying a trader.</summary>
+    /// <summary>
+    /// Counts player-packed trade goods in a pack animal's worn backpack matching <paramref name="allowed"/> (excluding weapons/armour, worth at
+    /// least <see cref="TraderMinUnitValue"/>, keeping up to 2 food items for the animal's road rations).
+    /// </summary>
+    int CountPackAnimalTradeGoods(Inventory inv, Goods allowed)
+    {
+        Goods bagAllowed = allowed & ~(Goods.Weapons | Goods.Armour);
+        if (bagAllowed == Goods.None || inv.Backpack?.Contents is not { } bag) return 0;
+        int keepFood = 2;
+        int units = 0;
+        foreach (var item in bag.Items)
+        {
+            if (PriceOf(item) < TraderMinUnitValue) continue;
+            if ((KindOf(item) & bagAllowed) == 0) continue;
+            int qty = item.Quantity;
+            if (KindOf(item) == Goods.Food && keepFood > 0)
+            {
+                int save = Math.Min(keepFood, qty);
+                keepFood -= save;
+                qty -= save;
+            }
+            units += qty;
+        }
+        return units;
+    }
+
+    /// <summary>
+    /// Counts player-packed trade goods currently carried by alive, in-town Pack animals of <paramref name="town"/>.
+    /// </summary>
+    int CountInTownPackAnimalCargo(World world, PlayerTown town, TownState state)
+    {
+        int total = 0;
+        var table = world.Characters;
+        foreach (var (aid, rec) in _animals)
+        {
+            if (rec.Town != state.Key || rec.Role != AnimalRole.Pack) continue;
+            var ac = world.LastingIds.Find(new LastingId(aid));
+            if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive) continue;
+            if (!InTown(table.Next[aslot].Position, town)) continue;
+            if (table.Cold(aslot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, IsImprisoned: false, Inventory: { } inv } acold) continue;
+            if (!HasBackpack(acold)) continue;
+            total += CountPackAnimalTradeGoods(inv, state.TraderGoods);
+        }
+        return total;
+    }
+
+    /// <summary>Loads surplus town-stock goods into backpacks of assigned Pack animals that are currently inside town.</summary>
     void LoadPackAnimalsForTrader(World world, PlayerTown town, TownState state, TraderTrip trip)
     {
         var table = world.Characters;
@@ -580,10 +626,32 @@ public sealed partial class FiefdomSystem
             if (rec.Town != state.Key || rec.Role != AnimalRole.Pack) continue;
             var ac = world.LastingIds.Find(new LastingId(aid));
             if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive) continue;
-            if (table.Cold(aslot) is not { IsPlayer: true, Medical.Dead: false, Inventory: { } inv } acold) continue;
-            if (!HasBackpack(acold)) continue;
+            if (!InTown(table.Next[aslot].Position, town)) continue;
+            if (table.Cold(aslot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, InCombat: false, IsImprisoned: false, Inventory: { } inv } acold) continue;
+            if (!acold.CarriedBy.IsNone || !HasBackpack(acold)) continue;
 
             var manifest = _packManifests.TryGetValue(aid, out var m) ? m : _packManifests[aid] = [];
+            // Prune stale manifest entries if the player unloaded the animal at home between trips.
+            if (manifest.Count > 0)
+            {
+                var present = new Dictionary<string, int>(StringComparer.Ordinal);
+                foreach (var it in inv.Items)
+                    if (it.Section == "main" && it.Quantity > 0) present[it.Record] = present.GetValueOrDefault(it.Record) + it.Quantity;
+                if (inv.Backpack?.Contents is { } pbag)
+                    foreach (var it in pbag.Items)
+                        if (it.Quantity > 0) present[it.Record] = present.GetValueOrDefault(it.Record) + it.Quantity;
+                var kept = new List<string>(manifest.Count);
+                foreach (string r in manifest)
+                {
+                    if (present.TryGetValue(r, out int rem) && rem > 0)
+                    {
+                        kept.Add(r);
+                        present[r] = rem - 1;
+                    }
+                }
+                manifest.Clear();
+                manifest.AddRange(kept);
+            }
             int loaded = manifest.Count;
             while (loaded < 40 && FindSurplusForTrader(world, town, state, state.TraderGoods) is { } next)
             {
@@ -601,30 +669,187 @@ public sealed partial class FiefdomSystem
         }
     }
 
-    /// <summary>Sells cargo carried by Pack animals accompanying a trader arriving at destination, returning proceeds and units sold.</summary>
-    (long Proceeds, int Units) SellPackAnimalCargo(World world, string townKey, float bonusFactor, Meitou.Simulation.Trading.Market? market = null, Meitou.Simulation.Trading.Trader? shopTerms = null)
+    /// <summary>
+    /// Estimates the sell value of nearby (within 650u) Pack animals' manifest and player-packed backpack goods at a destination shop.
+    /// </summary>
+    long EstimatePackAnimalCargoValueAtShop(World world, Meitou.Simulation.Trading.Market market, Meitou.Simulation.Trading.Trader terms, TownState state, Vector3 traderPos, int playerFaction)
     {
-        long proceeds = 0;
-        int soldUnits = 0;
+        const float NearbySq = 650f * 650f;
+        long total = 0;
         var table = world.Characters;
+        Goods bagAllowed = state.TraderGoods & ~(Goods.Weapons | Goods.Armour);
         foreach (var (aid, rec) in _animals)
         {
-            if (rec.Town != townKey || rec.Role != AnimalRole.Pack) continue;
-            if (!_packManifests.TryGetValue(aid, out var manifest) || manifest.Count == 0) continue;
+            if (rec.Town != state.Key || rec.Role != AnimalRole.Pack) continue;
             var ac = world.LastingIds.Find(new LastingId(aid));
-            if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || table.Cold(aslot)?.Inventory is not { } inv)
+            if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive) continue;
+            var apos = table.Next[aslot].Position;
+            if (Vector2.DistanceSquared(new(apos.X, apos.Z), new(traderPos.X, traderPos.Z)) > NearbySq) continue;
+            if (table.Cold(aslot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, IsImprisoned: false, Inventory: { } inv }) continue;
+
+            var manifestCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            if (_packManifests.TryGetValue(aid, out var pm))
+                foreach (string r in pm) manifestCounts[r] = manifestCounts.GetValueOrDefault(r) + 1;
+
+            void ScoreBox(Inventory box, bool mainOnly, bool checkExtra)
             {
-                manifest.Clear();
-                continue;
+                int keepFood = 2;
+                foreach (var item in box.Items)
+                {
+                    if (mainOnly && item.Section != "main") continue;
+                    int qty = 0;
+                    if (manifestCounts.TryGetValue(item.Record, out int need) && need > 0)
+                    {
+                        int mQty = Math.Min(need, item.Quantity);
+                        manifestCounts[item.Record] = need - mQty;
+                        qty += mQty;
+                    }
+                    int rem = item.Quantity - qty;
+                    if (rem > 0 && checkExtra && bagAllowed != Goods.None && PriceOf(item) >= TraderMinUnitValue && (KindOf(item) & bagAllowed) != 0)
+                    {
+                        int extra = rem;
+                        if (KindOf(item) == Goods.Food && keepFood > 0)
+                        {
+                            int save = Math.Min(keepFood, extra);
+                            keepFood -= save;
+                            extra -= save;
+                        }
+                        qty += extra;
+                    }
+                    if (qty <= 0) continue;
+                    long marketStack = market.StackPrice(item, sell: true, terms, playerFaction);
+                    long scaled = (long)Math.Round(PriceOf(item) * qty * ShopPriceMultiplier(market, terms, item));
+                    total += Math.Max(marketStack, scaled);
+                }
             }
+
+            if (inv.Backpack?.Contents is { } bag) ScoreBox(bag, mainOnly: false, checkExtra: true);
+            ScoreBox(inv, mainOnly: true, checkExtra: false);
+        }
+        return total;
+    }
+
+    /// <summary>
+    /// Finds the nearest conscious, non-fighting, nearby (within <paramref name="maxRange"/>) Pack animal of <paramref name="townKey"/> that still
+    /// carries sellable manifest or player-packed backpack goods, excluding any animals already skipped in <paramref name="done"/>.
+    /// </summary>
+    (ulong Id, Vector3 Pos, string Name)? FindNearbyPackAnimalWithCargo(World world, string townKey, Vector3 fromPos, Goods traderGoods, HashSet<ulong> done, float maxRange = 650f)
+    {
+        float nearbySq = maxRange * maxRange;
+        var table = world.Characters;
+        (ulong Id, Vector3 Pos, string Name)? best = null;
+        float bestD2 = float.MaxValue;
+
+        foreach (var (aid, rec) in _animals)
+        {
+            if (rec.Town != townKey || rec.Role != AnimalRole.Pack || done.Contains(aid)) continue;
+            var ac = world.LastingIds.Find(new LastingId(aid));
+            if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive) continue;
+            var apos = table.Next[aslot].Position;
+            float d2 = Vector2.DistanceSquared(new(apos.X, apos.Z), new(fromPos.X, fromPos.Z));
+            if (d2 > nearbySq) continue;
+            if (table.Cold(aslot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, InCombat: false, IsImprisoned: false, Inventory: { } inv } acold) continue;
+            if (!acold.CarriedBy.IsNone) continue;
+
+            bool hasCargo = false;
+            if (_packManifests.TryGetValue(aid, out var pm) && pm.Count > 0)
+            {
+                var recs = new HashSet<string>(pm, StringComparer.Ordinal);
+                foreach (var it in inv.Items)
+                    if (it.Section == "main" && recs.Contains(it.Record) && it.Quantity > 0) { hasCargo = true; break; }
+                if (!hasCargo && inv.Backpack?.Contents is { } abag)
+                    foreach (var it in abag.Items)
+                        if (recs.Contains(it.Record) && it.Quantity > 0) { hasCargo = true; break; }
+                if (!hasCargo) pm.Clear();
+            }
+            if (!hasCargo && CountPackAnimalTradeGoods(inv, traderGoods) > 0)
+                hasCargo = true;
+            if (!hasCargo) continue;
+
+            if (best is null || d2 < bestD2 || (MathF.Abs(d2 - bestD2) < 1f && aid < best.Value.Id))
+            {
+                best = (aid, apos, rec.Name);
+                bestD2 = d2;
+            }
+        }
+        return best;
+    }
+
+    /// <summary>
+    /// Transfers sellable manifest and player-packed backpack goods from pack animal <paramref name="animalId"/> into the trader's own inventory
+    /// (up to <paramref name="maxUnits"/> units) so the trader relays them to the shopkeeper rather than the animal selling directly.
+    /// Returns the number of units moved into the trader's inventory.
+    /// </summary>
+    int PullCargoFromPackAnimal(World world, ulong animalId, Inventory traderInv, TraderTrip trip, Goods traderGoods, int maxUnits)
+    {
+        var table = world.Characters;
+        var ac = world.LastingIds.Find(new LastingId(animalId));
+        if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive) return 0;
+        if (table.Cold(aslot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, InCombat: false, IsImprisoned: false, Inventory: { } ainv } acold) return 0;
+        if (!acold.CarriedBy.IsNone) return 0;
+
+        int movedTotal = 0;
+
+        // 1. Move town-stock manifest items first (backpack then main).
+        if (_packManifests.TryGetValue(animalId, out var manifest) && manifest.Count > 0)
+        {
             var wanted = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (string r in manifest) wanted[r] = wanted.GetValueOrDefault(r) + 1;
-            SellFromInventory(inv, mainOnly: true, wanted, bonusFactor, ref proceeds, ref soldUnits, market, shopTerms);
-            if (inv.Backpack?.Contents is { } bag)
-                SellFromInventory(bag, mainOnly: false, wanted, bonusFactor, ref proceeds, ref soldUnits, market, shopTerms);
+
+            void PullManifestFrom(Inventory src, bool mainOnly)
+            {
+                for (int i = src.Items.Count - 1; i >= 0 && movedTotal < maxUnits; i--)
+                {
+                    var item = src.Items[i];
+                    if (mainOnly && item.Section != "main") continue;
+                    if (!wanted.TryGetValue(item.Record, out int need) || need <= 0) continue;
+                    int want = Math.Min(need, maxUnits - movedTotal);
+                    int moved = ItemMoves.Move(src, item, want, traderInv, null);
+                    if (moved <= 0) continue;
+                    movedTotal += moved;
+                    trip.CargoUnits += moved;
+                    wanted[item.Record] = need - moved;
+                    for (int k = 0; k < moved; k++) trip.Manifest.Add(item.Record);
+                }
+            }
+
+            if (ainv.Backpack?.Contents is { } bag) PullManifestFrom(bag, mainOnly: false);
+            PullManifestFrom(ainv, mainOnly: true);
+
+            // Rebuild remaining manifest entries from leftover wanted counts.
             manifest.Clear();
+            foreach (var (rec, rem) in wanted)
+                for (int k = 0; k < rem; k++) manifest.Add(rec);
         }
-        return (proceeds, soldUnits);
+
+        // 2. Move extra player-packed trade goods from the animal's backpack (excluding weapons/armour, keeping 2 food for road rations).
+        Goods bagAllowed = traderGoods & ~(Goods.Weapons | Goods.Armour);
+        if (movedTotal < maxUnits && bagAllowed != Goods.None && ainv.Backpack?.Contents is { } extraBag)
+        {
+            int keepFood = 2;
+            for (int i = extraBag.Items.Count - 1; i >= 0 && movedTotal < maxUnits; i--)
+            {
+                var item = extraBag.Items[i];
+                if (PriceOf(item) < TraderMinUnitValue) continue;
+                if ((KindOf(item) & bagAllowed) == 0) continue;
+                int avail = item.Quantity;
+                if (KindOf(item) == Goods.Food && keepFood > 0)
+                {
+                    int save = Math.Min(keepFood, avail);
+                    keepFood -= save;
+                    avail -= save;
+                }
+                if (avail <= 0) continue;
+                int want = Math.Min(avail, maxUnits - movedTotal);
+                int moved = ItemMoves.Move(extraBag, item, want, traderInv, null);
+                if (moved <= 0) continue;
+                movedTotal += moved;
+                trip.CargoUnits += moved;
+                for (int k = 0; k < moved; k++) trip.Manifest.Add(item.Record);
+            }
+        }
+
+        return movedTotal;
     }
 
     void SellFromInventory(Inventory target, bool mainOnly, Dictionary<string, int> wanted, float bonusFactor, ref long proceeds, ref int soldUnits, Meitou.Simulation.Trading.Market? market = null, Meitou.Simulation.Trading.Trader? shopTerms = null)
@@ -683,6 +908,7 @@ public sealed partial class FiefdomSystem
                 var wantTask = rec.Role == AnimalRole.CaravanGuard ? TaskType.Bodyguard : TaskType.StayCloseToTarget;
                 if (!trader.IsNone)
                 {
+                    _caravanReturnWalk.Remove(id);
                     if (!cold.Jobs.Any(j => j.Type == wantTask && j.Character == trader))
                     {
                         cold.Jobs.Clear();
@@ -693,9 +919,15 @@ public sealed partial class FiefdomSystem
                         DecisionSystem.Request(cold);
                     }
                 }
-                else if (cold.Jobs.Count > 0)
+                else
                 {
-                    ClearAnimalJobs(world, slot, cold);
+                    if (cold.Jobs.Count > 0)
+                        ClearAnimalJobs(world, slot, cold);
+                    var apos = table.Next[slot].Position;
+                    if (FindTown(world, rec.Town) is { } animalTown && !InTown(apos, animalTown))
+                        OrderStrandedCaravanMemberHome(world, animalTown, id, c, slot, cold, apos);
+                    else
+                        _caravanReturnWalk.Remove(id);
                 }
             }
             else if (rec.Role == AnimalRole.ModJob)
@@ -739,14 +971,17 @@ public sealed partial class FiefdomSystem
 
     CharacterId FindActiveTraderInTown(World world, string townKey)
     {
+        CharacterId returningFallback = CharacterId.None;
         foreach (var (tid, trip) in _traderTrips)
         {
             if (trip.Town != townKey) continue;
             var tc = world.LastingIds.Find(new LastingId(tid));
-            if (!tc.IsNone && world.Characters.TryResolveNext(tc, out int ts) && world.Characters.Next[ts].Alive)
-                return tc;
+            if (tc.IsNone || !world.Characters.TryResolveNext(tc, out int ts) || !world.Characters.Next[ts].Alive
+                || world.Characters.Cold(ts) is not { Medical.Dead: false }) continue;
+            if (trip.Stage != TraderStage.Returning) return tc;
+            if (returningFallback.IsNone) returningFallback = tc;
         }
-        return CharacterId.None;
+        return returningFallback;
     }
 
     void StepHandlers(World world)
