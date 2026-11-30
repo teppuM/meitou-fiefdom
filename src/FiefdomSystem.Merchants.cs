@@ -342,8 +342,23 @@ public sealed partial class FiefdomSystem : IChooserOwner
     }
 
     /// <summary>
+    /// Soft specialization tier for a shop counter based on how many goods categories it sells:
+    /// 1 kind = Specialty (0.75x restock interval, 1.35x stock value budget, 1.25 visitor draw);
+    /// 2-3 kinds = Mixed (1.0x baseline);
+    /// 4+ kinds = Overstretched (2.0x restock interval, 0.55x stock value budget, 0.5 visitor draw).
+    /// </summary>
+    public static (string Label, double IntervalMult, double StockMult, double DrawWeight) ShopTierOf(Goods sells)
+    {
+        int kinds = System.Numerics.BitOperations.PopCount((uint)sells);
+        if (kinds == 0) return ("None", 2.0, 0.0, 0.0);
+        if (kinds == 1) return ("Specialty", 0.75, 1.35, 1.25);
+        if (kinds <= 3) return ("Mixed", 1.0, 1.0, 1.0);
+        return ("Overstretched", 2.0, 0.55, 0.5);
+    }
+
+    /// <summary>
     /// Slowly trickles outside goods from <see cref="ShopCatalog"/> into each staffed merchant's faction shop every <c>ShopTrickleHours</c> game
-    /// hours, scaling up with the merchant's purse and never wiping existing stock.
+    /// hours (scaled by the counter's specialization tier), scaling up with the merchant's purse and never wiping existing stock.
     /// </summary>
     void StepTrickle(World world)
     {
@@ -355,24 +370,28 @@ public sealed partial class FiefdomSystem : IChooserOwner
             if (ShopSquadOf(world, holder.Site) is not { Shop: { } shop } squad) continue;
             if (LivingIn(world, squad) == 0) continue;
 
+            var sells = SellsAt(holder.Site);
+            if (sells == Goods.None) continue;
+            var tier = ShopTierOf(sells);
+            double effectiveInterval = Math.Max(0.5, interval * tier.IntervalMult);
+
             var state = ShopOf(holder.Site);
             if (double.IsNaN(state.NextTrickle))
             {
-                state.NextTrickle = now + interval;
+                state.NextTrickle = now + effectiveInterval;
                 continue;
             }
             if (now < state.NextTrickle) continue;
 
-            state.NextTrickle = now + interval;
-            var sells = SellsAt(holder.Site);
-            if (sells == Goods.None) continue;
+            state.NextTrickle = now + effectiveInterval;
 
-            long targetValue = BaseStockTarget + Math.Min(MaxPurseStockBonus, Math.Max(0, squad.Money) * 2);
+            long baseTarget = BaseStockTarget + Math.Min(MaxPurseStockBonus, Math.Max(0, squad.Money) * 2);
+            long targetValue = (long)Math.Round(baseTarget * tier.StockMult);
             long currentValue = StockValueOf(shop.Stock);
             if (currentValue >= targetValue) continue;
 
-            long budget = Math.Clamp((targetValue - currentValue) / 5, 350, 3000);
-            long maxItemValue = Math.Max(1200, 1200 + Math.Max(0, squad.Money));
+            long budget = Math.Clamp((targetValue - currentValue) / 5, 350, 3500);
+            long maxItemValue = (long)Math.Round(Math.Max(1200, 1200 + Math.Max(0, squad.Money)) * tier.StockMult);
             long addedValue = 0;
             int addedCount = 0;
 
@@ -393,7 +412,7 @@ public sealed partial class FiefdomSystem : IChooserOwner
 
             if (addedCount > 0)
             {
-                Log($"shop {holder.Site}: trickled in {addedCount} outside item(s) (~{addedValue} cats; stock now {shop.Stock.Items.Count} stack(s), ~{currentValue + addedValue}/{targetValue} cats)");
+                Log($"shop {holder.Site} ({tier.Label}): trickled in {addedCount} outside item(s) (~{addedValue} cats; stock now {shop.Stock.Items.Count} stack(s), ~{currentValue + addedValue}/{targetValue} cats)");
                 _dirty = true;
             }
         }
@@ -426,7 +445,7 @@ public sealed partial class FiefdomSystem : IChooserOwner
     /// <summary>
     /// How many food items the town keeps back in town stock for meals: the setting per resident.
     /// </summary>
-    int FoodReserve(string key) => FiefdomSettings.Current.FoodKeptPerResident * ResidentsOf(key);
+    int FoodReserve(World world, string key) => FiefdomSettings.Current.FoodKeptPerResident * ResidentsOf(key) + AnimalFoodReserve(world, key);
 
     /// <summary>
     /// How many times over town stock keeps what fills each machine's inputs: once for the fill an operator is carrying, once for the next.
@@ -490,7 +509,7 @@ public sealed partial class FiefdomSystem : IChooserOwner
                         needs[record] = needs.GetValueOrDefault(record) + count;
             }
         }
-        return new(boxes.Select(b => b.Stock), FoodReserve(key), KitReserve(key), needs);
+        return new(boxes.Select(b => b.Stock), FoodReserve(world, key), KitReserve(key), needs);
     }
 
     /// <summary>
@@ -559,6 +578,7 @@ public sealed partial class FiefdomSystem : IChooserOwner
         chooser.Jobs((TaskType)TraderRow, new TraderJob(this));
         chooser.Jobs((TaskType)JailorRow, new JailorJob(this));
         chooser.Jobs((TaskType)SlaveCageRow, new SlaveCageJob(this));
+        chooser.Jobs((TaskType)BeastHandlerRow, new HandlerJob(this));
         chooser.Jobs((TaskType)StandPostRow, new StandPostJob(this));
         foreach (var kind in FiefdomApi.JobKinds)
             if (kind.JobSource is { } source) chooser.Jobs(kind.Task, source);

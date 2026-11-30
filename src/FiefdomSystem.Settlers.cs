@@ -264,7 +264,7 @@ public sealed partial class FiefdomSystem
                 Apply(world, surplus);
                 break;
             default:
-                if (ApplyGuard(world, command) || ApplyRunners(world, command) || ApplyJailors(world, command) || ApplyTraders(world, command) || ApplyPost(world, command) || ApplyLine(world, command)) break;
+                if (ApplyGuard(world, command) || ApplyRunners(world, command) || ApplyJailors(world, command) || ApplyTraders(world, command) || HandleAnimalCommand(world, command) || ApplyPost(world, command) || ApplyLine(world, command)) break;
                 if (TownCommandTarget(world, command) is not { } target) return;
                 ApplyToTown(world, target.Town, target.State, command, now);
                 break;
@@ -501,7 +501,11 @@ public sealed partial class FiefdomSystem
         var table = world.Characters;
         if (_player is null || _ai is null || !table.TryResolveNext(character, out int slot) || !table.Next[slot].Alive) return;
         if (table.Cold(slot) is not { IsPlayer: true, DiedTick: < 0, IsImprisoned: false } cold) return;
-        if (SquadRegistry.IsAnimal(cold)) return;
+        if (SquadRegistry.IsAnimal(cold))
+        {
+            SettleAnimal(world, town, state, character);
+            return;
+        }
         if (world.Squads.Find(cold.SquadId) is not { Independent: false, Dead: false } fromSquad || fromSquad.Faction != world.Player.Faction) return;
 
         ulong id = world.LastingIds.GetOrGive(character).Value;
@@ -1024,8 +1028,7 @@ public sealed partial class FiefdomSystem
         }
         _groups.Remove(group.Serial);
         _platoons.Remove(group.Serial);
-        if (group.Visiting) state.NextVisit = double.NaN;
-        else state.NextArrival = double.NaN;
+        if (!group.Visiting) state.NextArrival = double.NaN;
         string name = _data.Db.Find(group.Template)?.Name ?? "travellers";
         state.Tell(world.GameHours, $"{(group.Visiting ? "visitors" : "a group")} ({name}) {reason}");
         Log($"group {group.Serial} ({name}) {reason}");

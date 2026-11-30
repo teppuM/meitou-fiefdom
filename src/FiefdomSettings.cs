@@ -84,4 +84,10 @@ public sealed class FiefdomSettings
     /// </summary>
     [Setting("Hiring fee for townspeople (base cats)", Hint = "Base fee in cats to hire a townsperson directly into your squad through dialogue. Skilled townspeople ask for more above this base. 0: free.", Min = 0, Max = 25000, Step = 500)]
     public int HireBaseFee { get; set; } = 3000;
+
+    /// <summary>
+    /// Maximum skill level a Beast handler can train town animals up to (Melee Attack, Melee Defense, Toughness, Athletics, Strength). 0 turns training off.
+    /// </summary>
+    [Setting("Beast handler training cap (0 to turn off)", Hint = "Maximum skill level a town Beast handler can coach town animals up to (combat and physical skills). 0 disables beast training.", Min = 0, Max = 50, Step = 5)]
+    public int BeastTrainingCap { get; set; } = 25;
 }

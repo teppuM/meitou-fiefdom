@@ -40,7 +40,7 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// Floor on hours between visitor groups when multiple active merchants increase town draw.
     /// </summary>
-    const double MinVisitorHours = 6;
+    const double MinVisitorHours = 3;
 
     /// <summary>
     /// Active staffed merchant shops in <paramref name="town"/> whose counter is complete and open to visitors (in a public building or outdoors)
@@ -105,66 +105,164 @@ public sealed partial class FiefdomSystem
         : TownOf(world, counter) == town.Number;
 
     /// <summary>
-    /// The visitors buy at the town's merchant shops and unstaffed player counters: each member buys one item (food first) the group's purse can
-    /// pay for and the member can carry. A purchase from a merchant's shop pays the player's cut (default 15%) to the player and the rest into the
-    /// merchant's shop purse; a purchase from an unstaffed player counter pays 100% to the player.
+    /// Effective visitor draw of <paramref name="town"/>: weighted sum of stocked merchant shops (Specialty 1.25, Mixed 1.0, Overstretched 0.5),
+    /// plus 0.5 when the town has an open inn.
+    /// </summary>
+    double VisitorDrawOf(World world, PlayerTown town, out int stockedShops)
+    {
+        double draw = 0;
+        stockedShops = 0;
+        foreach (var (site, _, stock) in ActiveMerchantShops(world, town))
+        {
+            if (stock.Items.Count == 0) continue;
+            stockedShops++;
+            draw += ShopTierOf(SellsAt(site.Id)).DrawWeight;
+        }
+        if (HasOpenInn(world, town)) draw += 0.5;
+        return draw;
+    }
+
+    /// <summary>
+    /// Expected hours between visitor groups and maximum concurrent visiting groups for <paramref name="town"/>.
+    /// </summary>
+    (double EveryHours, int MaxConcurrent, int StockedShops) VisitorCadenceOf(World world, PlayerTown town)
+    {
+        double baseEvery = FiefdomSettings.Current.VisitorHours;
+        double draw = VisitorDrawOf(world, town, out int stocked);
+        double every = draw > 0 ? Math.Max(MinVisitorHours, baseEvery / (1.0 + 0.35 * draw)) : baseEvery;
+        int maxConcurrent = Math.Clamp(1 + (int)Math.Floor(draw / 2.0), 1, 4);
+        return (every, maxConcurrent, stocked);
+    }
+
+    /// <summary>
+    /// Plain summary of how often visitors arrive and how many groups can visit at once, for the Town tab.
+    /// </summary>
+    string VisitorDrawSummary(World world, PlayerTown town)
+    {
+        var (every, maxConcurrent, stocked) = VisitorCadenceOf(world, town);
+        bool inn = HasOpenInn(world, town);
+        bool playerCounter = PublicCounters(world, town).Any(c => c.Stock.Items.Count > 0);
+        if (stocked == 0 && !inn && !playerCounter)
+            return "Visitors: none yet (open a stocked public shop or inn to draw travelers).";
+        string hours = every.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
+        string groupsText = maxConcurrent == 1 ? "1 group at a time" : $"up to {maxConcurrent} groups at once";
+        var parts = new List<string>(2);
+        if (stocked > 0) parts.Add(stocked == 1 ? "1 stocked shop" : $"{stocked} stocked shops");
+        else if (playerCounter) parts.Add("player counter");
+        if (inn) parts.Add("open inn");
+        return $"Visitors: about every {hours} hours, {groupsText} ({string.Join(", ", parts)}). Specialty shops add more draw.";
+    }
+
+    /// <summary>
+    /// Visitors buy across all stocked shops in town (spreading purchases across specialty shops, mixed shops, and player counters rather than
+    /// buying only the first food item). When a wandering group arrives with a tiny purse, their shopping purse is topped up proportionally to the
+    /// town's commercial draw so visitors can afford armor, weapons, narcotics, medicine, and bar food in a thriving town.
     /// </summary>
     void VisitorsBuy(World world, PlayerTown town, TownState state, SettlerGroup group, Squad squad)
     {
-        var merchantShops = ActiveMerchantShops(world, town).ToList();
-        var counters = PublicCounters(world, town).ToList();
+        var merchantShops = ActiveMerchantShops(world, town).Where(s => s.Stock.Items.Count > 0).ToList();
+        var counters = PublicCounters(world, town).Where(c => c.Stock.Items.Count > 0).ToList();
         var table = world.Characters;
+        double draw = VisitorDrawOf(world, town, out _);
+
+        // Ensure wandering groups arriving to shop in a commercial town have enough travel coin to browse more than a single cheap snack.
+        int aliveMembers = 0;
+        foreach (var m in squad.Members)
+            if (table.TryResolveNext(m, out int s) && table.Next[s].Alive && table.Cold(s) is { Medical.Incapacitated: false }) aliveMembers++;
+        if (aliveMembers > 0 && (merchantShops.Count > 0 || counters.Count > 0))
+        {
+            long purseFloor = (long)(aliveMembers * (500 + 350 * Math.Min(draw, 8.0)));
+            if (squad.Money < purseFloor) squad.Money = purseFloor;
+        }
+
+        // Build one shopping stop per stocked counter so each visitor browses multiple distinct shops.
+        var stops = new List<(string SiteId, Inventory Stock, Squad? Merchant, double Weight)>();
+        foreach (var (site, merchant, stock) in merchantShops)
+            stops.Add((site.Id, stock, merchant, ShopTierOf(SellsAt(site.Id)).DrawWeight));
+        foreach (var (site, stock) in counters)
+            stops.Add((site.Id, stock, null, 1.0));
+        if (stops.Count == 0)
+        {
+            string emptyName = _data.Db.Find(group.Template)?.Name ?? "travellers";
+            state.Tell(world.GameHours, $"visitors ({emptyName}) found nothing they could buy");
+            return;
+        }
+
         int bought = 0;
         long spent = 0;
         long playerCutTotal = 0;
         bool touchedCounters = false;
         int cutPercent = Math.Clamp(FiefdomSettings.Current.PlayerSalesCutPercent, 0, 100);
+        int memberIdx = 0;
 
         foreach (var m in squad.Members)
         {
+            memberIdx++;
             if (!table.TryResolveNext(m, out int slot) || !table.Next[slot].Alive || table.Cold(slot) is not { Medical.Incapacitated: false, Inventory: { } inv }) continue;
 
-            var goods = new List<(Inventory Stock, ItemInstance Item, Squad? Merchant)>();
-            foreach (var (_, merchant, stock) in merchantShops)
-                foreach (var entry in stock.Items) goods.Add((stock, entry, merchant));
-            foreach (var (_, stock) in counters)
-                foreach (var entry in stock.Items) goods.Add((stock, entry, null));
+            // Each visitor browses up to 1-3 distinct shops (deterministic per visitor).
+            ulong countRoll = Rng.Hash(world.Seed, ((ulong)(uint)group.Serial << 16) | (uint)memberIdx, RollPurpose, 0x510B);
+            int wantItems = Math.Min(stops.Count, 1 + (int)(countRoll % 3));
 
-            goods.Sort(static (a, b) =>
+            // Order shops deterministically for this visitor, preferring specialty shops (higher weight) slightly.
+            var order = stops
+                .Select((st, idx) =>
+                {
+                    ulong r = Rng.Hash(world.Seed, (((ulong)(uint)group.Serial * 31 + (ulong)memberIdx) << 32) ^ Rng.StableHash(st.SiteId), RollPurpose, 0x510C);
+                    double score = Rng.Float(r) * st.Weight;
+                    return (Stop: st, Score: score, Idx: idx);
+                })
+                .OrderByDescending(x => x.Score)
+                .ThenBy(x => x.Idx)
+                .ToList();
+
+            int boughtByMember = 0;
+            foreach (var entry in order)
             {
-                int food = b.Item.IsFood.CompareTo(a.Item.IsFood);
-                return food != 0 ? food : StringComparer.Ordinal.Compare(a.Item.Record, b.Item.Record);
-            });
-            if (goods.Count == 0) break;
-            if (Affordable(goods, squad.Money, inv) is not { } choice) continue;
+                if (boughtByMember >= wantItems) break;
+                var st = entry.Stop;
+                if (st.Stock.Items.Count == 0) continue;
 
-            var item = choice.Item;
-            long price = PriceOf(item);
-            var one = item.Quantity == 1 ? item : item.WithQuantity(1);
-            if (one == item) choice.Stock.Remove(item);
-            else item.Quantity -= 1;
-            inv.AddTo(Carried, one);
-            squad.Money -= price;
+                // Collect affordable items in this shop that fit in the visitor's pack and pick one deterministically.
+                var candidates = new List<ItemInstance>();
+                foreach (var it in st.Stock.Items)
+                {
+                    if (PriceOf(it) > squad.Money) continue;
+                    var sample = it.Quantity == 1 ? it : it.WithQuantity(1);
+                    if (inv.HasRoomIn(Carried, sample)) candidates.Add(it);
+                }
+                if (candidates.Count == 0) continue;
 
-            if (choice.Merchant is { } merchantSquad)
-            {
-                long cut = price * cutPercent / 100;
-                world.Player.Money += cut;
-                merchantSquad.Money += price - cut;
-                playerCutTotal += cut;
-                RecordPlayerCut(state.Key, cut);
-                Log($"group {group.Serial}: {table.Cold(slot)!.Name} bought {one.Name} from merchant squad {merchantSquad.Id} for {price} (player cut {cut}, merchant purse {merchantSquad.Money})");
+                ulong itemRoll = Rng.Hash(world.Seed, (((ulong)(uint)group.Serial * 97 + (ulong)memberIdx) << 32) ^ Rng.StableHash(st.SiteId), RollPurpose, (ulong)boughtByMember + 0x510D);
+                var item = candidates[(int)(itemRoll % (ulong)candidates.Count)];
+                long price = PriceOf(item);
+                var one = item.Quantity == 1 ? item : item.WithQuantity(1);
+                if (one == item) st.Stock.Remove(item);
+                else item.Quantity -= 1;
+                inv.AddTo(Carried, one);
+                squad.Money -= price;
+
+                if (st.Merchant is { } merchantSquad)
+                {
+                    long cut = price * cutPercent / 100;
+                    world.Player.Money += cut;
+                    merchantSquad.Money += price - cut;
+                    playerCutTotal += cut;
+                    RecordPlayerCut(state.Key, cut);
+                    Log($"group {group.Serial}: {table.Cold(slot)!.Name} bought {one.Name} from merchant squad {merchantSquad.Id} for {price} (player cut {cut}, merchant purse {merchantSquad.Money})");
+                }
+                else
+                {
+                    world.Player.Money += price;
+                    RecordDirectTaking(state.Key, price);
+                    touchedCounters = true;
+                    Log($"group {group.Serial}: {table.Cold(slot)!.Name} bought {one.Name} from player counter for {price}");
+                }
+
+                bought++;
+                boughtByMember++;
+                spent += price;
             }
-            else
-            {
-                world.Player.Money += price;
-                RecordDirectTaking(state.Key, price);
-                touchedCounters = true;
-                Log($"group {group.Serial}: {table.Cold(slot)!.Name} bought {one.Name} from player counter for {price}");
-            }
-
-            bought++;
-            spent += price;
         }
         if (touchedCounters) world.Machines.Touch();
         string name = _data.Db.Find(group.Template)?.Name ?? "travellers";
@@ -176,39 +274,22 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// The first of <paramref name="goods"/> the group can pay for out of <paramref name="purse"/> and the member can carry in
-    /// <paramref name="carried"/>; null when there is none.
-    /// </summary>
-    (Inventory Stock, ItemInstance Item, Squad? Merchant)? Affordable(List<(Inventory Stock, ItemInstance Item, Squad? Merchant)> goods,
-        long purse, Inventory carried)
-    {
-        foreach (var g in goods)
-        {
-            if (PriceOf(g.Item) > purse) continue;
-
-            var one = g.Item.Quantity == 1 ? g.Item : g.Item.WithQuantity(1);
-            if (carried.HasRoomIn(Carried, one)) return g;
-        }
-
-        return null;
-    }
-
-    /// <summary>
     /// What one of <paramref name="item"/> costs a visitor: its record's value, at least 1.
     /// </summary>
     long PriceOf(ItemInstance item) => Math.Max(1, _data.Db.Find(item.Record)?.GetInt("value") ?? 1);
 
     /// <summary>
-    /// Brings visitors to a town open to the public when they are due: one group at a time, every so often (the setting, shortened by active
-    /// stocked merchants in town, give or take half), drawn from the region's own wandering groups as settlers are, under the same race and weather rules.
+    /// Brings visitors to a town open to the public when they are due: up to <c>MaxConcurrent</c> groups at once (scaling with stocked merchant
+    /// draw and inns), every so often (shortened by active stocked merchants and inns).
     /// </summary>
     void Visits(World world, PlayerTown town, TownState state)
     {
         double baseEvery = FiefdomSettings.Current.VisitorHours;
-        if (!town.Public || baseEvery <= 0 || _groups.Values.Any(g => g.Town == state.Key && g.Visiting)) return;
+        if (!town.Public || baseEvery <= 0) return;
 
-        int merchants = ActiveMerchantShops(world, town).Count(static s => s.Stock.Items.Count > 0);
-        double every = merchants > 0 ? Math.Max(MinVisitorHours, baseEvery / (1.0 + 0.25 * Math.Min(merchants, 4))) : baseEvery;
+        var (every, maxConcurrent, _) = VisitorCadenceOf(world, town);
+        int activeVisits = _groups.Values.Count(g => g.Town == state.Key && g.Visiting);
+        if (activeVisits >= maxConcurrent) return;
 
         double now = world.GameHours;
         if (double.IsNaN(state.NextVisit))
@@ -219,7 +300,15 @@ public sealed partial class FiefdomSystem
             return;
         }
         if (now < state.NextVisit) return;
-        if (!Bring(world, town, state, 99, visiting: true)) state.NextVisit = now + every;
+        if (Bring(world, town, state, 99, visiting: true))
+        {
+            ulong roll = Rng.Hash(world.Seed, (ulong)_serial + 7, RollPurpose, 0x7152);
+            state.NextVisit = now + every * (0.65 + 0.7 * Rng.Float(roll));
+        }
+        else
+        {
+            state.NextVisit = now + every;
+        }
     }
 
     /// <summary>
@@ -494,14 +583,11 @@ public sealed partial class FiefdomSystem
     {
         if (PlatoonOf(world, group) is { State: PlatoonState.Loaded } p && world.Squads.Find(p.SquadId) is { } squad)
         {
-            // The game's stop command acts on the player's own characters only, so a visitor's inn order or tavern seat is dropped here.
+            // Clear every visitor's order queue, wake sleepers, stand seated visitors, and stop any stuck UseBed walk before restoring their AI package.
             var table = world.Characters;
             foreach (var id in squad.Members)
             {
                 if (!table.TryResolveNext(id, out int slot) || table.Cold(slot) is not { } cold) continue;
-                bool inBed = table.Next[slot].Task == (byte)CharacterTask.Sleep || cold.InSomething == HeldState.Bed;
-                bool sitting = cold.Running is { Row: (TaskType)VisitorSitRow };
-                if (!inBed && !sitting && !PlayerOrders.Holds(world, slot)) continue;
                 cold.OrderQueue.Clear();
                 if (cold.InSomething == HeldState.Bed) world.Fixtures.GetOutOfBed(world, id);
                 TaskStart.End(world, slot, TaskEnd.Stopped);
@@ -514,6 +600,5 @@ public sealed partial class FiefdomSystem
             }
         }
         Release(world, group, state, reason);
-        state.NextVisit = double.NaN;
     }
 }

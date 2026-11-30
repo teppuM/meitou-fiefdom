@@ -28,7 +28,8 @@ public sealed record FiefdomView(
     IReadOnlySet<string> CosmeticPosts,
     IReadOnlySet<string> CosmeticEligible,
     HireTalkView? HireTalk,
-    IReadOnlyDictionary<CharacterId, int> Slaves)
+    IReadOnlyDictionary<CharacterId, int> Slaves,
+    IReadOnlyDictionary<CharacterId, (int Town, bool FromPlayer)> Animals)
 {
     /// <summary>
     /// Nothing yet: no towns.
@@ -36,7 +37,8 @@ public sealed record FiefdomView(
     public static readonly FiefdomView Empty = new(new HashSet<int>(), new Dictionary<string, int>(), new Dictionary<string, BuildingRule>(),
         new Dictionary<string, StorageMark>(), new HashSet<string>(), new Dictionary<int, TownCounts>(), new Dictionary<int, TownView>(),
         new Dictionary<CharacterId, int>(), new HashSet<CharacterId>(), [], new Dictionary<string, CounterShopView>(),
-        new Dictionary<string, JobTitle>(), new HashSet<string>(), new HashSet<string>(), null, new Dictionary<CharacterId, int>());
+        new Dictionary<string, JobTitle>(), new HashSet<string>(), new HashSet<string>(), null, new Dictionary<CharacterId, int>(),
+        new Dictionary<CharacterId, (int, bool)>());
 }
 
 /// <summary>
@@ -133,7 +135,16 @@ public sealed record TownView(
     Goods TraderGoods,
     IReadOnlyList<TradeTownOption> TradeTowns,
     IReadOnlyList<SlaveLine> Slaves,
-    string SlaveUniform);
+    string SlaveUniform,
+    int AnimalCap,
+    IReadOnlyList<AnimalLine> Animals,
+    IReadOnlyList<AnimalLine> FreeAnimals,
+    string VisitorDrawNote);
+
+/// <summary>
+/// One settled town animal for the Residents tab and animal role pickers.
+/// </summary>
+public sealed record AnimalLine(CharacterId Id, string Name, string Race, string Role, bool Robot, bool HasBackpack, bool FromPlayer);
 
 /// <summary>
 /// One enslaved town worker: who they are and what they are currently doing (working a machine, returning to cage, caged, or escaped).
@@ -264,7 +275,19 @@ public sealed partial class FiefdomSystem
         RebuildTitles(world);
         return new FiefdomView(towns, siteTown, new Dictionary<string, BuildingRule>(_rules), marks, inStorehouse, Count(siteTown, marks), details,
             ResidentIds(world), ReclaimableIds(world), areas, shops, SnapshotTitles(),
-            new HashSet<string>(_cosmeticPosts, StringComparer.Ordinal), cosmeticEligible, BuildHireTalkView(world), SlaveIds(world));
+            new HashSet<string>(_cosmeticPosts, StringComparer.Ordinal), cosmeticEligible, BuildHireTalkView(world), SlaveIds(world), AnimalIds(world));
+    }
+
+    Dictionary<CharacterId, (int Town, bool FromPlayer)> AnimalIds(World world)
+    {
+        var map = new Dictionary<CharacterId, (int Town, bool FromPlayer)>();
+        foreach (var (id, a) in _animals)
+        {
+            if (FindTown(world, a.Town) is not { } town) continue;
+            var c = world.LastingIds.Find(new LastingId(id));
+            if (!c.IsNone) map[c] = (town.Number, a.FromPlayer);
+        }
+        return map;
     }
 
     /// <summary>
@@ -378,6 +401,7 @@ public sealed partial class FiefdomSystem
             .Select(t => new TradeTownOption(t.Id, t.Name, (int)MathF.Round(t.Distance)))
             .ToList();
 
+        var animalLines = AnimalLines(world, state, out var freeAnimals);
         return new TownView(town.Number, town.Name, region?.Name ?? "unknown", state.Open, state.Cap, state.Pace, state.AllowHarmed,
             region is { Harms.Count: > 0 } ? string.Join(", ", region.Harms.Select(SettlerData.NameOf)) : "",
             races, steward, note, pull, reasons, NextGroupText(world, state, groups.Count > 0, homes.Count > 0, free, residents, pull, robotCanCome), residents,
@@ -386,7 +410,8 @@ public sealed partial class FiefdomSystem
             _lastBill.GetValueOrDefault(state.Key).Paid, _lastBill.GetValueOrDefault(state.Key).Unpaid, PolicyLines(world, state), captain, captainId,
             state.Uniform.Count == 0 ? "" : UniformNames(state), ComputeBudget(world, state), state.EnslavePrisoners,
             state.TraderDestination, state.TraderGoods, tradeTowns, SlaveLines(world, state),
-            UniformNames(state.JobUniforms.GetValueOrDefault(SlaveUniformKey)));
+            UniformNames(state.JobUniforms.GetValueOrDefault(SlaveUniformKey)),
+            state.AnimalCap, animalLines, freeAnimals, VisitorDrawSummary(world, town));
     }
 
     /// <summary>
@@ -418,7 +443,8 @@ public sealed partial class FiefdomSystem
         int roleCount = _runners.Count(p => p.Value == state.Key)
             + _jailors.Count(p => p.Value == state.Key)
             + _traders.Count(p => p.Value == state.Key)
-            + _caravanGuards.Count(p => p.Value == state.Key);
+            + _caravanGuards.Count(p => p.Value == state.Key)
+            + _handlers.Count(p => p.Value == state.Key);
         long roleWages = (long)roleCount * defaultShiftWage * 2;
 
         var yesterday = YesterdayTakingsOf(state.Key);
@@ -520,7 +546,7 @@ public sealed partial class FiefdomSystem
                 traders.Add(new HolderLine(c, label, Shift.Always, false, _pay.GetValueOrDefault(id)?.Unpaid > 0));
             }
         }
-        lines.Add(new WorkLine(TraderLine + state.Key, "Town traders", "caravan runs", PostKind.Trader, TraderPlaces(state.Key), Hours.DayAndNight,
+        lines.Add(new WorkLine(TraderLine + state.Key, "Caravan traders", "caravan runs", PostKind.Trader, TraderPlaces(state.Key), Hours.DayAndNight,
             traders, [], state.TraderGoods)
         {
             TitleKey = TraderTitleKey,
@@ -541,6 +567,65 @@ public sealed partial class FiefdomSystem
             UniformKey = CaravanGuardTitleKey,
             Uniform = UniformNames(state.JobUniforms.GetValueOrDefault(CaravanGuardTitleKey)),
         });
+        int handlerPlaces = HandlerPlaces(state);
+        if (handlerPlaces > 0 || _handlers.Values.Contains(state.Key))
+        {
+            var handlers = new List<HolderLine>();
+            foreach (var (id, key) in _handlers)
+            {
+                var c = world.LastingIds.Find(new LastingId(id));
+                if (key == state.Key && !c.IsNone && _residents.TryGetValue(id, out var r))
+                    handlers.Add(new HolderLine(c, r.Name, Shift.Always, false, _pay.GetValueOrDefault(id)?.Unpaid > 0));
+            }
+            lines.Add(new WorkLine(HandlerLine + state.Key, "Beast handlers", "town animals", PostKind.BeastHandler,
+                Math.Max(handlerPlaces, handlers.Count), Hours.DayAndNight, handlers, [], Goods.None)
+            {
+                TitleKey = HandlerTitleKey,
+                UniformKey = HandlerTitleKey,
+                Uniform = UniformNames(state.JobUniforms.GetValueOrDefault(HandlerTitleKey)),
+            });
+        }
+        int townAnimalCount = AnimalsOf(state.Key);
+        if (townAnimalCount > 0 || state.AnimalCap > 0)
+        {
+            int cap = Math.Max(townAnimalCount, Math.Max(1, state.AnimalCap));
+            List<HolderLine> AnimalHolders(AnimalRole role, string site = "", int jobType = 0)
+            {
+                var list = new List<HolderLine>();
+                foreach (var (aid, a) in _animals)
+                {
+                    if (a.Town != state.Key || a.Role != role) continue;
+                    if (role == AnimalRole.ModJob && (a.ModJobSite != site || a.ModJobType != jobType)) continue;
+                    var ac = world.LastingIds.Find(new LastingId(aid));
+                    if (ac.IsNone) continue;
+                    string tag = role == AnimalRole.Pack && world.Characters.TryResolveNext(ac, out int s) && world.Characters.Cold(s) is { } acold
+                        ? (HasBackpack(acold) ? $"{a.Name} (backpack)" : $"{a.Name} (needs backpack)")
+                        : a.Name;
+                    list.Add(new HolderLine(ac, tag, Shift.Always, false, false));
+                }
+                return list;
+            }
+            lines.Add(new WorkLine(PackAnimalLine + state.Key, "Caravan pack animals", "carrying surplus", PostKind.AnimalRole, cap, Hours.DayAndNight,
+                AnimalHolders(AnimalRole.Pack), [], Goods.None));
+            lines.Add(new WorkLine(GuardAnimalLine + state.Key, "Guard animals", "patrolling with guards", PostKind.AnimalRole, cap, Hours.DayAndNight,
+                AnimalHolders(AnimalRole.Guard), [], Goods.None));
+            lines.Add(new WorkLine(CaravanAnimalLine + state.Key, "Caravan guard animals", "escorting caravans", PostKind.AnimalRole, cap, Hours.DayAndNight,
+                AnimalHolders(AnimalRole.CaravanGuard), [], Goods.None));
+
+            foreach (var offer in JobOffers.AllAnimals())
+            {
+                foreach (var site in world.Buildings.All)
+                {
+                    if (!site.Complete || site.Owner != world.Player.Faction || TownOf(world, site) != town.Number) continue;
+                    if (!offer.Buildings.Contains(site.Record)) continue;
+                    string where = site.Parent is { } parent && world.Buildings.Find(parent) is { } outer ? $"in the {outer.Name}" : "outside";
+                    string key = $"{AnimalOfferLine}{site.Id}|{offer.Type}";
+                    var holders = AnimalHolders(AnimalRole.ModJob, site.Id, offer.Type);
+                    lines.Add(new WorkLine(key, $"{site.Name}: {offer.Caption}", where, PostKind.AnimalOffer, Math.Max(1, holders.Count),
+                        Hours.DayAndNight, holders, [site.Id], Goods.None));
+                }
+            }
+        }
         int residentCount = ResidentsOf(state.Key);
         foreach (var kind in FiefdomApi.JobKinds)
         {
@@ -808,5 +893,31 @@ public sealed partial class FiefdomSystem
             list.Add(new SlaveLine(c, cold.Name, status));
         }
         return list;
+    }
+
+    List<AnimalLine> AnimalLines(World world, TownState state, out List<AnimalLine> free)
+    {
+        var all = new List<AnimalLine>();
+        free = [];
+        var table = world.Characters;
+        foreach (var (id, a) in _animals)
+        {
+            if (a.Town != state.Key) continue;
+            var c = world.LastingIds.Find(new LastingId(id));
+            if (c.IsNone || !table.TryResolveNext(c, out int slot) || table.Cold(slot) is not { } cold) continue;
+            string race = cold.Race?.Name ?? "Animal";
+            string role = a.Role switch
+            {
+                AnimalRole.Guard => "guard animal",
+                AnimalRole.Pack => "caravan pack animal",
+                AnimalRole.CaravanGuard => "caravan guard animal",
+                AnimalRole.ModJob => JobOffers.Of(a.ModJobType)?.Caption ?? "assigned",
+                _ => "roaming",
+            };
+            var line = new AnimalLine(c, a.Name, race, role, IsRoboticAnimal(cold), HasBackpack(cold), a.FromPlayer);
+            all.Add(line);
+            if (a.Role == AnimalRole.Free) free.Add(line);
+        }
+        return all;
     }
 }

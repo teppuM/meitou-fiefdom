@@ -64,6 +64,7 @@ sealed class FiefdomUi : IUiExtension
     static int s_peoplePage;
     const int PeoplePerPage = 12;
     static int s_slavePage;
+    static int s_animalPage;
     const int SlavesPerPage = 12;
 
     /// <summary>
@@ -291,6 +292,15 @@ sealed class FiefdomUi : IUiExtension
         }
 
         var rows = new List<UiMenuVerb>();
+        if (view.Animals.TryGetValue(target.Id, out var animalInfo))
+        {
+            var aid = target.Id;
+            rows.Add(new UiMenuVerb("Manage inventory", () => Send(new Meitou.Simulation.Carrying.OpenLootOrder([], aid) { Tick = 0 })));
+            if (animalInfo.FromPlayer)
+                rows.Add(new UiMenuVerb("Rejoin squad", () => Send(new ReclaimAnimal(aid) { Tick = 0 })));
+            rows.Add(new UiMenuVerb("Evict from town", () => Send(new EvictAnimal(aid) { Tick = 0 })));
+            return rows;
+        }
         if (view.Residents.TryGetValue(target.Id, out int home) && view.Details.TryGetValue(home, out var homeTown))
         {
             var tid = target.Id;
@@ -316,7 +326,7 @@ sealed class FiefdomUi : IUiExtension
 
             int town = area.Town;
             var id = target.Id;
-            if (!view.Residents.ContainsKey(id) && !target.Animal)
+            if (!view.Residents.ContainsKey(id) && !view.Animals.ContainsKey(id))
                 rows.Add(new UiMenuVerb("Settle in town", () => Send(new SettleMember(town, id) { Tick = 0 })));
             bool steward = view.Details.TryGetValue(town, out var detail) && detail.StewardId == id;
             if (steward)
@@ -419,6 +429,22 @@ sealed class FiefdomUi : IUiExtension
                 break;
             case "cap" when town is not null:
                 Send(new SetCap(town.Number, town.Cap + Number(value)) { Tick = 0 });
+                break;
+            case "animal-cap" when town is not null:
+                Send(new SetAnimalCap(town.Number, town.AnimalCap + Number(value)) { Tick = 0 });
+                break;
+            case "reclaim-animal" when town is not null && Pick(town.Animals, Number(value)) is { FromPlayer: true } settledAnimal:
+                Send(new ReclaimAnimal(settledAnimal.Id) { Tick = 0 });
+                break;
+            case "animal-page":
+                s_animalPage = Math.Max(0, s_animalPage + Number(value));
+                break;
+            case "add-animal" when town is not null && LineNamed(town) is { } aLine && Pick(town.FreeAnimals, Number(value)) is { } pickAnimal:
+                Send(new AddWorker(town.Number, aLine.Key, pickAnimal.Id) { Tick = 0 });
+                s_picking = false;
+                break;
+            case "animal-off" when town is not null && LineNamed(town) is { } aOffLine && Pick(aOffLine.Holders, Number(value)) is { } offAnimal:
+                Send(new SetAnimalRole(town.Number, offAnimal.Id, AnimalRole.Free) { Tick = 0 });
                 break;
             case "pace" when town is not null:
                 Send(new SetPace(town.Number, (ArrivalPace)(((int)town.Pace + 1) % 3)) { Tick = 0 });
@@ -686,6 +712,7 @@ sealed class FiefdomUi : IUiExtension
         sheet.Line("town-buildings", $"Buildings: {counts.Buildings}. Residents live in {counts.Homes}; every box is town stock in {counts.Storehouses}.");
         sheet.Line("town-posts", $"Work posts: {town.Posts.Count} (see the Work tab).");
         sheet.Line("town-boxes", $"Storage boxes: {counts.Boxes} ({counts.TownStock} town stock, {counts.Boxes - counts.TownStock} kept for you)");
+        sheet.Line("town-visitors", town.VisitorDrawNote);
         var b = town.Budget;
         string netSign = b.NetPerDay >= 0 ? "+" : "";
         sheet.Line("town-budget-head", "Daily budget (estimate):");
@@ -717,6 +744,9 @@ sealed class FiefdomUi : IUiExtension
         sheet.Line("set-pull-why", $"   {string.Join(", ", town.PullReasons)}", note: true);
         sheet.Buttons(("set-cap-down", "Cap -5", "cap:-5", false), ("set-cap", $"Cap: {town.Cap}", "cap:0", false),
             ("set-cap-up", "Cap +5", "cap:5", false), ("set-pace", $"Pace: {town.Pace}", "pace", false));
+        sheet.Buttons(("set-acap-down", "Animals -2", "animal-cap:-2", false),
+            ("set-acap", $"Animal cap: {town.Animals.Count}/{town.AnimalCap}", "animal-cap:0", false),
+            ("set-acap-up", "Animals +2", "animal-cap:2", false));
         sheet.Line("set-region", town.Harms.Length > 0
             ? $"Region: {town.Region}. Its weather can bring {town.Harms}."
             : $"Region: {town.Region}. Its weather harms no one.");
@@ -792,6 +822,26 @@ sealed class FiefdomUi : IUiExtension
             if (pages > 1)
                 sheet.Buttons(("people-prev", "Previous page", "people-page:-1", false), ("people-pages", $"Page {s_peoplePage + 1} of {pages}", "people-page:0", false),
                     ("people-next", "Next page", "people-page:1", false));
+        }
+
+        if (town.Animals.Count > 0)
+        {
+            int animalPages = (town.Animals.Count + SlavesPerPage - 1) / SlavesPerPage;
+            s_animalPage = Math.Min(s_animalPage, animalPages - 1);
+            sheet.Line("res-animals-head", $"Town animals ({town.Animals.Count}/{town.AnimalCap}):", note: true);
+            for (int i = s_animalPage * SlavesPerPage; i < Math.Min(town.Animals.Count, (s_animalPage + 1) * SlavesPerPage); i++)
+            {
+                var a = town.Animals[i];
+                string tags = a.Robot ? " [machine]" : a.HasBackpack ? " [backpack]" : "";
+                string label = $"   {a.Name} ({a.Race}{tags}): {a.Role}";
+                if (a.FromPlayer)
+                    sheet.Cells(($"res-animal-{i}", label, null, 6.2f, false), ($"res-reclaim-animal-{i}", "Rejoin squad", $"reclaim-animal:{i}", 1.8f, false));
+                else
+                    sheet.Line($"res-animal-{i}", label);
+            }
+            if (animalPages > 1)
+                sheet.Buttons(("animal-prev", "Previous page", "animal-page:-1", false), ("animal-pages", $"Page {s_animalPage + 1} of {animalPages}", "animal-page:0", false),
+                    ("animal-next", "Next page", "animal-page:1", false));
         }
 
         if (town.Slaves.Count > 0)
@@ -871,7 +921,7 @@ sealed class FiefdomUi : IUiExtension
             string lineLabel = line.CustomWage is { } cw ? $"{line.Name}, {line.Where} ({cw} cats)" : $"{line.Name}, {line.Where}";
             sheet.Cells(($"work-line-{i}", lineLabel, null, 4.6f, false),
                 line.Kind == PostKind.Guard ? ($"work-hours-{i}", line.Gate ? "Gates" : "Patrol", $"duty:{i}", 2.1f, line.Gate)
-                    : line.Kind is PostKind.Runner or PostKind.Jailor or PostKind.Trader or PostKind.CaravanGuard ? ($"work-hours-{i}", "Day and night", null, 2.1f, false)
+                    : line.Kind is PostKind.Runner or PostKind.Jailor or PostKind.Trader or PostKind.CaravanGuard or PostKind.BeastHandler or PostKind.AnimalRole or PostKind.AnimalOffer ? ($"work-hours-{i}", "Day and night", null, 2.1f, false)
                     : ($"work-hours-{i}", HoursName(line.Hours), $"hours:{i}", 2.1f, line.Hours != Hours.DayAndNight),
                 ($"work-minus-{i}", "-", $"minus:{i}", 0.7f, false),
                 ($"work-n-{i}", $"{line.Holders.Count}/{line.Capacity}", null, 1.2f, false),
@@ -891,7 +941,7 @@ sealed class FiefdomUi : IUiExtension
     {
         sheet.Line("people-title", $"{line.Name}, {line.Where}");
         sheet.Line("people-count", $"{line.Holders.Count} of {line.Capacity} places filled.", note: true);
-        if (line.Kind is PostKind.Guard or PostKind.Runner or PostKind.Jailor or PostKind.Trader or PostKind.CaravanGuard)
+        if (line.Kind is PostKind.Guard or PostKind.Runner or PostKind.Jailor or PostKind.Trader or PostKind.CaravanGuard or PostKind.BeastHandler or PostKind.AnimalRole or PostKind.AnimalOffer)
         {
             GuardView(sheet, town, line);
             return;
@@ -920,7 +970,15 @@ sealed class FiefdomUi : IUiExtension
         }
         if (line.Kind == PostKind.Counter)
         {
-            sheet.Line("people-shop-status", $"Shop purse: {line.Purse:N0} cats   |   Stock: {line.StockCount} stack{(line.StockCount == 1 ? "" : "s")}", note: true);
+            var tier = FiefdomSystem.ShopTierOf(line.Sells);
+            string tierShort = tier.Label switch
+            {
+                "None" => "None (pick a category)",
+                "Specialty" => "Specialty (1 kind: faster restock, stronger draw)",
+                "Mixed" => "Mixed (2-3 kinds: normal)",
+                _ => "Overstretched (4+ kinds: slower restock, half draw)",
+            };
+            sheet.Line("people-shop-status", $"Purse: {line.Purse:N0} cats  |  Stock: {line.StockCount}  |  Tier: {tierShort}", note: true);
             sheet.Line("people-sells", "Sells (changing wipes current stock; new goods trickle in slowly):", note: true);
             SellsRows(sheet, line.Sells);
             sheet.Buttons(("people-buy-surplus", line.BuySurplus ? "Buy town surplus: On" : "Buy town surplus: Off", "buy-surplus", line.BuySurplus, true));
@@ -1032,8 +1090,44 @@ sealed class FiefdomUi : IUiExtension
         }
         else if (line.Kind == PostKind.CaravanGuard)
         {
-            sheet.Line("people-cguard-how", "Walks with your town traders on caravan runs and fights off threats along the road. Rests in town between trips.", note: true);
-            sheet.Line("people-cguard-wage", $"Paid two shifts a day ({FiefdomSettings.Current.WagePerShift * 2} cats). Two places per town trader (at least two).", note: true);
+            sheet.Line("people-cguard-how", "Walks with your caravan traders on caravan runs and fights off threats along the road. Rests in town between trips.", note: true);
+            sheet.Line("people-cguard-wage", $"Paid two shifts a day ({FiefdomSettings.Current.WagePerShift * 2} cats). Two places per caravan trader (at least two).", note: true);
+        }
+        else if (line.Kind == PostKind.BeastHandler)
+        {
+            sheet.Line("people-handler-how", $"Feeds hungry organic town animals from town stock, tops up Animal Feeders, and trains town animals up to skill {FiefdomSettings.Current.BeastTrainingCap} (robotic animals need no food).", note: true);
+            sheet.Line("people-handler-wage", $"Paid two shifts a day ({FiefdomSettings.Current.WagePerShift * 2} cats). One handler for every four town animals (at least one).", note: true);
+        }
+        else if (line.Kind is PostKind.AnimalRole or PostKind.AnimalOffer)
+        {
+            string note = line.Key.StartsWith(FiefdomSystem.PackAnimalLine, StringComparison.Ordinal)
+                ? "Caravan pack animals wearing a backpack carry extra surplus goods alongside your caravan traders. Right-click a town animal and choose Manage inventory to equip a backpack."
+                : line.Key.StartsWith(FiefdomSystem.GuardAnimalLine, StringComparison.Ordinal)
+                    ? "Guard animals patrol alongside your town guards and muster with your Guard Captain when enemies approach."
+                    : line.Key.StartsWith(FiefdomSystem.CaravanAnimalLine, StringComparison.Ordinal)
+                        ? "Caravan guard animals walk alongside your caravan traders and fight off road threats."
+                        : "Town animals assigned here take this building's animal job from another mod.";
+            sheet.Line("people-animal-how", note, note: true);
+            for (int j = 0; j < line.Holders.Count; j++)
+            {
+                var h = line.Holders[j];
+                sheet.Cells(($"people-name-{j}", h.Name, null, 6.4f, false),
+                    ($"people-off-{j}", "Take off", $"animal-off:{j}", 1.6f, false));
+            }
+            if (line.Holders.Count < line.Capacity)
+            {
+                sheet.Buttons(("people-pick", s_picking ? "Close the list" : "Assign town animal", "pick", s_picking));
+                if (s_picking && town.FreeAnimals.Count == 0) sheet.Line("people-pick-none", "No unassigned town animals (right-click your animal in town: Settle in town).", note: true);
+                if (s_picking)
+                {
+                    bool packLine = line.Key.StartsWith(FiefdomSystem.PackAnimalLine, StringComparison.Ordinal);
+                    for (int i = 0; i < Math.Min(town.FreeAnimals.Count, 24); i += 3)
+                        sheet.Buttons([.. town.FreeAnimals.Skip(i).Take(3).Select((a, k) =>
+                            ($"people-person-{i + k}", packLine ? $"{a.Name}{(a.HasBackpack ? " [pack]" : "")}" : a.Name, $"add-animal:{i + k}", false, true))]);
+                }
+            }
+            sheet.Buttons(("people-back", "Back to all work", "people-back", false));
+            return;
         }
         else
         {

@@ -139,6 +139,11 @@ public sealed class TownState
     public Goods TraderGoods { get; set; } = FiefdomSystem.DefaultTraderGoods;
 
     /// <summary>
+    /// Maximum number of town animals in this town (0: no animals; saved in format 22).
+    /// </summary>
+    public int AnimalCap { get; set; }
+
+    /// <summary>
     /// Adds a line to the news, dropping the oldest past <see cref="NewsLines"/>.
     /// </summary>
     public void Tell(double hours, string line)
@@ -194,12 +199,13 @@ public sealed class TownState
             w.Write(entries.Count);
             foreach (string entry in entries) w.Write(entry);
         }
+        w.Write(AnimalCap);
     }
 
     /// <summary>
     /// Reads what <see cref="Write"/> wrote, in the save data's format <paramref name="version"/> (format 2 had no hungry leavings, formats before
     /// 7 no policies, before 8 no visits, before 15 no guard captain, before 16 no uniform, before 18 no enslave policy or trader settings, before
-    /// 21 no per-job uniforms).
+    /// 21 no per-job uniforms, before 22 no animal cap).
     /// </summary>
     public static TownState Read(BinaryReader r, int version)
     {
@@ -241,6 +247,7 @@ public sealed class TownState
                 if (list.Count > 0) town.JobUniforms[jobKey] = list;
             }
         }
+        if (version >= 22) town.AnimalCap = r.ReadInt32();
         return town;
     }
 
@@ -265,6 +272,7 @@ public sealed class TownState
             h.Add(entries.Count);
             foreach (string entry in entries) h.Add(Meitou.Simulation.Rng.StableHash(entry));
         }
+        h.Add(AnimalCap);
         if (!double.IsNaN(NextArrival)) h.Add((long)(NextArrival * 1000));
         if (!double.IsNaN(NextVisit)) h.Add((long)(NextVisit * 1000) + 7);
         h.Add(News.Count);

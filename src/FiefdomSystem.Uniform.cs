@@ -229,6 +229,7 @@ public sealed partial class FiefdomSystem
         JailorTitleKey => "jailor",
         TraderTitleKey => "trader",
         CaravanGuardTitleKey => "caravan guard",
+        HandlerTitleKey => "beast handler",
         _ when jobKey.StartsWith("record:", StringComparison.Ordinal) =>
             _data.Db.Find(jobKey["record:".Length..].Split(':')[0])?.Name is { Length: > 0 } name ? name.ToLowerInvariant() : "job",
         _ when jobKey.StartsWith("custom:", StringComparison.Ordinal) =>
@@ -568,6 +569,7 @@ public sealed partial class FiefdomSystem
         if (_jailors.ContainsKey(id)) return JailorTitleKey;
         if (_traders.ContainsKey(id)) return TraderTitleKey;
         if (_caravanGuards.ContainsKey(id)) return CaravanGuardTitleKey;
+        if (_handlers.ContainsKey(id)) return HandlerTitleKey;
         if (_holders.TryGetValue(id, out var h))
         {
             if (FiefdomApi.FindJobKind(h.CustomKind) is { } custom) return CustomTitleKey(custom.Id);

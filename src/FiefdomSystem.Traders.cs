@@ -614,6 +614,7 @@ public sealed partial class FiefdomSystem
                     }
                 }
 
+                LoadPackAnimalsForTrader(world, town, state, trip);
                 if (trip.CargoUnits == 0)
                 {
                     // Nothing left to export right now; rest briefly and end job.
@@ -714,6 +715,11 @@ public sealed partial class FiefdomSystem
                 else item.Quantity -= sell;
             }
         }
+
+        float packBonus = 1.0f + Math.Clamp(returnDist / 40000f, 0.05f, 0.20f);
+        var packSale = SellPackAnimalCargo(world, state.Key, packBonus);
+        proceeds += packSale.Proceeds;
+        soldUnits += packSale.Units;
 
         trip.Manifest.Clear();
         trip.CargoUnits = 0;

@@ -65,9 +65,9 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     const string OldTag = "town";
 
     /// <summary>
-    /// The save data's format number (1..19: prior formats; 20: town slaves; 21: per-job and slave uniforms).
+    /// The save data's format number (1..20: prior formats; 21: per-job and slave uniforms; 22: town animals and beast handlers).
     /// </summary>
-    const int SaveVersion = 21;
+    const int SaveVersion = 22;
 
     /// <summary>
     /// How often, in ticks, the view is rebuilt when nothing the system knows of has changed.
@@ -411,6 +411,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             StepJailors(world);
             StepSlaves(world);
             StepTraders(world);
+            StepAnimals(world);
         }
 
         bool built = world.Buildings.Revision != _seenRevision;
@@ -455,6 +456,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         if (_jailors.ContainsKey(id)) StopJailor(world, id);
         if (_traders.ContainsKey(id)) StopTrader(world, id);
         if (_caravanGuards.ContainsKey(id)) StopCaravanGuard(world, id);
+        if (_handlers.ContainsKey(id)) StopHandler(world, id);
     }
 
     #endregion
@@ -665,6 +667,25 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             w.Write(s.CageId);
             w.Write(s.WorkSite);
         }
+        w.Write(_animals.Count);
+        foreach (var (id, a) in _animals)
+        {
+            w.Write(id);
+            a.Write(w);
+        }
+        w.Write(_handlers.Count);
+        foreach (var (id, key) in _handlers)
+        {
+            w.Write(id);
+            w.Write(key);
+        }
+        w.Write(_packManifests.Count);
+        foreach (var (id, records) in _packManifests.OrderBy(p => p.Key))
+        {
+            w.Write(id);
+            w.Write(records.Count);
+            foreach (string rec in records) w.Write(rec);
+        }
     }
 
     /// <summary>
@@ -700,6 +721,11 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _jailorRounds.Clear();
         _slaves.Clear();
         _slaveUnwatchedSince.Clear();
+        _animals.Clear();
+        _handlers.Clear();
+        _handlerRounds.Clear();
+        _animalTrainedTick.Clear();
+        _packManifests.Clear();
         _traders.Clear();
         _caravanGuards.Clear();
         _traderTrips.Clear();
@@ -811,6 +837,19 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         {
             for (int n = r.ReadInt32(); n > 0; n--)
                 _slaves[r.ReadUInt64()] = new SlaveRecord { Town = r.ReadString(), Name = r.ReadString(), CageId = r.ReadString(), WorkSite = r.ReadString() };
+        }
+        if (version >= 22)
+        {
+            for (int n = r.ReadInt32(); n > 0; n--) _animals[r.ReadUInt64()] = TownAnimal.Read(r);
+            for (int n = r.ReadInt32(); n > 0; n--) _handlers[r.ReadUInt64()] = r.ReadString();
+            for (int n = r.ReadInt32(); n > 0; n--)
+            {
+                ulong id = r.ReadUInt64();
+                int cnt = r.ReadInt32();
+                var list = new List<string>(cnt);
+                for (int j = 0; j < cnt; j++) list.Add(r.ReadString());
+                _packManifests[id] = list;
+            }
         }
         _dirty = true;
     }
@@ -977,6 +1016,22 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             hasher.Add(Rng.StableHash(s.Town) + 960);
             hasher.Add(Rng.StableHash(s.CageId));
             hasher.Add(Rng.StableHash(s.WorkSite));
+        }
+        foreach (var (id, a) in _animals)
+        {
+            hasher.Add(id);
+            a.Hash(ref hasher);
+        }
+        foreach (var (id, key) in _handlers)
+        {
+            hasher.Add(id);
+            hasher.Add(Rng.StableHash(key) + 970);
+        }
+        foreach (var (id, records) in _packManifests.OrderBy(p => p.Key))
+        {
+            hasher.Add(id);
+            hasher.Add(records.Count);
+            foreach (string rec in records) hasher.Add(Rng.StableHash(rec) + 980);
         }
     }
 

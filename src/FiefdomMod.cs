@@ -31,10 +31,11 @@ public sealed class FiefdomMod : IMod
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.RunnerRow, "Porter");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.KitRow, "Fetching a first aid kit");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.VisitorSitRow, "Sitting in town");
-        context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.TraderRow, "Town trader");
+        context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.TraderRow, "Caravan trader");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.JailorRow, "Jailor");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.SlaveCageRow, "Returning to cage");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.StandPostRow, "Working at post");
+        context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.BeastHandlerRow, "Tending beasts");
         context.AddSystem(FiefdomSystem.ModId, FiefdomSystem.Create, SystemAnchor.End);
         context.AddUi(new FiefdomUi());
         context.AddDebugCommand("Fiefdom: bring settlers now", BringNow);
@@ -67,6 +68,7 @@ public sealed class FiefdomMod : IMod
         context.AddDebugCommand("Fiefdom: manage inventory of first resident (testing)", ManageInventoryNow);
         context.AddDebugCommand("Fiefdom: spawn caged prisoner (testing)", SpawnPrisonerNow);
         context.AddDebugCommand("Fiefdom: free first town slave (testing)", FreeSlaveNow);
+        context.AddDebugCommand("Fiefdom: spawn test pack bull in squad (testing)", SpawnTestAnimalNow);
         context.Log($"{FiefdomSystem.RuleRecords.Count} buildings can take rules, {FiefdomSystem.StorageRecords.Count} are storage; {settlers}");
     }
 
@@ -439,4 +441,14 @@ public sealed class FiefdomMod : IMod
     static bool CanTakeRules(BuildingBuildData b) =>
         b.HasInterior && !b.IsInteriorFurniture && !b.IsExteriorFurniture && !b.IsNode && !b.IsDoor
         && (!string.Equals(b.Category, "WALLS", StringComparison.OrdinalIgnoreCase) || b.LinkType == 3);
+
+    static string SpawnTestAnimalNow(DebugCommandContext context)
+    {
+        foreach (int town in FiefdomSystem.View.Towns)
+        {
+            context.Enqueue(new SpawnTestAnimal(town) { Tick = context.Tick });
+            return $"Spawning test pack bull in town {town}.";
+        }
+        return "No Fiefdom town.";
+    }
 }

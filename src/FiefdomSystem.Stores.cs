@@ -146,7 +146,7 @@ public sealed partial class FiefdomSystem : IStorageFilter, IStoragePriority, ID
     /// </summary>
     void BuildStores(World world)
     {
-        if (_traderTrips.Count == 0 && _rounds.Count == 0 && _jailorRounds.Count == 0)
+        if (_traderTrips.Count == 0 && _rounds.Count == 0 && _jailorRounds.Count == 0 && _handlerRounds.Count == 0)
         {
             if (_keepDitch.Count > 0) _keepDitch = [];
         }
@@ -158,6 +158,8 @@ public sealed partial class FiefdomSystem : IStorageFilter, IStoragePriority, ID
             foreach (ulong id in _rounds.Keys)
                 if (world.LastingIds.Find(new LastingId(id)) is { IsNone: false } c) keep.Add(c);
             foreach (ulong id in _jailorRounds.Keys)
+                if (world.LastingIds.Find(new LastingId(id)) is { IsNone: false } c) keep.Add(c);
+            foreach (ulong id in _handlerRounds.Keys)
                 if (world.LastingIds.Find(new LastingId(id)) is { IsNone: false } c) keep.Add(c);
             _keepDitch = keep;
         }
@@ -202,6 +204,12 @@ public sealed partial class FiefdomSystem : IStorageFilter, IStoragePriority, ID
         foreach (var squad in world.Squads.All)
         {
             if (squad.Dead || squad.Faction != world.Player.Faction || !squad.ModTags.TryGetValue(ModId, out string? tag)) continue;
+            if (tag.StartsWith(AnimalTag, StringComparison.Ordinal))
+            {
+                string townKey = tag[AnimalTag.Length..];
+                towns[squad.Id] = FindTown(world, townKey) is { } animalTown ? animalTown.Number : TownStores.NoTown;
+                continue;
+            }
             if (SiteOfTag(tag) is not { } id) continue;
 
             towns[squad.Id] = world.Buildings.Find(id) is { } site && TownOf(world, site) is > 0 and var town ? town : TownStores.NoTown;
