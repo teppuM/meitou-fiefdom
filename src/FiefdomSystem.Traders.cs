@@ -75,6 +75,12 @@ public sealed class TraderTrip
     public int TripSoldUnits;
     public string? LastShopWhere;
     public HashSet<ulong> RelayedAnimals { get; } = [];
+    public ulong LoadAnimalId;
+    public long LoadAnimalDeadlineTick;
+    public bool LoadAnimalHandingOff;
+    public HashSet<ulong> LoadedAnimals { get; } = [];
+    public List<string> AnimalLoadBatch { get; } = [];
+    public HashSet<string> SkippedRecords { get; } = new(StringComparer.Ordinal);
 
     public void Write(BinaryWriter w)
     {
@@ -485,7 +491,7 @@ public sealed partial class FiefdomSystem
     /// Finds the highest-value town-stock surplus item in <paramref name="town"/> above <see cref="TownReserve"/> matching <paramref name="allowed"/>
     /// and worth at least <see cref="TraderMinUnitValue"/> cats per unit, skipping any unreachable boxes in <paramref name="skipped"/>.
     /// </summary>
-    (string BoxId, ItemInstance Item, int Available)? FindSurplusForTrader(World world, PlayerTown town, TownState state, Goods allowed, HashSet<string>? skipped = null)
+    (string BoxId, ItemInstance Item, int Available)? FindSurplusForTrader(World world, PlayerTown town, TownState state, Goods allowed, HashSet<string>? skipped = null, HashSet<string>? skippedRecords = null)
     {
         if (allowed == Goods.None) return null;
         var stockList = TownStock(world, town.Number).Where(p => !IsArmory(p.Site)).ToList();
@@ -500,6 +506,7 @@ public sealed partial class FiefdomSystem
             if (skipped is not null && skipped.Contains(site.Id)) continue;
             foreach (var item in stock.Items)
             {
+                if (skippedRecords is not null && skippedRecords.Contains(item.Record)) continue;
                 if (!Wanted(item, allowed, reserve)) continue;
                 int avail = reserve.Spare(item);
                 if (avail <= 0) continue;
@@ -926,9 +933,152 @@ public sealed partial class FiefdomSystem
                 if (cold.Inventory is not { } inv) { _traderTrips.Remove(id); return; }
 
                 int maxCargo = inv.Backpack?.Contents is not null ? TraderBackpackMaxCargoUnits : TraderMaxCargoUnits;
-                bool loadingTimedOut = world.GameHours - trip.StartedAt > 3.0;
+                bool loadingTimedOut = world.GameHours - trip.StartedAt > 6.0;
 
-                if (!loadingTimedOut && trip.CargoUnits < maxCargo && FindSurplusForTrader(world, town, state, state.TraderGoods, trip.SkippedBoxes) is { } next)
+                // Phase 1A: if carrying a batch picked up for an in-town pack animal, walk to that animal and load its backpack physically.
+                if (!loadingTimedOut && trip.LoadAnimalId != 0 && trip.LoadAnimalHandingOff)
+                {
+                    var ac = world.LastingIds.Find(new LastingId(trip.LoadAnimalId));
+                    int aslot = -1;
+                    bool validAnimal = !ac.IsNone && table.TryResolveNext(ac, out aslot) && table.Next[aslot].Alive
+                        && InTown(table.Next[aslot].Position, town)
+                        && table.Cold(aslot) is { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, InCombat: false, IsImprisoned: false, CarriedBy.IsNone: true } acold
+                        && HasBackpack(acold);
+                    if (!validAnimal || world.Tick > trip.LoadAnimalDeadlineTick)
+                    {
+                        // Keep any already-picked items in trip.Manifest so the trader carries and sells them themselves.
+                        trip.LoadedAnimals.Add(trip.LoadAnimalId);
+                        trip.LoadAnimalId = 0;
+                        trip.LoadAnimalHandingOff = false;
+                        trip.AnimalLoadBatch.Clear();
+                        trip.PathRetries = 0;
+                        return;
+                    }
+                    var apos = table.Next[aslot].Position;
+                    float distAnimal = Vector2.Distance(new Vector2(pos.X, pos.Z), new Vector2(apos.X, apos.Z));
+                    bool sameFloor = MathF.Abs(pos.Y - apos.Y) <= 30f;
+                    if ((distAnimal <= 55f && sameFloor) || (cold.WalkEnd == WalkEnd.Finished && distAnimal <= 95f && sameFloor))
+                    {
+                        int deposited = DepositBatchIntoPackAnimal(world, trip.LoadAnimalId, inv, trip);
+                        int packNow = _packManifests.TryGetValue(trip.LoadAnimalId, out var pm) ? pm.Count : 0;
+                        if (deposited <= 0 || packNow >= 40)
+                            trip.LoadedAnimals.Add(trip.LoadAnimalId);
+                        trip.LoadAnimalId = 0;
+                        trip.LoadAnimalHandingOff = false;
+                        trip.AnimalLoadBatch.Clear();
+                        trip.PathRetries = 0;
+                        trip.LastWalkTick = 0;
+                        return;
+                    }
+                    if (table.Next[slot].Task != (byte)CharacterTask.GoTo)
+                    {
+                        if (table.Next[slot].Task == (byte)CharacterTask.Treat || PlayerOrders.Holds(world, slot) || _treating.ContainsKey(id)) return;
+                        if (world.Tick - trip.LastWalkTick < 150) return;
+                        if (cold.WalkEnd is WalkEnd.Failed or WalkEnd.Finished)
+                        {
+                            trip.PathRetries++;
+                            if (trip.PathRetries >= 5)
+                            {
+                                trip.LoadedAnimals.Add(trip.LoadAnimalId);
+                                trip.LoadAnimalId = 0;
+                                trip.LoadAnimalHandingOff = false;
+                                trip.AnimalLoadBatch.Clear();
+                                trip.PathRetries = 0;
+                                return;
+                            }
+                        }
+                        var step = (trip.PathRetries > 0 && trip.PathRetries % 2 == 1)
+                            ? UnstuckStep(pos, apos, id, trip.PathRetries)
+                            : apos;
+                        WalkTraderTo(world, slot, cold, step);
+                        trip.LastWalkTick = world.Tick;
+                    }
+                    return;
+                }
+
+                // Phase 1B: pick up the next batch from town-stock boxes to physically carry to an in-town Pack animal.
+                if (!loadingTimedOut && FindPackAnimalToLoad(world, town, state.Key, trip.LoadedAnimals) is { } packTarget)
+                {
+                    if (FindSurplusForTrader(world, town, state, state.TraderGoods, trip.SkippedBoxes, trip.SkippedRecords) is { } animalBox)
+                    {
+                        if (world.Buildings.Find(animalBox.BoxId) is { Complete: true } boxSite && world.Machines.Find(animalBox.BoxId)?.Storage is { } boxStock)
+                        {
+                            float bd = Vector2.Distance(new Vector2(pos.X, pos.Z), new Vector2(boxSite.Position.X, boxSite.Position.Z));
+                            bool sameFloor = MathF.Abs(pos.Y - boxSite.Position.Y) <= 30f;
+                            bool reached = (bd <= 38f && sameFloor) || (cold.WalkEnd == WalkEnd.Finished && bd <= 65f && sameFloor);
+                            if (reached)
+                            {
+                                int want = Math.Min(animalBox.Available, Math.Min(packTarget.RemainingCap, maxCargo));
+                                int moved = ItemMoves.Move(boxStock, animalBox.Item, want, inv, null);
+                                if (moved > 0)
+                                {
+                                    world.Machines.Touch();
+                                    trip.CargoUnits += moved;
+                                    trip.AnimalLoadBatch.Clear();
+                                    for (int i = 0; i < moved; i++)
+                                    {
+                                        trip.Manifest.Add(animalBox.Item.Record);
+                                        trip.AnimalLoadBatch.Add(animalBox.Item.Record);
+                                    }
+                                    trip.LoadBox = null;
+                                    trip.LoadAnimalId = packTarget.Id;
+                                    trip.LoadAnimalHandingOff = true;
+                                    trip.LoadAnimalDeadlineTick = world.Tick + 2700;
+                                    trip.PathRetries = 0;
+                                    WalkTraderTo(world, slot, cold, packTarget.Pos);
+                                    trip.LastWalkTick = world.Tick;
+                                    return;
+                                }
+                                // This item did not fit in the trader's own inventory: skip this item record so smaller surplus items can still be loaded.
+                                trip.SkippedRecords.Add(animalBox.Item.Record);
+                                trip.LoadBox = null;
+                                return;
+                            }
+                            else
+                            {
+                                if (trip.LoadBox != animalBox.BoxId)
+                                {
+                                    trip.LoadBox = animalBox.BoxId;
+                                    trip.BoxTriedFlat = false;
+                                    trip.BoxWalkDeadline = world.Tick + Math.Max(2400L, (long)(30f * bd));
+                                    WalkTraderTo(world, slot, cold, boxSite.Position);
+                                    trip.LastWalkTick = world.Tick;
+                                    return;
+                                }
+                                bool walkFailed = cold.WalkEnd == WalkEnd.Failed;
+                                bool walkStuck = world.Tick > trip.BoxWalkDeadline;
+                                if (walkFailed && !trip.BoxTriedFlat)
+                                {
+                                    trip.BoxTriedFlat = true;
+                                    MovementSystem.GoTo(world.Characters, slot, new Vector2(boxSite.Position.X, boxSite.Position.Z), (byte)SpeedMode.Walk);
+                                    trip.LastWalkTick = world.Tick;
+                                    return;
+                                }
+                                if (walkFailed || walkStuck)
+                                {
+                                    trip.SkippedBoxes.Add(animalBox.BoxId);
+                                    trip.LoadBox = null;
+                                    Log($"{town.Name}: trader {cold.Name} could not reach box {animalBox.BoxId} ({(walkFailed ? "path failed" : "timeout")}, dist {bd:0}, dy {MathF.Abs(pos.Y - boxSite.Position.Y):0}), skipping");
+                                    return;
+                                }
+                                if (table.Next[slot].Task != (byte)CharacterTask.GoTo)
+                                {
+                                    WalkTraderTo(world, slot, cold, boxSite.Position);
+                                    trip.LastWalkTick = world.Tick;
+                                }
+                                return;
+                            }
+                        }
+                        else
+                        {
+                            trip.SkippedBoxes.Add(animalBox.BoxId);
+                            return;
+                        }
+                    }
+                }
+
+                // Phase 2: load the trader's own pack from remaining town-stock surplus.
+                if (!loadingTimedOut && trip.Manifest.Count < maxCargo && FindSurplusForTrader(world, town, state, state.TraderGoods, trip.SkippedBoxes, trip.SkippedRecords) is { } next)
                 {
                     if (world.Buildings.Find(next.BoxId) is { Complete: true } boxSite && world.Machines.Find(next.BoxId)?.Storage is { } boxStock)
                     {
@@ -937,7 +1087,7 @@ public sealed partial class FiefdomSystem
                         bool reached = (bd <= 38f && sameFloor) || (cold.WalkEnd == WalkEnd.Finished && bd <= 65f && sameFloor);
                         if (reached)
                         {
-                            int want = Math.Min(next.Available, maxCargo - trip.CargoUnits);
+                            int want = Math.Min(next.Available, maxCargo - trip.Manifest.Count);
                             int moved = ItemMoves.Move(boxStock, next.Item, want, inv, null);
                             if (moved > 0)
                             {
@@ -947,7 +1097,10 @@ public sealed partial class FiefdomSystem
                                 trip.LoadBox = null;
                                 return;
                             }
-                            // Pack is full; proceed outbound with what we loaded.
+                            // Item did not fit in the trader's remaining pack space; skip this item record so smaller items can still fill remaining slots.
+                            trip.SkippedRecords.Add(next.Item.Record);
+                            trip.LoadBox = null;
+                            return;
                         }
                         else
                         {
@@ -955,8 +1108,8 @@ public sealed partial class FiefdomSystem
                             {
                                 trip.LoadBox = next.BoxId;
                                 trip.BoxTriedFlat = false;
-                                trip.BoxWalkDeadline = world.Tick + Math.Max(1800L, (long)(18f * bd));
-                                WalkTraderTo(world, slot, cold, boxSite.Position, (byte)SpeedMode.Run);
+                                trip.BoxWalkDeadline = world.Tick + Math.Max(2400L, (long)(30f * bd));
+                                WalkTraderTo(world, slot, cold, boxSite.Position);
                                 trip.LastWalkTick = world.Tick;
                                 return;
                             }
@@ -965,7 +1118,7 @@ public sealed partial class FiefdomSystem
                             if (walkFailed && !trip.BoxTriedFlat)
                             {
                                 trip.BoxTriedFlat = true;
-                                MovementSystem.GoTo(world.Characters, slot, new Vector2(boxSite.Position.X, boxSite.Position.Z), (byte)SpeedMode.Run);
+                                MovementSystem.GoTo(world.Characters, slot, new Vector2(boxSite.Position.X, boxSite.Position.Z), (byte)SpeedMode.Walk);
                                 trip.LastWalkTick = world.Tick;
                                 return;
                             }
@@ -978,7 +1131,7 @@ public sealed partial class FiefdomSystem
                             }
                             if (table.Next[slot].Task != (byte)CharacterTask.GoTo)
                             {
-                                WalkTraderTo(world, slot, cold, boxSite.Position, (byte)SpeedMode.Run);
+                                WalkTraderTo(world, slot, cold, boxSite.Position);
                                 trip.LastWalkTick = world.Tick;
                             }
                             return;
@@ -991,7 +1144,6 @@ public sealed partial class FiefdomSystem
                     }
                 }
 
-                LoadPackAnimalsForTrader(world, town, state, trip);
                 int bagUnits = CountBackpackTradeGoods(inv, state.TraderGoods) + CountInTownPackAnimalCargo(world, town, state);
                 int totalUnits = Math.Max(trip.CargoUnits, bagUnits);
                 if (totalUnits == 0)
@@ -1004,14 +1156,17 @@ public sealed partial class FiefdomSystem
                 }
 
                 float dist = Vector2.Distance(new Vector2(pos.X, pos.Z), new Vector2(trip.DestinationPos.X, trip.DestinationPos.Z));
-                double abortHours = Math.Clamp(dist / 120.0, 24.0, 96.0);
+                double abortHours = Math.Clamp(dist / 60.0, 36.0, 144.0);
                 trip.Stage = TraderStage.Outbound;
                 trip.StartedAt = world.GameHours;
                 trip.ExpectedArrive = world.GameHours + abortHours;
                 trip.LastWalkTick = 0;
                 trip.PathRetries = 0;
                 trip.LoadBox = null;
-                WalkTraderTo(world, slot, cold, trip.DestinationPos, (byte)SpeedMode.Run);
+                trip.LoadAnimalId = 0;
+                trip.LoadAnimalHandingOff = false;
+                trip.AnimalLoadBatch.Clear();
+                WalkTraderTo(world, slot, cold, trip.DestinationPos);
                 trip.LastWalkTick = world.Tick;
                 state.Tell(world.GameHours, $"{cold.Name} set out for {trip.DestinationName} with {totalUnits} trade goods");
                 Log($"{town.Name}: trader {cold.Name} outbound to {trip.DestinationName} ({totalUnits} units, {dist:0}u away)");
@@ -1062,7 +1217,7 @@ public sealed partial class FiefdomSystem
                     var nextPoint = (trip.PathRetries > 0 && trip.PathRetries % 2 == 1)
                         ? UnstuckStep(pos, trip.DestinationPos, id, trip.PathRetries)
                         : trip.DestinationPos;
-                    WalkTraderTo(world, slot, cold, nextPoint, (byte)SpeedMode.Run);
+                    WalkTraderTo(world, slot, cold, nextPoint);
                     trip.LastWalkTick = world.Tick;
                 }
                 break;
@@ -1147,7 +1302,7 @@ public sealed partial class FiefdomSystem
                         var step = (trip.PathRetries > 0 && trip.PathRetries % 2 == 1)
                             ? UnstuckStep(pos, apos, id, trip.PathRetries)
                             : apos;
-                        WalkTraderTo(world, slot, cold, step, (byte)SpeedMode.Run);
+                        WalkTraderTo(world, slot, cold, step);
                         trip.LastWalkTick = world.Tick;
                     }
                     return;
@@ -1160,9 +1315,9 @@ public sealed partial class FiefdomSystem
                     {
                         trip.PackCatchUpUntil = 0;
                         trip.RelayAnimalId = nextAnimal.Id;
-                        trip.RelayDeadlineTick = world.Tick + 1800;
+                        trip.RelayDeadlineTick = world.Tick + 2700;
                         trip.PathRetries = 0;
-                        WalkTraderTo(world, slot, cold, nextAnimal.Pos, (byte)SpeedMode.Run);
+                        WalkTraderTo(world, slot, cold, nextAnimal.Pos);
                         trip.LastWalkTick = world.Tick;
                         return;
                     }
@@ -1190,7 +1345,7 @@ public sealed partial class FiefdomSystem
                         trip.TargetShopPos = chosen.Pos;
                         trip.TargetShopTerms = chosen.Terms;
                         trip.PathRetries = 0;
-                        WalkTraderTo(world, slot, cold, chosen.Pos, (byte)SpeedMode.Run);
+                        WalkTraderTo(world, slot, cold, chosen.Pos);
                         trip.LastWalkTick = world.Tick;
                         Log($"{town.Name}: trader {cold.Name} heading to open shop {chosen.ShopName} in {trip.DestinationName}");
                         return;
@@ -1225,7 +1380,7 @@ public sealed partial class FiefdomSystem
                         var step = (trip.PathRetries > 0 && trip.PathRetries % 2 == 1)
                             ? UnstuckStep(pos, chosen.Pos, id, trip.PathRetries)
                             : chosen.Pos;
-                        WalkTraderTo(world, slot, cold, step, (byte)SpeedMode.Run);
+                        WalkTraderTo(world, slot, cold, step);
                         trip.LastWalkTick = world.Tick;
                     }
                     return;
@@ -1253,7 +1408,7 @@ public sealed partial class FiefdomSystem
                 }
                 if (table.Next[slot].Task != (byte)CharacterTask.GoTo && world.Tick - trip.LastWalkTick >= 150)
                 {
-                    WalkTraderTo(world, slot, cold, trip.DestinationPos, (byte)SpeedMode.Run);
+                    WalkTraderTo(world, slot, cold, trip.DestinationPos);
                     trip.LastWalkTick = world.Tick;
                 }
                 break;
@@ -1311,7 +1466,7 @@ public sealed partial class FiefdomSystem
                             state.Tell(world.GameHours, $"{cold.Name} is waiting at the bar in {trip.DestinationName} for shops to open");
                             Log($"{town.Name}: trader {cold.Name} waiting at bar {foundBar.BuildingId} in {trip.DestinationName} for shops to open");
                         }
-                        WalkTraderTo(world, slot, cold, foundBar.Pos, (byte)SpeedMode.Walk);
+                        WalkTraderTo(world, slot, cold, foundBar.Pos);
                         trip.LastWalkTick = world.Tick;
                     }
                     else
@@ -1331,7 +1486,7 @@ public sealed partial class FiefdomSystem
                     float distBar = Vector2.Distance(new Vector2(pos.X, pos.Z), new Vector2(trip.WaitBarPos.X, trip.WaitBarPos.Z));
                     if (distBar > 95f && table.Next[slot].Task != (byte)CharacterTask.GoTo && world.Tick - trip.LastWalkTick >= 150)
                     {
-                        WalkTraderTo(world, slot, cold, trip.WaitBarPos, (byte)SpeedMode.Walk);
+                        WalkTraderTo(world, slot, cold, trip.WaitBarPos);
                         trip.LastWalkTick = world.Tick;
                     }
                 }
@@ -1367,7 +1522,7 @@ public sealed partial class FiefdomSystem
                     var nextHome = (trip.PathRetries > 0 && trip.PathRetries % 2 == 1)
                         ? UnstuckStep(pos, homePoint, id, trip.PathRetries)
                         : homePoint;
-                    WalkTraderTo(world, slot, cold, nextHome, (byte)SpeedMode.Run);
+                    WalkTraderTo(world, slot, cold, nextHome);
                     trip.LastWalkTick = world.Tick;
                 }
                 break;
@@ -1559,7 +1714,7 @@ public sealed partial class FiefdomSystem
         return best;
     }
 
-    static void WalkTraderTo(World world, int slot, CharacterCold cold, Vector3 target, byte speedMode)
+    static void WalkTraderTo(World world, int slot, CharacterCold cold, Vector3 target)
     {
         int jobIdx = cold.Jobs.FindIndex(j => j.Type == (TaskType)TraderRow);
         if (jobIdx < 0) return;
@@ -1567,7 +1722,7 @@ public sealed partial class FiefdomSystem
         {
             Job = jobIdx,
             Point = target,
-            Mode = speedMode,
+            Mode = (byte)SpeedMode.Walk,
         });
     }
 
@@ -1576,15 +1731,18 @@ public sealed partial class FiefdomSystem
         var home = Centre(town);
         var pos = world.Characters.Next[slot].Position;
         float returnDist = Vector2.Distance(new Vector2(pos.X, pos.Z), home);
-        double returnHours = Math.Clamp(returnDist / 120.0, 24.0, 96.0);
+        double returnHours = Math.Clamp(returnDist / 60.0, 36.0, 144.0);
         trip.Stage = TraderStage.Returning;
         trip.ExpectedArrive = world.GameHours + returnHours;
         trip.PathRetries = 0;
         trip.TargetShopBuilding = null;
         trip.WaitBarBuilding = null;
         trip.RelayAnimalId = 0;
+        trip.LoadAnimalId = 0;
+        trip.LoadAnimalHandingOff = false;
+        trip.AnimalLoadBatch.Clear();
         var homePoint = new Vector3(home.X, town.Position.Y, home.Y);
-        WalkTraderTo(world, slot, cold, homePoint, (byte)SpeedMode.Run);
+        WalkTraderTo(world, slot, cold, homePoint);
         trip.LastWalkTick = world.Tick;
     }
 
@@ -1675,11 +1833,11 @@ public sealed partial class FiefdomSystem
             trip.Stage = TraderStage.Shopping;
             trip.PackCatchUpUntil = 0;
             trip.RelayAnimalId = relayAnimal.Id;
-            trip.RelayDeadlineTick = world.Tick + 1800;
+            trip.RelayDeadlineTick = world.Tick + 2700;
             trip.TargetShopBuilding = null;
             trip.PathRetries = 0;
             trip.ExpectedArrive = Math.Max(trip.ExpectedArrive, world.GameHours + 4.0);
-            WalkTraderTo(world, slot, cold, relayAnimal.Pos, (byte)SpeedMode.Run);
+            WalkTraderTo(world, slot, cold, relayAnimal.Pos);
             trip.LastWalkTick = world.Tick;
             _dirty = true;
             return;

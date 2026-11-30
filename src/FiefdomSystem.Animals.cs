@@ -598,12 +598,14 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Counts player-packed trade goods currently carried by alive, in-town Pack animals of <paramref name="town"/>.
+    /// Counts player-packed and existing manifest trade goods currently carried by alive, in-town Pack animals of <paramref name="town"/>,
+    /// without double-counting manifest items that also match <see cref="TownState.TraderGoods"/>.
     /// </summary>
     int CountInTownPackAnimalCargo(World world, PlayerTown town, TownState state)
     {
         int total = 0;
         var table = world.Characters;
+        Goods bagAllowed = state.TraderGoods & ~(Goods.Weapons | Goods.Armour);
         foreach (var (aid, rec) in _animals)
         {
             if (rec.Town != state.Key || rec.Role != AnimalRole.Pack) continue;
@@ -612,61 +614,143 @@ public sealed partial class FiefdomSystem
             if (!InTown(table.Next[aslot].Position, town)) continue;
             if (table.Cold(aslot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, IsImprisoned: false, Inventory: { } inv } acold) continue;
             if (!HasBackpack(acold)) continue;
-            total += CountPackAnimalTradeGoods(inv, state.TraderGoods);
+            PrunePackManifest(aid, inv);
+
+            var manifestCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            if (_packManifests.TryGetValue(aid, out var pm))
+            {
+                total += pm.Count;
+                foreach (string r in pm) manifestCounts[r] = manifestCounts.GetValueOrDefault(r) + 1;
+            }
+            if (bagAllowed != Goods.None && inv.Backpack?.Contents is { } bag)
+            {
+                int keepFood = 2;
+                foreach (var item in bag.Items)
+                {
+                    int qty = item.Quantity;
+                    if (manifestCounts.TryGetValue(item.Record, out int used) && used > 0)
+                    {
+                        int sub = Math.Min(used, qty);
+                        manifestCounts[item.Record] = used - sub;
+                        qty -= sub;
+                    }
+                    if (qty <= 0) continue;
+                    if (PriceOf(item) < TraderMinUnitValue || (KindOf(item) & bagAllowed) == 0) continue;
+                    if (KindOf(item) == Goods.Food && keepFood > 0)
+                    {
+                        int save = Math.Min(keepFood, qty);
+                        keepFood -= save;
+                        qty -= save;
+                    }
+                    total += qty;
+                }
+            }
         }
         return total;
     }
 
-    /// <summary>Loads surplus town-stock goods into backpacks of assigned Pack animals that are currently inside town.</summary>
-    void LoadPackAnimalsForTrader(World world, PlayerTown town, TownState state, TraderTrip trip)
+    /// <summary>Prunes stale manifest entries for <paramref name="animalId"/> if items were removed from the animal between trips.</summary>
+    void PrunePackManifest(ulong animalId, Inventory inv)
+    {
+        if (!_packManifests.TryGetValue(animalId, out var manifest) || manifest.Count == 0) return;
+        var present = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var it in inv.Items)
+            if (it.Section == "main" && it.Quantity > 0) present[it.Record] = present.GetValueOrDefault(it.Record) + it.Quantity;
+        if (inv.Backpack?.Contents is { } pbag)
+            foreach (var it in pbag.Items)
+                if (it.Quantity > 0) present[it.Record] = present.GetValueOrDefault(it.Record) + it.Quantity;
+        var kept = new List<string>(manifest.Count);
+        foreach (string r in manifest)
+        {
+            if (present.TryGetValue(r, out int rem) && rem > 0)
+            {
+                kept.Add(r);
+                present[r] = rem - 1;
+            }
+        }
+        manifest.Clear();
+        manifest.AddRange(kept);
+    }
+
+    /// <summary>
+    /// Finds the next eligible in-town Pack animal (conscious, not fighting, not imprisoned, not carried, wearing a backpack, below 40 manifest
+    /// units, and not in <paramref name="done"/>) that the trader should physically load from town stock.
+    /// </summary>
+    (ulong Id, int RemainingCap, Vector3 Pos, string Name)? FindPackAnimalToLoad(World world, PlayerTown town, string townKey, HashSet<ulong> done)
     {
         var table = world.Characters;
         foreach (var (aid, rec) in _animals)
         {
-            if (rec.Town != state.Key || rec.Role != AnimalRole.Pack) continue;
+            if (rec.Town != townKey || rec.Role != AnimalRole.Pack || done.Contains(aid)) continue;
             var ac = world.LastingIds.Find(new LastingId(aid));
             if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive) continue;
-            if (!InTown(table.Next[aslot].Position, town)) continue;
+            var apos = table.Next[aslot].Position;
+            if (!InTown(apos, town)) continue;
             if (table.Cold(aslot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, InCombat: false, IsImprisoned: false, Inventory: { } inv } acold) continue;
             if (!acold.CarriedBy.IsNone || !HasBackpack(acold)) continue;
 
-            var manifest = _packManifests.TryGetValue(aid, out var m) ? m : _packManifests[aid] = [];
-            // Prune stale manifest entries if the player unloaded the animal at home between trips.
-            if (manifest.Count > 0)
+            PrunePackManifest(aid, inv);
+            int current = _packManifests.TryGetValue(aid, out var pm) ? pm.Count : 0;
+            if (current >= 40)
             {
-                var present = new Dictionary<string, int>(StringComparer.Ordinal);
-                foreach (var it in inv.Items)
-                    if (it.Section == "main" && it.Quantity > 0) present[it.Record] = present.GetValueOrDefault(it.Record) + it.Quantity;
-                if (inv.Backpack?.Contents is { } pbag)
-                    foreach (var it in pbag.Items)
-                        if (it.Quantity > 0) present[it.Record] = present.GetValueOrDefault(it.Record) + it.Quantity;
-                var kept = new List<string>(manifest.Count);
-                foreach (string r in manifest)
-                {
-                    if (present.TryGetValue(r, out int rem) && rem > 0)
-                    {
-                        kept.Add(r);
-                        present[r] = rem - 1;
-                    }
-                }
-                manifest.Clear();
-                manifest.AddRange(kept);
+                done.Add(aid);
+                continue;
             }
-            int loaded = manifest.Count;
-            while (loaded < 40 && FindSurplusForTrader(world, town, state, state.TraderGoods) is { } next)
-            {
-                if (world.Machines.Find(next.BoxId)?.Storage is not { } boxStock) break;
-                int want = Math.Min(next.Available, 40 - loaded);
-                int moved = ItemMoves.Move(boxStock, next.Item, want, inv, null);
-                if (moved <= 0) break;
-                world.Machines.Touch();
-                loaded += moved;
-                trip.CargoUnits += moved;
-                for (int i = 0; i < moved; i++) manifest.Add(next.Item.Record);
-            }
-            if (manifest.Count > 0)
-                Log($"{town.Name}: loaded {manifest.Count} surplus goods onto pack animal {rec.Name}");
+            return (aid, 40 - current, apos, rec.Name);
         }
+        return null;
+    }
+
+    /// <summary>
+    /// Physically transfers the items in <see cref="TraderTrip.AnimalLoadBatch"/> from <paramref name="traderInv"/> into pack animal
+    /// <paramref name="animalId"/>'s backpack once the trader has walked up to the animal, updating manifests accordingly.
+    /// Returns the number of units moved into the animal.
+    /// </summary>
+    int DepositBatchIntoPackAnimal(World world, ulong animalId, Inventory traderInv, TraderTrip trip)
+    {
+        var table = world.Characters;
+        var ac = world.LastingIds.Find(new LastingId(animalId));
+        if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive) return 0;
+        if (table.Cold(aslot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, InCombat: false, IsImprisoned: false, Inventory: { } ainv } acold) return 0;
+        if (!acold.CarriedBy.IsNone || !HasBackpack(acold)) return 0;
+
+        var destInv = ainv.Backpack?.Contents ?? ainv;
+        var manifest = _packManifests.TryGetValue(animalId, out var m) ? m : _packManifests[animalId] = [];
+        int capLeft = Math.Max(0, 40 - manifest.Count);
+        if (capLeft <= 0) return 0;
+
+        var wanted = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (string r in trip.AnimalLoadBatch) wanted[r] = wanted.GetValueOrDefault(r) + 1;
+
+        int movedTotal = 0;
+
+        void DepositFrom(Inventory src, bool mainOnly)
+        {
+            for (int i = src.Items.Count - 1; i >= 0 && movedTotal < capLeft; i--)
+            {
+                var item = src.Items[i];
+                if (mainOnly && item.Section != "main") continue;
+                if (!wanted.TryGetValue(item.Record, out int need) || need <= 0) continue;
+                int want = Math.Min(need, capLeft - movedTotal);
+                int moved = ItemMoves.Move(src, item, want, destInv, null);
+                if (moved <= 0) continue;
+                movedTotal += moved;
+                wanted[item.Record] = need - moved;
+                for (int k = 0; k < moved; k++)
+                {
+                    manifest.Add(item.Record);
+                    int idx = trip.Manifest.IndexOf(item.Record);
+                    if (idx >= 0) trip.Manifest.RemoveAt(idx);
+                }
+            }
+        }
+
+        DepositFrom(traderInv, mainOnly: true);
+        if (traderInv.Backpack?.Contents is { } tbag) DepositFrom(tbag, mainOnly: false);
+
+        if (movedTotal > 0)
+            Log($"{trip.Town}: trader physically loaded {movedTotal} goods onto pack animal {_animals.GetValueOrDefault(animalId)?.Name ?? animalId.ToString()} (pack total {manifest.Count})");
+        return movedTotal;
     }
 
     /// <summary>
