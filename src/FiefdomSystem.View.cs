@@ -405,7 +405,7 @@ public sealed partial class FiefdomSystem
         return new TownView(town.Number, town.Name, region?.Name ?? "unknown", state.Open, state.Cap, state.Pace, state.AllowHarmed,
             region is { Harms.Count: > 0 } ? string.Join(", ", region.Harms.Select(SettlerData.NameOf)) : "",
             races, steward, note, pull, reasons, NextGroupText(world, state, groups.Count > 0, homes.Count > 0, free, residents, pull, robotCanCome), residents,
-            homes.Sum(h => h.Beds), free, [.. homes.Select(h => new HomeLine(h.Site.Name, h.Members, h.Beds))], groups, [.. state.News], stewardId,
+            homes.Sum(h => h.Beds), free, [.. homes.Select(h => new HomeLine(EngineHooks.SiteDisplayName(h.Site), h.Members, h.Beds))], groups, [.. state.News], stewardId,
             PostLines(world, town, state, out var unposted), unposted, WorkLines(world, town, state), PeopleLines(world, state),
             _lastBill.GetValueOrDefault(state.Key).Paid, _lastBill.GetValueOrDefault(state.Key).Unpaid, PolicyLines(world, state), captain, captainId,
             state.Uniform.Count == 0 ? "" : UniformNames(state), ComputeBudget(world, state), state.EnslavePrisoners,
@@ -471,7 +471,7 @@ public sealed partial class FiefdomSystem
                 var pay = _pay.GetValueOrDefault(id);
                 if (!c.IsNone) holders.Add(new HolderLine(c, _residents.TryGetValue(id, out var r) ? r.Name : "someone", h.Shift, pay?.Eating ?? false, pay?.Unpaid > 0));
             }
-            string where = first.Parent is { } parent && world.Buildings.Find(parent) is { } outer ? $"in the {outer.Name}" : "outside";
+            string where = first.Parent is { } parent && world.Buildings.Find(parent) is { } outer ? EngineHooks.InBuildingPhrase(outer) : "outside";
             if (posts[0].Kind == PostKind.Counter)
             {
                 var sells = SellsAt(first.Id);
@@ -490,7 +490,26 @@ public sealed partial class FiefdomSystem
             else
             {
                 var custom = FiefdomApi.FindJobKind(posts[0].CustomKind);
-                string name = posts.Count > 1 ? $"{NameOf(posts[0])} x{posts.Count}" : NameOf(posts[0]);
+                string name;
+                if (posts.Count == 1)
+                {
+                    name = NameOf(posts[0]);
+                }
+                else
+                {
+                    var distinctNames = posts.Select(p => EngineHooks.SiteDisplayName(p.Site)).Distinct(StringComparer.Ordinal).ToList();
+                    if (distinctNames.Count == 1)
+                    {
+                        name = $"{NameOf(posts[0])} x{posts.Count}";
+                    }
+                    else
+                    {
+                        var customNames = posts.Select(p => EngineHooks.CustomSiteName(p.Site)).Where(c => !string.IsNullOrEmpty(c)).Distinct(StringComparer.Ordinal).ToList();
+                        string baseLabel = posts[0].CustomKind is not null && custom is not null ? $"{first.Name} ({custom.DisplayName})"
+                            : posts[0].Offer != 0 ? $"{first.Name} ({CaptionOf(posts[0].Offer)})" : first.Name;
+                        name = customNames.Count > 0 ? $"{baseLabel} x{posts.Count} ({string.Join(", ", customNames)})" : $"{baseLabel} x{posts.Count}";
+                    }
+                }
                 string titleKey = custom is not null ? CustomTitleKey(custom.Id) : RecordTitleKey(first.Record, posts[0].Offer);
                 lines.Add(new WorkLine(group.Key, name, where, posts[0].Kind, posts.Sum(p => p.Places),
                     HoursOf(state.Key, group.Key, custom?.DefaultHours ?? Hours.DayAndNight), holders, sites, Goods.None)
@@ -618,10 +637,10 @@ public sealed partial class FiefdomSystem
                 {
                     if (!site.Complete || site.Owner != world.Player.Faction || TownOf(world, site) != town.Number) continue;
                     if (!offer.Buildings.Contains(site.Record)) continue;
-                    string where = site.Parent is { } parent && world.Buildings.Find(parent) is { } outer ? $"in the {outer.Name}" : "outside";
+                    string where = site.Parent is { } parent && world.Buildings.Find(parent) is { } outer ? EngineHooks.InBuildingPhrase(outer) : "outside";
                     string key = $"{AnimalOfferLine}{site.Id}|{offer.Type}";
                     var holders = AnimalHolders(AnimalRole.ModJob, site.Id, offer.Type);
-                    lines.Add(new WorkLine(key, $"{site.Name}: {offer.Caption}", where, PostKind.AnimalOffer, Math.Max(1, holders.Count),
+                    lines.Add(new WorkLine(key, $"{EngineHooks.SiteDisplayName(site)}: {offer.Caption}", where, PostKind.AnimalOffer, Math.Max(1, holders.Count),
                         Hours.DayAndNight, holders, [site.Id], Goods.None));
                 }
             }
@@ -671,7 +690,7 @@ public sealed partial class FiefdomSystem
                     };
                     holders.Add(new HolderLine(m, r.Name, shift, false, _pay.GetValueOrDefault(cold.LastingId.Value)?.Unpaid > 0));
                 }
-            lines.Add(new WorkLine(guardKey, house.Gate ? "Gate guards" : "Patrol guards", $"in the {house.Site.Name}", PostKind.Guard,
+            lines.Add(new WorkLine(guardKey, house.Gate ? "Gate guards" : "Patrol guards", EngineHooks.InBuildingPhrase(house.Site), PostKind.Guard,
                 Math.Max(house.Beds, holders.Count), guardHours, holders, [house.Site.Id], Goods.None)
             {
                 Gate = house.Gate,
@@ -756,7 +775,7 @@ public sealed partial class FiefdomSystem
                 var c = world.LastingIds.Find(new LastingId(id));
                 if (!c.IsNone) holders.Add(new HolderLine(c, _residents.TryGetValue(id, out var r) ? r.Name : "someone", h.Shift));
             }
-            string name = post.Site.Parent is { } parent && world.Buildings.Find(parent) is { } outer ? $"{NameOf(post)} in the {outer.Name}" : NameOf(post);
+            string name = post.Site.Parent is { } parent && world.Buildings.Find(parent) is { } outer ? $"{NameOf(post)} {EngineHooks.InBuildingPhrase(outer)}" : NameOf(post);
             lines.Add(new PostLine(post.Site.Id, name, post.Kind, post.Places, holders,
                 HoldersOn(post, Shift.Day) < post.Places, HoldersOn(post, Shift.Night) < post.Places,
                 post.Kind == PostKind.Counter ? SellsAt(post.Site.Id) : Goods.None));
@@ -888,7 +907,7 @@ public sealed partial class FiefdomSystem
             if (c.IsNone || !table.TryResolveNext(c, out int s) || table.Cold(s) is not { Medical.Dead: false } cold) continue;
             string status = cold.SlaveState >= 2 ? "escaped"
                 : cold.IsImprisoned ? "in cage"
-                : rec.WorkSite.Length > 0 && world.Buildings.Find(rec.WorkSite) is { } site ? $"working at {site.Name} (unpaid)"
+                : rec.WorkSite.Length > 0 && world.Buildings.Find(rec.WorkSite) is { } site ? $"working at {EngineHooks.SiteDisplayName(site)} (unpaid)"
                 : "returning to cage";
             list.Add(new SlaveLine(c, cold.Name, status));
         }

@@ -5,19 +5,49 @@ using System.Reflection.Emit;
 using Meitou.Game.Ui;
 using Meitou.Modding;
 using Meitou.Simulation;
+using Meitou.Simulation.Construction;
 
 namespace Fiefdom;
 
 /// <summary>
 /// Runtime bindings for MeitouClient 0.24.4+ hooks (PR 1721: <c>IInventoryAccessFilter</c> for town slaves and
-/// <c>UiRegistration.AddMapMarkerFilter</c> for hiding town residents on the world map). Compiled once at mod load with zero reflection in the
-/// hot path, while keeping Fiefdom binary-compatible with MeitouClient 0.24.0 through 0.24.3.
+/// <c>UiRegistration.AddMapMarkerFilter</c> for hiding town residents on the world map, plus <c>BuildSite.CustomName</c>). Compiled once at mod
+/// load with zero reflection in the hot path, while keeping Fiefdom binary-compatible with MeitouClient 0.24.0 through 0.24.3.
 /// </summary>
 public static class EngineHooks
 {
     static readonly object s_emitLock = new();
     static Type? s_slaveAccessType;
     static bool s_slaveAccessChecked;
+    static readonly Func<BuildSite, string?> s_customSiteName = BuildCustomSiteNameGetter();
+
+    /// <summary>
+    /// The player-given custom name on <paramref name="site"/> (<c>BuildSite.CustomName</c> in MeitouClient 0.24.4+), or null when unnamed or on
+    /// an older build.
+    /// </summary>
+    public static string? CustomSiteName(BuildSite site) => s_customSiteName(site);
+
+    /// <summary>
+    /// Display name for <paramref name="site"/>: its player-given <c>CustomName</c> when set, else its default <see cref="BuildSite.Name"/>.
+    /// </summary>
+    public static string SiteDisplayName(BuildSite site) =>
+        s_customSiteName(site) is { Length: > 0 } custom ? custom : site.Name;
+
+    /// <summary>
+    /// Location phrase for a workstation or guardhouse inside <paramref name="outer"/>: <c>"in &lt;CustomName&gt;"</c> when the building has a
+    /// custom name, else <c>"in the &lt;Name&gt;"</c>.
+    /// </summary>
+    public static string InBuildingPhrase(BuildSite outer) =>
+        s_customSiteName(outer) is { Length: > 0 } custom ? $"in {custom}" : $"in the {outer.Name}";
+
+    static Func<BuildSite, string?> BuildCustomSiteNameGetter()
+    {
+        var prop = typeof(BuildSite).GetProperty("CustomName", BindingFlags.Public | BindingFlags.Instance);
+        if (prop is null || prop.PropertyType != typeof(string) || prop.GetGetMethod() is null)
+            return static _ => null;
+        var param = Expression.Parameter(typeof(BuildSite), "site");
+        return Expression.Lambda<Func<BuildSite, string?>>(Expression.Property(param, prop), param).Compile();
+    }
 
     /// <summary>
     /// Registers the town-slave inventory access system when the running MeitouClient supplies <c>Meitou.Simulation.Carrying.IInventoryAccessFilter</c>.

@@ -573,11 +573,14 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// A post's name for the news: the furniture's, with another mod's job named after it.
+    /// A post's name for the interface and news: the furniture's custom or default name, with another mod's job named after it.
     /// </summary>
-    static string NameOf(WorkPost post) =>
-        post.CustomKind is not null && FiefdomApi.FindJobKind(post.CustomKind) is { } kind ? $"{post.Site.Name} ({kind.DisplayName})"
-        : post.Offer != 0 ? $"{post.Site.Name} ({CaptionOf(post.Offer)})" : post.Site.Name;
+    static string NameOf(WorkPost post)
+    {
+        string siteName = EngineHooks.SiteDisplayName(post.Site);
+        return post.CustomKind is not null && FiefdomApi.FindJobKind(post.CustomKind) is { } kind ? $"{siteName} ({kind.DisplayName})"
+            : post.Offer != 0 ? $"{siteName} ({CaptionOf(post.Offer)})" : siteName;
+    }
 
     /// <summary>
     /// The name of a holder's post for the news, or "building" when it is gone.
@@ -1051,5 +1054,5 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// A building's name, or "building" when it is gone.
     /// </summary>
-    static string NameOfSite(World world, string site) => world.Buildings.Find(site)?.Name ?? "building";
+    static string NameOfSite(World world, string site) => world.Buildings.Find(site) is { } s ? EngineHooks.SiteDisplayName(s) : "building";
 }
