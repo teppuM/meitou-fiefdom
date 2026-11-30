@@ -115,13 +115,51 @@ public sealed partial class FiefdomSystem : IStorageFilter, IStoragePriority, ID
     volatile TownStores _stores = TownStores.Empty;
 
     /// <summary>
-    /// Characters currently carrying cargo for a Fiefdom errand (active town traders, porters and jailors), whose carried items are kept out of
-    /// automatic resource ditching. Replaced atomically once a game second for lock-free parallel reads.
+    /// Characters whose carried items are kept out of automatic resource ditching (all assigned caravan traders, plus active porters, jailors and
+    /// beast handlers). Replaced atomically once a game second for lock-free parallel reads.
     /// </summary>
     volatile HashSet<CharacterId> _keepDitch = [];
 
     /// <summary>
-    /// Keeps carried items with active town traders, porters and jailors so resident resource ditching never dumps their active cargo.
+    /// Per-world lookup from <see cref="World"/> to its <see cref="FiefdomSystem"/> so <see cref="IsTownSlave"/> stays strictly per-world even
+    /// when multiple worlds run concurrently in one process.
+    /// </summary>
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<World, FiefdomSystem> s_byWorld = new();
+
+    /// <summary>
+    /// Live enslaved town workers' <see cref="CharacterId"/>s in this world, for lock-free reads by the inventory access hook.
+    /// </summary>
+    volatile HashSet<CharacterId> _townSlaveIds = [];
+
+    /// <summary>
+    /// Whether <paramref name="target"/> is currently a managed Fiefdom town slave in <paramref name="world"/> (lock-free, safe on any thread).
+    /// </summary>
+    public static bool IsTownSlave(World world, CharacterId target)
+    {
+        if (!s_byWorld.TryGetValue(world, out var sys)) return false;
+        var set = sys._townSlaveIds;
+        return set.Count > 0 && set.Contains(target);
+    }
+
+    /// <summary>
+    /// Live Fiefdom residents, animals and town slaves' <see cref="CharacterId"/>s, for lock-free reads on the host thread by the world map marker
+    /// filter (<c>UiRegistration.AddMapMarkerFilter</c>).
+    /// </summary>
+    internal static volatile HashSet<CharacterId> MapHiddenCharacters = [];
+
+    /// <summary>
+    /// Immediately adds <paramref name="lastingId"/> to <see cref="_keepDitch"/> so a newly assigned trader never gets hijacked by resource ditching
+    /// before the next 1-second <see cref="BuildStores"/> refresh.
+    /// </summary>
+    void ProtectFromDitchNow(World world, ulong lastingId)
+    {
+        if (world.LastingIds.Find(new LastingId(lastingId)) is not { IsNone: false } c) return;
+        var next = new HashSet<CharacterId>(_keepDitch) { c };
+        _keepDitch = next;
+    }
+
+    /// <summary>
+    /// Keeps carried items with town traders, porters, jailors and beast handlers so resident resource ditching never dumps their cargo.
     /// </summary>
     public bool Keeps(World world, in DitchItemAsk ask) => _keepDitch.Count > 0 && _keepDitch.Contains(ask.Character);
 
@@ -146,13 +184,15 @@ public sealed partial class FiefdomSystem : IStorageFilter, IStoragePriority, ID
     /// </summary>
     void BuildStores(World world)
     {
-        if (_traderTrips.Count == 0 && _rounds.Count == 0 && _jailorRounds.Count == 0 && _handlerRounds.Count == 0)
+        if (_traders.Count == 0 && _traderTrips.Count == 0 && _rounds.Count == 0 && _jailorRounds.Count == 0 && _handlerRounds.Count == 0)
         {
             if (_keepDitch.Count > 0) _keepDitch = [];
         }
         else
         {
             var keep = new HashSet<CharacterId>();
+            foreach (ulong id in _traders.Keys)
+                if (world.LastingIds.Find(new LastingId(id)) is { IsNone: false } c) keep.Add(c);
             foreach (ulong id in _traderTrips.Keys)
                 if (world.LastingIds.Find(new LastingId(id)) is { IsNone: false } c) keep.Add(c);
             foreach (ulong id in _rounds.Keys)
@@ -162,6 +202,36 @@ public sealed partial class FiefdomSystem : IStorageFilter, IStoragePriority, ID
             foreach (ulong id in _handlerRounds.Keys)
                 if (world.LastingIds.Find(new LastingId(id)) is { IsNone: false } c) keep.Add(c);
             _keepDitch = keep;
+        }
+
+        // Refresh per-world lock-free CharacterId sets for the PR 1721 inventory access and world map marker filter hooks.
+        s_byWorld.AddOrUpdate(world, this);
+        if (_slaves.Count == 0)
+        {
+            if (_townSlaveIds.Count > 0) _townSlaveIds = [];
+        }
+        else
+        {
+            var slaveSet = new HashSet<CharacterId>();
+            foreach (ulong id in _slaves.Keys)
+                if (world.LastingIds.Find(new LastingId(id)) is { IsNone: false } c) slaveSet.Add(c);
+            _townSlaveIds = slaveSet;
+        }
+
+        if (_residents.Count == 0 && _animals.Count == 0 && _slaves.Count == 0)
+        {
+            if (MapHiddenCharacters.Count > 0) MapHiddenCharacters = [];
+        }
+        else
+        {
+            var hidden = new HashSet<CharacterId>();
+            foreach (ulong id in _residents.Keys)
+                if (world.LastingIds.Find(new LastingId(id)) is { IsNone: false } c) hidden.Add(c);
+            foreach (ulong id in _animals.Keys)
+                if (world.LastingIds.Find(new LastingId(id)) is { IsNone: false } c) hidden.Add(c);
+            foreach (ulong id in _slaves.Keys)
+                if (world.LastingIds.Find(new LastingId(id)) is { IsNone: false } c) hidden.Add(c);
+            MapHiddenCharacters = hidden;
         }
 
         var squads = SquadTowns(world);

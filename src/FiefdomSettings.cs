@@ -90,4 +90,10 @@ public sealed class FiefdomSettings
     /// </summary>
     [Setting("Beast handler training cap (0 to turn off)", Hint = "Maximum skill level a town Beast handler can coach town animals up to (combat and physical skills). 0 disables beast training.", Min = 0, Max = 50, Step = 5)]
     public int BeastTrainingCap { get; set; } = 25;
+
+    /// <summary>
+    /// Whether to hide unselected Fiefdom town residents, guards, merchants, animals, and town slaves' blue dots on the world map (requires MeitouClient 0.24.4+).
+    /// </summary>
+    [Setting("Hide town residents on the world map", Hint = "Hides Fiefdom residents, guards, merchants, town animals, and town slaves on the world map (selected characters still show). Requires MeitouClient 0.24.4 or newer.")]
+    public bool HideSettlersOnMap { get; set; } = false;
 }

@@ -721,6 +721,8 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _jailorRounds.Clear();
         _slaves.Clear();
         _slaveUnwatchedSince.Clear();
+        _townSlaveIds = [];
+        MapHiddenCharacters = [];
         _animals.Clear();
         _handlers.Clear();
         _handlerRounds.Clear();

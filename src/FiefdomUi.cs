@@ -110,6 +110,7 @@ sealed class FiefdomUi : IUiExtension
         registration.AddCharacterMenuVerbs(MenuRows);
         registration.AddText(FiefdomSystem.FormatShownText);
         FiefdomSystem.BindTextRefresh(registration.RefreshText);
+        EngineHooks.RegisterMapMarkerFilter(registration);
 
         var buttonStyle = new UiStyle { Skin = "Kenshi_Button1Skin", Text = Ink, TextAlign = "Center", FontName = "Kenshi_PaintedTextFont_Medium" };
         var keys = new Keys(

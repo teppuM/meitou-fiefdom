@@ -37,6 +37,7 @@ public sealed class FiefdomMod : IMod
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.StandPostRow, "Working at post");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.BeastHandlerRow, "Tending beasts");
         context.AddSystem(FiefdomSystem.ModId, FiefdomSystem.Create, SystemAnchor.End);
+        EngineHooks.RegisterSlaveInventoryAccess(context);
         context.AddUi(new FiefdomUi());
         context.AddDebugCommand("Fiefdom: bring settlers now", BringNow);
         context.AddDebugCommand("Fiefdom: plan beds in homes (testing)", PlanBedsNow, hasField: true);
