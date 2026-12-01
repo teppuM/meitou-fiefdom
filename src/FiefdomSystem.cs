@@ -156,6 +156,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     readonly ConstructionSystem? _construction;
     readonly ProductionSystem? _production;
     readonly TradeSystem? _trade;
+    readonly Meitou.Simulation.Carrying.CarrySystem? _carry;
 
     /// <summary>
     /// A system for one world.
@@ -170,6 +171,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _construction = context.Find<ConstructionSystem>();
         _production = context.Find<ProductionSystem>();
         _trade = context.Find<TradeSystem>();
+        _carry = context.Find<Meitou.Simulation.Carrying.CarrySystem>();
         JobOffers.Bind(_player);
     }
 
@@ -410,6 +412,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             StepCosmeticPosts(world);
             StepJailors(world);
             StepSlaves(world);
+            StepCorpseDisposal(world);
             StepTraders(world);
             StepAnimals(world);
         }

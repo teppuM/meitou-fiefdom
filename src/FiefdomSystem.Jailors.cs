@@ -403,6 +403,7 @@ public sealed partial class FiefdomSystem
                 if (!_jailorRounds.TryGetValue(id, out var round))
                 {
                     if (!cold.InCombat && cold.Medical is not { Incapacitated: true } && !cold.IsImprisoned
+                        && !_corpseJobs.ContainsKey(id)
                         && PlanJailorRound(world, town, TownOf(key)) is { } planned)
                     {
                         _jailorRounds[id] = planned;

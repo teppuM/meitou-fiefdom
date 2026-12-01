@@ -172,6 +172,27 @@ public sealed partial class FiefdomSystem
             if (Vector2.DistanceSquared(new(at.X, at.Z), centre) > r2) continue;
             list.Add(id);
         }
+
+        // Also feed hungry living prisoners held in our town's cages when the town has no assigned jailor.
+        bool hasJailor = false;
+        foreach (var jk in _jailors.Values)
+            if (jk == key) { hasJailor = true; break; }
+        if (!hasJailor)
+        {
+            for (int s = 0; s < table.HighWater; s++)
+            {
+                if (!table.Next[s].Alive || table.Cold(s) is not { IsPlayer: false, IsImprisoned: true, InWhat: { } cageId } pc) continue;
+                if (pc.Medical is not { Dead: false } med || med.Hunger >= BringFoodBelow) continue;
+                if (pc.Inventory is not { } pinv || pinv.Items.Any(i => i.IsFood)) continue;
+                if (world.Buildings.Find(cageId) is not { Complete: true } cageSite
+                    || cageSite.Owner != world.Player.Faction || TownOf(world, cageSite) != town.Number) continue;
+                var cid = table.IdOf(s);
+                if (IsClaimedByOtherJailor(cid)) continue;
+                ulong pid = world.LastingIds.GetOrGive(cid).Value;
+                if (served.Contains(pid)) continue;
+                list.Add(pid);
+            }
+        }
         return list;
     }
 
@@ -305,7 +326,7 @@ public sealed partial class FiefdomSystem
                     {
                         _rounds[id] = round;
                         served.UnionWith(round.To);
-                        Log($"{cold.Name}: meal round to {string.Join(", ", round.To.Select(t => _residents[t].Name))}{(round.Box is { } b ? $" via {b}" : "")}");
+                        Log($"{cold.Name}: meal round to {string.Join(", ", round.To.Select(t => _residents.TryGetValue(t, out var rn) ? rn.Name : $"prisoner {t}"))}{(round.Box is { } b ? $" via {b}" : "")}");
                         DecisionSystem.Request(world, slot);
                         continue;
                     }

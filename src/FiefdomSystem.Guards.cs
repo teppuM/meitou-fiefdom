@@ -1,7 +1,9 @@
 using System.Numerics;
 using Meitou.Data.Gameplay.Ai;
+using Meitou.Data.World;
 using Meitou.Simulation;
 using Meitou.Simulation.Ai;
+using Meitou.Simulation.Carrying;
 using Meitou.Simulation.Construction;
 using Meitou.Simulation.Factions;
 using Meitou.Simulation.Items;
@@ -9,6 +11,7 @@ using Meitou.Simulation.Locks;
 using Meitou.Simulation.Movement;
 using Meitou.Simulation.Player;
 using Meitou.Simulation.Population;
+using Meitou.Simulation.Production;
 
 namespace Fiefdom;
 
@@ -516,7 +519,7 @@ public sealed partial class FiefdomSystem
                     if (!table.TryResolveNext(m, out int slot) || !table.Next[slot].Alive) continue;
                     if (table.Cold(slot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, LastingId.IsNone: false } cold) continue;
                     ulong id = cold.LastingId.Value;
-                    if (cold.InCombat || _treating.ContainsKey(id) || _kitTrips.ContainsKey(id) || _bedHealing.ContainsKey(id) || _hunts.ContainsKey(m)) continue;
+                    if (cold.InCombat || _treating.ContainsKey(id) || _kitTrips.ContainsKey(id) || _bedHealing.ContainsKey(id) || _corpseJobs.ContainsKey(id) || _hunts.ContainsKey(m)) continue;
                     if (_pay.TryGetValue(id, out var pay) && pay.Unpaid > 0) continue;
 
                     bool onShift = hours switch
@@ -585,4 +588,251 @@ public sealed partial class FiefdomSystem
             if (!standing && FindTown(world, r.Town) is { } town) Release(world, town, id);
         }
     }
+
+    #region Corpse disposal (caged dead and bodies in town)
+
+    sealed class CorpseJob
+    {
+        public CharacterId Corpse;
+        public string CorpseName = "";
+        public string? FurnaceId;
+        public Vector3 DumpPoint;
+        public bool PickedUp;
+        public long WalkLimit;
+    }
+
+    readonly Dictionary<ulong, CorpseJob> _corpseJobs = [];
+    readonly Dictionary<CharacterId, long> _corpseRetry = [];
+
+    /// <summary>
+    /// Town guards (and free jailors) clear dead bodies from town cages and off the ground inside town: into a complete Corpse Furnace when the
+    /// town has one, otherwise carried outside the town perimeter and dropped so they decay normally.
+    /// </summary>
+    void StepCorpseDisposal(World world)
+    {
+        var table = world.Characters;
+
+        // Prune expired retries.
+        foreach (var (cid, until) in _corpseRetry.ToList())
+            if (until <= world.Tick || !table.IsAlive(cid)) _corpseRetry.Remove(cid);
+
+        // Advance active corpse disposal jobs.
+        foreach (var (guardId, job) in _corpseJobs.ToList())
+        {
+            var gc = world.LastingIds.Find(new LastingId(guardId));
+            if (gc.IsNone || !table.TryResolveNext(gc, out int slot) || !table.Next[slot].Alive
+                || table.Cold(slot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold
+                || cold.InCombat || (_pay.TryGetValue(guardId, out var pay) && pay.Unpaid > 0))
+            {
+                _corpseJobs.Remove(guardId);
+                continue;
+            }
+
+            if (!table.TryResolveNext(job.Corpse, out int bslot) || !table.Next[bslot].Alive
+                || table.Cold(bslot) is not { Medical.Dead: true })
+            {
+                _corpseJobs.Remove(guardId);
+                continue;
+            }
+
+            if (!job.PickedUp)
+            {
+                if (cold.Carrying == job.Corpse)
+                {
+                    job.PickedUp = true;
+                    job.WalkLimit = world.Tick + 3600;
+                    Vector3 dest = job.FurnaceId is { } f0 && world.Buildings.Find(f0) is { Complete: true, Destroyed: false } fs0
+                        ? fs0.Position : job.DumpPoint;
+                    world.GiveOrder(gc, TaskType.MoveCusOrdered, point: dest);
+                    continue;
+                }
+                if (world.Tick > job.WalkLimit)
+                {
+                    if (PlayerOrders.Holds(world, slot)) world.Commands.Enqueue(new StopCommand([gc]) { Tick = world.Tick + 1 });
+                    _corpseRetry[job.Corpse] = world.Tick + 900;
+                    _corpseJobs.Remove(guardId);
+                }
+                continue;
+            }
+
+            if (cold.Carrying != job.Corpse)
+            {
+                _corpseJobs.Remove(guardId);
+                continue;
+            }
+
+            var pos = table.Next[slot].Position;
+            if (job.FurnaceId is { } fid && world.Buildings.Find(fid) is { Complete: true, Destroyed: false } furnace)
+            {
+                if (Vector2.Distance(new(pos.X, pos.Z), new(furnace.Position.X, furnace.Position.Z)) <= 32f)
+                {
+                    if (_carry is not null
+                        && CorpseDisposal.Feed(world, _carry, slot, furnace.Position, "Incinerated"))
+                    {
+                        Log($"{cold.Name}: incinerated corpse {job.CorpseName} in {furnace.Name}");
+                    }
+                    else
+                    {
+                        world.GiveOrder(gc, TaskType.PutDownObject, point: pos);
+                    }
+                    _corpseJobs.Remove(guardId);
+                    continue;
+                }
+                if (table.Next[slot].Task != (byte)CharacterTask.GoTo)
+                    world.GiveOrder(gc, TaskType.MoveCusOrdered, point: furnace.Position);
+            }
+            else
+            {
+                if (Vector2.Distance(new(pos.X, pos.Z), new(job.DumpPoint.X, job.DumpPoint.Z)) <= 36f)
+                {
+                    var put = world.GiveOrder(gc, TaskType.PutDownObject, point: pos);
+                    if (put.Verdict != OrderVerdict.Run) _carry?.LetGo(world, slot);
+                    Log($"{cold.Name}: dumped corpse {job.CorpseName} outside town");
+                    _corpseJobs.Remove(guardId);
+                    continue;
+                }
+                if (table.Next[slot].Task != (byte)CharacterTask.GoTo)
+                    world.GiveOrder(gc, TaskType.MoveCusOrdered, point: job.DumpPoint);
+            }
+
+            if (world.Tick > job.WalkLimit)
+            {
+                var put = world.GiveOrder(gc, TaskType.PutDownObject, point: pos);
+                if (put.Verdict != OrderVerdict.Run) _carry?.LetGo(world, slot);
+                _corpseRetry[job.Corpse] = world.Tick + 900;
+                _corpseJobs.Remove(guardId);
+            }
+        }
+
+        // Assign new corpse jobs (and adopt any guard/jailor still carrying a dead body after a reload) every 3 seconds (90 ticks).
+        if (world.Tick % 90 != 0) return;
+
+        var claimed = new HashSet<CharacterId>(_corpseJobs.Values.Select(j => j.Corpse));
+        foreach (var (town, state) in LiveTowns(world))
+        {
+            if (_mustered.ContainsKey(state.Key)) continue;
+
+            var centre = Centre(town);
+            float r2 = town.Radius * town.Radius;
+
+            // Find a complete player-owned Corpse Furnace in this town, if one exists.
+            string? furnaceId = null;
+            foreach (var m in world.Machines.All)
+            {
+                if (m.Data.Function != TownBuildings.CorpseDisposalFunction) continue;
+                if (world.Buildings.Find(m.Site) is not { Complete: true, Destroyed: false } fsite) continue;
+                if (fsite.Owner != world.Player.Faction || TownOf(world, fsite) != town.Number) continue;
+                furnaceId = fsite.Id;
+                break;
+            }
+
+            // Adopt any guard or jailor carrying a dead body without an active corpse job (e.g. after save/reload).
+            foreach (var (id, resident) in _residents)
+            {
+                if (resident.Town != state.Key || _corpseJobs.ContainsKey(id)) continue;
+                if (!IsGuard(id) && !_jailors.ContainsKey(id)) continue;
+                var c = world.LastingIds.Find(new LastingId(id));
+                if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) continue;
+                if (table.Cold(slot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold) continue;
+                if (cold.Carrying.IsNone || !table.TryResolveNext(cold.Carrying, out int bs) || !table.Next[bs].Alive) continue;
+                if (table.Cold(bs) is not { Medical.Dead: true } deadBody) continue;
+                var at = table.Next[slot].Position;
+                Vector2 dir = new Vector2(at.X - centre.X, at.Z - centre.Y);
+                dir = dir.LengthSquared() < 1f ? new Vector2(1f, 0f) : Vector2.Normalize(dir);
+                var dump = new Vector3(centre.X + dir.X * (town.Radius + 130f), at.Y, centre.Y + dir.Y * (town.Radius + 130f));
+                _corpseJobs[id] = new CorpseJob
+                {
+                    Corpse = cold.Carrying,
+                    CorpseName = deadBody.Name,
+                    FurnaceId = furnaceId,
+                    DumpPoint = dump,
+                    PickedUp = true,
+                    WalkLimit = world.Tick + 3600,
+                };
+                claimed.Add(cold.Carrying);
+            }
+
+            // Priority 1: dead occupants stuck inside player-owned cages in this town (caged corpses never decay; unlock player cage if locked).
+            var corpses = new List<(CharacterId Id, Vector3 Pos, string Name, Fixture? Cage)>();
+            foreach (var f in world.Fixtures.All)
+            {
+                if (f.Kind != FixtureKind.Cage || f.Owner != world.Player.Faction || f.Occupant.IsNone) continue;
+                if (claimed.Contains(f.Occupant) || _corpseRetry.ContainsKey(f.Occupant)) continue;
+                if (world.Buildings.Find(f.Id) is not { Complete: true } csite || TownOf(world, csite) != town.Number) continue;
+                if (!table.TryResolveNext(f.Occupant, out int s) || !table.Next[s].Alive) continue;
+                if (table.Cold(s) is not { Medical.Dead: true, Race.Carriable: true } body || !body.CarriedBy.IsNone) continue;
+                corpses.Add((f.Occupant, f.Position, body.Name, f));
+                claimed.Add(f.Occupant);
+            }
+
+            // Priority 2: dead non-player bodies lying on the ground inside town.
+            for (int s = 0; s < table.HighWater; s++)
+            {
+                if (!table.Next[s].Alive || table.Cold(s) is not { IsPlayer: false, Medical.Dead: true, IsImprisoned: false } body) continue;
+                if (!body.CarriedBy.IsNone || !CarrySystem.CanBeLifted(body)) continue;
+                var cid = table.IdOf(s);
+                if (claimed.Contains(cid) || _corpseRetry.ContainsKey(cid)) continue;
+                var pos = table.Next[s].Position;
+                if (Vector2.DistanceSquared(new(pos.X, pos.Z), centre) > r2) continue;
+                corpses.Add((cid, pos, body.Name, null));
+                claimed.Add(cid);
+            }
+            if (corpses.Count == 0) continue;
+
+            // Gather free awake guards (and jailors) inside this town.
+            var workers = new List<(ulong Id, CharacterId C, Vector3 Pos)>();
+            foreach (var (id, resident) in _residents)
+            {
+                if (resident.Town != state.Key) continue;
+                if (!IsGuard(id) && !_jailors.ContainsKey(id)) continue;
+                if (_corpseJobs.ContainsKey(id) || _treating.ContainsKey(id) || _kitTrips.ContainsKey(id)
+                    || _bedHealing.ContainsKey(id) || _jailorRounds.ContainsKey(id)) continue;
+                if (_pay.TryGetValue(id, out var pay) && pay.Unpaid > 0) continue;
+                var c = world.LastingIds.Find(new LastingId(id));
+                if (c.IsNone || _hunts.ContainsKey(c) || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) continue;
+                if (table.Cold(slot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold) continue;
+                if (cold.InCombat || !cold.Carrying.IsNone || table.Next[slot].Task == (byte)CharacterTask.Sleep) continue;
+                if (PlayerOrders.Holds(world, slot)) continue;
+                var at = table.Next[slot].Position;
+                if (!InTown(at, town)) continue;
+                workers.Add((id, c, at));
+            }
+            if (workers.Count == 0) continue;
+
+            foreach (var corpse in corpses)
+            {
+                if (workers.Count == 0) break;
+                int best = 0;
+                for (int i = 1; i < workers.Count; i++)
+                    if (Vector3.DistanceSquared(workers[i].Pos, corpse.Pos) < Vector3.DistanceSquared(workers[best].Pos, corpse.Pos)) best = i;
+                var w = workers[best];
+                workers.RemoveAt(best);
+
+                // Unlock our own cage if locked so LiftOut succeeds on the dead prisoner.
+                if (corpse.Cage is { Lock.Locked: true } lockedCage) lockedCage.Lock.Locked = false;
+
+                // Dump point outside town when no Corpse Furnace exists.
+                Vector2 dir = new Vector2(corpse.Pos.X - centre.X, corpse.Pos.Z - centre.Y);
+                if (dir.LengthSquared() < 1f) dir = new Vector2(1f, 0f);
+                else dir = Vector2.Normalize(dir);
+                float dx = centre.X + dir.X * (town.Radius + 130f);
+                float dz = centre.Y + dir.Y * (town.Radius + 130f);
+                float dy = corpse.Pos.Y;
+
+                _corpseJobs[w.Id] = new CorpseJob
+                {
+                    Corpse = corpse.Id,
+                    CorpseName = corpse.Name,
+                    FurnaceId = furnaceId,
+                    DumpPoint = new Vector3(dx, dy, dz),
+                    PickedUp = false,
+                    WalkLimit = world.Tick + 1800,
+                };
+                world.Commands.Enqueue(new PickUpOrder([w.C], corpse.Id) { Tick = world.Tick + 1 });
+                Log($"{town.Name}: {_residents[w.Id].Name} sent to dispose of corpse {corpse.Name} ({(furnaceId is not null ? "corpse furnace" : "outside town")})");
+            }
+        }
+    }
+
+    #endregion
 }

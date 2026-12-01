@@ -8,13 +8,12 @@ namespace Fiefdom;
 
 /// <summary>
 /// Fiefdom's interface. One line on the outpost panel: "Make a town" on an outpost that is not one, "Town window" on one that is, which opens the
-/// Fiefdom window with five tabs: the town's buildings and storage, its settler settings and steward, the races it lets in, its residents,
-/// groups at the gate and news, and its work posts. On the panel of a selected building in a Fiefdom town, two buttons switch its rules
-/// (residents live here; every box inside is town stock); on a storage box's panel, one button switches it between town stock and the player's
-/// own. A notice at the top of the screen asks about a group waiting at a town while the
-/// window is closed. Right-clicking one of the player's characters in a town offers Make steward (or Stop being steward), and a resident offers
-/// Evict, which asks first. Everything here runs on the interface's thread: it reads only <see cref="FiefdomSystem.View"/> and the contexts it is
-/// given, and changes the world only by queueing commands.
+/// Fiefdom window with five tabs: Overview, Work, Residents, Settlers (including allowed races), and Policies. On the panel of a selected building
+/// in a Fiefdom town, two buttons switch its rules (residents live here; every box inside is town stock); on a storage box's panel, one button
+/// switches it between town stock and the player's own. A notice at the top of the screen asks about a group waiting at a town while the window is
+/// closed. Right-clicking one of the player's characters in a town offers Make steward (or Stop being steward), and a resident offers Evict, which
+/// asks first. Everything here runs on the interface's thread: it reads only <see cref="FiefdomSystem.View"/> and the contexts it is given, and
+/// changes the world only by queueing commands.
 /// </summary>
 sealed class FiefdomUi : IUiExtension
 {
@@ -38,46 +37,42 @@ sealed class FiefdomUi : IUiExtension
     static Confirm? s_confirm;
 
     /// <summary>
-    /// The tabs' names.
+    /// The five top-level tabs' names.
     /// </summary>
-    static readonly string[] Tabs = ["Town", "Settlers", "Races", "Residents", "Work", "Policies"];
+    static readonly string[] Tabs = ["Overview", "Work", "Residents", "Settlers", "Policies"];
 
     /// <summary>
-    /// The Races tab's page, and how many rows of it fit on one page.
+    /// Work tab state: search query, occupancy filter (0 All, 1 Open, 2 Assigned), sort mode (0 By Type, 1 Alphabetical, 2 By Building),
+    /// category filter (0 All, 1 Production, 2 Shops, 3 Defense, 4 Town Roles, 5 Animals), selected work line key, and whether the inline
+    /// "Assign by name" picker is expanded.
     /// </summary>
-    static int s_racePage;
-    const int RaceRowsPerPage = 12;
-
-    /// <summary>
-    /// The Work tab's page, how many lines fit on one, whether it shows only lines with places open, the line whose people are shown (null: the
-    /// list), and whether the people view is listing residents to add.
-    /// </summary>
-    static int s_workPage;
-    const int LinesPerPage = 10;
-    static bool s_openOnly;
+    static string s_workSearch = "";
+    static int s_workFilter;
+    static int s_workSort;
+    static int s_workCat;
     static string? s_line;
     static bool s_picking;
 
     /// <summary>
-    /// The Residents tab's page of people, and how many fit on one.
+    /// Residents tab state: sub-tab (0 People, 1 Homes, 2 Animals, 3 Slaves), search query, and status filter (0 All, 1 Working, 2 Idle).
     /// </summary>
-    static int s_peoplePage;
-    const int PeoplePerPage = 12;
-    static int s_slavePage;
-    static int s_animalPage;
-    const int SlavesPerPage = 12;
+    static int s_resSubTab;
+    static string s_resSearch = "";
+    static int s_resFilter;
 
     /// <summary>
-    /// The Policies tab's page and how many races a page shows.
+    /// Policies tab state: search query for races seen near town.
     /// </summary>
-    static int s_policyPage;
-    const int PoliciesPerPage = 12;
+    static string s_policySearch = "";
 
     /// <summary>
     /// Live text-box drafts for job title editors (keyed by title key), so typing is responsive even while paused and spaces are preserved mid-word.
     /// </summary>
     static readonly Dictionary<string, JobTitle> s_titleDrafts = new(StringComparer.Ordinal);
     static bool s_editCaptainTitle;
+
+    static readonly string[] WorkCategoryNames = ["All", "Production", "Shops", "Defense", "Town Roles", "Animals"];
+    static readonly string[] WorkSortLabels = ["Sort: By Type", "Sort: A to Z", "Sort: By Building"];
 
     /// <summary>
     /// The extension's id (its registrations' prefix).
@@ -89,15 +84,25 @@ sealed class FiefdomUi : IUiExtension
     #region Registration
 
     /// <summary>
-    /// The text colours: the game's panel ink, a dimmer one for notes, and the lit button's.
+    /// The text colours: the game's panel ink, a dimmer one for notes, the lit button's gold, and subtle status colours.
     /// </summary>
-    static readonly Vector4 Ink = new(0.86f, 0.82f, 0.71f, 1), Dim = new(0.62f, 0.59f, 0.52f, 1), Lit = new(1f, 0.85f, 0.45f, 1);
+    static readonly Vector4 Ink = new(0.86f, 0.82f, 0.71f, 1),
+        Dim = new(0.62f, 0.59f, 0.52f, 1),
+        Lit = new(1f, 0.85f, 0.45f, 1),
+        Good = new(0.56f, 0.79f, 0.48f, 1),
+        Bad = new(0.88f, 0.51f, 0.46f, 1);
+
+    const string HexInk = "#DBD1B5", HexBright = "#F2E6C8", HexDim = "#9C937E", HexGold = "#FFD973", HexGood = "#8EC97A", HexBad = "#E08275";
 
     /// <summary>
     /// The style and action keys, and the node ids.
     /// </summary>
-    sealed record Keys(string Panel, string Title, string Text, string LitText, string CenterText, string Note, string Button, string Chosen, string Small, string SmallChosen,
-        string Input, string Backdrop,
+    sealed record Keys(
+        string Panel, string Card, string HeaderBar, string Pill, string GroupHead, string NoticeBar,
+        string RowEven, string RowOdd, string RowSelected, string RowBtn, string RowBtnSelected,
+        string Title, string TitleLeft, string CardTitle, string Text, string RightText, string LitText, string CenterText, string Note,
+        string Button, string Chosen, string Small, string SmallChosen, string Danger,
+        string Input, string Backdrop, string GoldAccent,
         string Do, string TextAction, Func<string, string> Node);
 
     /// <summary>
@@ -113,19 +118,43 @@ sealed class FiefdomUi : IUiExtension
         EngineHooks.RegisterMapMarkerFilter(registration);
 
         var buttonStyle = new UiStyle { Skin = "Kenshi_Button1Skin", Text = Ink, TextAlign = "Center", FontName = "Kenshi_PaintedTextFont_Medium" };
+        var smallBtn = buttonStyle with { FontName = "Kenshi_StandardFont_Medium", TextScale = 0.86f };
         var keys = new Keys(
-            Panel: registration.RegisterStyle("panel", new UiStyle { Skin = "Kenshi_FloatingPanelSkin", Background = new(0.1f, 0.09f, 0.08f, 0.94f), Text = Ink }),
+            Panel: registration.RegisterStyle("panel", new UiStyle { Skin = "Kenshi_FloatingPanelSkin", Background = new(0.10f, 0.09f, 0.08f, 0.96f), Text = Ink }),
+            Card: registration.RegisterStyle("card", new UiStyle { Background = new(0.08f, 0.07f, 0.06f, 0.92f), Text = Ink }),
+            HeaderBar: registration.RegisterStyle("header-bar", new UiStyle { Background = new(0.14f, 0.12f, 0.10f, 0.96f), Text = Ink }),
+            Pill: registration.RegisterStyle("pill", new UiStyle { Background = new(0.08f, 0.07f, 0.06f, 0.92f), Text = Ink, TextAlign = "Center", TextScale = 0.85f }),
+            GroupHead: registration.RegisterStyle("group-head", new UiStyle { Background = new(0.15f, 0.13f, 0.10f, 0.95f), Text = new(0.76f, 0.68f, 0.48f, 1), TextScale = 0.82f, TextPadding = new(8, 0, 8, 0) }),
+            NoticeBar: registration.RegisterStyle("notice-bar", new UiStyle { Background = new(0.19f, 0.14f, 0.09f, 0.96f), Text = Ink }),
+            RowEven: registration.RegisterStyle("row-even", new UiStyle { Background = new(0.10f, 0.09f, 0.07f, 0.85f), Text = Ink }),
+            RowOdd: registration.RegisterStyle("row-odd", new UiStyle { Background = new(0.12f, 0.10f, 0.08f, 0.85f), Text = Ink }),
+            RowSelected: registration.RegisterStyle("row-selected", new UiStyle { Background = new(0.20f, 0.16f, 0.11f, 0.96f), Text = Lit }),
+            RowBtn: registration.RegisterStyle("row-btn", new UiStyle
+            {
+                Background = new(0, 0, 0, 0), Hover = new(0.22f, 0.18f, 0.14f, 0.55f), Active = new(0.26f, 0.21f, 0.15f, 0.70f),
+                Text = Ink, TextAlign = "Left VCenter", FontName = "Kenshi_StandardFont_Medium", TextScale = 0.90f, TextPadding = new(8, 0, 4, 0),
+            }),
+            RowBtnSelected: registration.RegisterStyle("row-btn-sel", new UiStyle
+            {
+                Background = new(0, 0, 0, 0), Hover = new(0.24f, 0.19f, 0.13f, 0.55f), Active = new(0.28f, 0.22f, 0.15f, 0.70f),
+                Text = Lit, TextAlign = "Left VCenter", FontName = "Kenshi_StandardFont_Medium", TextScale = 0.90f, TextPadding = new(8, 0, 4, 0),
+            }),
             Title: registration.RegisterStyle("title", new UiStyle { Text = Ink, TextAlign = "Center", FontName = "Kenshi_StandardFont_Medium" }),
-            Text: registration.RegisterStyle("text", new UiStyle { Text = Ink }),
-            LitText: registration.RegisterStyle("lit-text", new UiStyle { Text = Lit, FontName = "Kenshi_StandardFont_Medium" }),
-            CenterText: registration.RegisterStyle("center-text", new UiStyle { Text = Ink, TextAlign = "Center", FontName = "Kenshi_StandardFont_Medium" }),
-            Note: registration.RegisterStyle("note", new UiStyle { Text = Dim }),
+            TitleLeft: registration.RegisterStyle("title-left", new UiStyle { Text = new(0.95f, 0.89f, 0.75f, 1), TextAlign = "Left VCenter", FontName = "Kenshi_StandardFont_Medium", TextScale = 1.08f }),
+            CardTitle: registration.RegisterStyle("card-title", new UiStyle { Text = new(0.76f, 0.70f, 0.57f, 1), TextAlign = "Left VCenter", FontName = "Kenshi_StandardFont_Medium", TextScale = 0.85f }),
+            Text: registration.RegisterStyle("text", new UiStyle { Text = Ink, TextScale = 0.90f }),
+            RightText: registration.RegisterStyle("right-text", new UiStyle { Text = Ink, TextAlign = "Right VCenter", TextScale = 0.90f }),
+            LitText: registration.RegisterStyle("lit-text", new UiStyle { Text = Lit, FontName = "Kenshi_StandardFont_Medium", TextScale = 0.90f }),
+            CenterText: registration.RegisterStyle("center-text", new UiStyle { Text = Ink, TextAlign = "Center", FontName = "Kenshi_StandardFont_Medium", TextScale = 0.88f }),
+            Note: registration.RegisterStyle("note", new UiStyle { Text = Dim, TextScale = 0.85f }),
             Button: registration.RegisterStyle("button", buttonStyle),
             Chosen: registration.RegisterStyle("chosen", buttonStyle with { Text = Lit }),
-            Small: registration.RegisterStyle("small", buttonStyle with { FontName = "Kenshi_StandardFont_Medium", TextScale = 0.85f }),
-            SmallChosen: registration.RegisterStyle("small-chosen", buttonStyle with { FontName = "Kenshi_StandardFont_Medium", TextScale = 0.85f, Text = Lit }),
-            Input: registration.RegisterStyle("input", new UiStyle { Skin = "Kenshi_EditBox", Background = new(0.05f, 0.045f, 0.04f, 0.95f), Text = Ink, FontName = "Kenshi_StandardFont_Medium" }),
+            Small: registration.RegisterStyle("small", smallBtn),
+            SmallChosen: registration.RegisterStyle("small-chosen", smallBtn with { Text = Lit }),
+            Danger: registration.RegisterStyle("danger", smallBtn with { Text = Bad }),
+            Input: registration.RegisterStyle("input", new UiStyle { Skin = "Kenshi_EditBox", Background = new(0.05f, 0.045f, 0.04f, 0.95f), Text = Ink, FontName = "Kenshi_StandardFont_Medium", TextScale = 0.88f }),
             Backdrop: registration.RegisterStyle("backdrop", new UiStyle()),
+            GoldAccent: registration.RegisterStyle("gold-accent", new UiStyle { Background = Lit }),
             Do: registration.RegisterAction("do", c => Do(c.Argument)),
             TextAction: registration.RegisterAction("text", c => OnText(c.Argument, c.Text)),
             Node: registration.Key);
@@ -143,6 +172,11 @@ sealed class FiefdomUi : IUiExtension
     {
         if (FiefdomSystem.Context is { } context) context.Enqueue(command with { Tick = context.Tick });
     }
+
+    /// <summary>
+    /// Escapes literal hash characters so dynamic names never accidentally start a MyGUI inline colour tag.
+    /// </summary>
+    static string Esc(string text) => text.IndexOf('#') >= 0 ? text.Replace("#", "##") : text;
 
     #endregion
 
@@ -162,12 +196,12 @@ sealed class FiefdomUi : IUiExtension
             return [new UiTownLine("Fiefdom", "Make a town", makeTip, () => context.Enqueue(new SetTown(town, true) { Tick = context.Tick }))];
         }
 
-        const string openTip = "Open the Fiefdom window: the town's buildings, its settlers, its residents and its work posts.";
+        const string openTip = "Open the Fiefdom window: overview, work posts, residents, settlers and policies.";
         return [new UiTownLine("Fiefdom", "Town window", openTip, () => Open(town))];
     }
 
     /// <summary>
-    /// Opens the window on a town, on its first tab.
+    /// Opens the window on a town, on its Overview tab.
     /// </summary>
     static void Open(int town)
     {
@@ -235,7 +269,7 @@ sealed class FiefdomUi : IUiExtension
     }
 
     /// <summary>
-    /// The shop counter button: shows what this counter sells and who runs it, and opens the Fiefdom window straight to this counter's shop sheet.
+    /// The shop counter button: shows what this counter sells and who runs it, and opens the Fiefdom window straight to this counter on the Work tab.
     /// </summary>
     static UiBuildingAction ShopButton(CounterShopView shop)
     {
@@ -245,7 +279,10 @@ sealed class FiefdomUi : IUiExtension
         return new UiBuildingAction(caption, tip, () =>
         {
             s_window = new Window(shop.Town);
-            s_tab = 4;
+            s_tab = 1; // Work tab
+            s_workSearch = "";
+            s_workFilter = 0;
+            s_workCat = 0;
             s_line = FiefdomSystem.ShopLine + shop.Site;
             s_picking = false;
         });
@@ -399,16 +436,9 @@ sealed class FiefdomUi : IUiExtension
         {
             case "tab":
                 s_tab = Math.Clamp(Number(value), 0, Tabs.Length - 1);
-                s_racePage = 0;
-                s_workPage = 0;
-                s_peoplePage = 0;
-                s_line = null;
                 s_picking = false;
                 s_editCaptainTitle = false;
                 s_titleDrafts.Clear();
-                break;
-            case "race-page":
-                s_racePage = Math.Max(0, s_racePage + Number(value));
                 break;
             case "group" when town is not null:
                 var members = town.Races.Where(r => r.Group == value).ToList();
@@ -437,14 +467,11 @@ sealed class FiefdomUi : IUiExtension
             case "reclaim-animal" when town is not null && Pick(town.Animals, Number(value)) is { FromPlayer: true } settledAnimal:
                 Send(new ReclaimAnimal(settledAnimal.Id) { Tick = 0 });
                 break;
-            case "animal-page":
-                s_animalPage = Math.Max(0, s_animalPage + Number(value));
-                break;
-            case "add-animal" when town is not null && LineNamed(town) is { } aLine && Pick(town.FreeAnimals, Number(value)) is { } pickAnimal:
+            case "add-animal" when town is not null && ActiveLine(town) is { } aLine && Pick(town.FreeAnimals, Number(value)) is { } pickAnimal:
                 Send(new AddWorker(town.Number, aLine.Key, pickAnimal.Id) { Tick = 0 });
                 s_picking = false;
                 break;
-            case "animal-off" when town is not null && LineNamed(town) is { } aOffLine && Pick(aOffLine.Holders, Number(value)) is { } offAnimal:
+            case "animal-off" when town is not null && ActiveLine(town) is { } aOffLine && Pick(aOffLine.Holders, Number(value)) is { } offAnimal:
                 Send(new SetAnimalRole(town.Number, offAnimal.Id, AnimalRole.Free) { Tick = 0 });
                 break;
             case "pace" when town is not null:
@@ -467,7 +494,7 @@ sealed class FiefdomUi : IUiExtension
                 break;
             case "show":
                 Open(Number(value));
-                s_tab = 3;
+                s_tab = 0; // Overview pins waiting groups at the top
                 break;
             case "evict" when s_confirm is { } confirm:
                 s_confirm = null;
@@ -476,15 +503,25 @@ sealed class FiefdomUi : IUiExtension
             case "cancel-evict":
                 s_confirm = null;
                 break;
-            case "work-page":
-                s_workPage = Math.Max(0, s_workPage + Number(value));
-                break;
-            case "people-page":
-                s_peoplePage = Math.Max(0, s_peoplePage + Number(value));
-                break;
             case "work-filter":
-                s_openOnly = value == "1";
-                s_workPage = 0;
+                s_workFilter = Math.Clamp(Number(value), 0, 2);
+                break;
+            case "work-sort":
+                s_workSort = (s_workSort + 1) % 3;
+                break;
+            case "work-cat":
+                s_workCat = Math.Clamp(Number(value), 0, WorkCategoryNames.Length - 1);
+                break;
+            case "clear-search":
+                if (value == "work") s_workSearch = "";
+                else if (value == "res") s_resSearch = "";
+                else if (value == "policy") s_policySearch = "";
+                break;
+            case "res-sub":
+                s_resSubTab = Math.Clamp(Number(value), 0, 3);
+                break;
+            case "res-filter":
+                s_resFilter = Math.Clamp(Number(value), 0, 2);
                 break;
             case "work-idle" when town is not null:
                 Send(new PutIdleToWork(town.Number) { Tick = 0 });
@@ -492,7 +529,7 @@ sealed class FiefdomUi : IUiExtension
             case "hours" when town is not null && Pick(town.Lines, Number(value)) is { } cycled:
                 Send(new SetLineHours(town.Number, cycled.Key, (Hours)(((int)cycled.Hours + 1) % 4)) { Tick = 0 });
                 break;
-            case "set-hours" when town is not null && LineNamed(town) is { } shown:
+            case "set-hours" when town is not null && ActiveLine(town) is { } shown:
                 Send(new SetLineHours(town.Number, shown.Key, (Hours)Number(value)) { Tick = 0 });
                 break;
             case "plus" when town is not null && Pick(town.Lines, Number(value)) is { } more:
@@ -507,12 +544,6 @@ sealed class FiefdomUi : IUiExtension
                 s_editCaptainTitle = false;
                 s_titleDrafts.Clear();
                 break;
-            case "people-back":
-                s_line = null;
-                s_picking = false;
-                s_editCaptainTitle = false;
-                s_titleDrafts.Clear();
-                break;
             case "title-clear" when value.Length > 0:
                 s_titleDrafts[value] = JobTitle.Empty;
                 Send(new SetJobTitle(value, "", "") { Tick = 0 });
@@ -523,35 +554,32 @@ sealed class FiefdomUi : IUiExtension
             case "pick":
                 s_picking = !s_picking;
                 break;
-            case "add-name" when town is not null && LineNamed(town) is { } into && Pick(town.Unposted, Number(value)) is { } person:
+            case "add-name" when town is not null && ActiveLine(town) is { } into && Pick(town.Unposted, Number(value)) is { } person:
                 s_picking = false;
                 Send(new AddWorker(town.Number, into.Key, person.Id) { Tick = 0 });
                 break;
-            case "swap" when town is not null && LineNamed(town) is { } swapped && Pick(swapped.Holders, Number(value)) is { } mover:
+            case "swap" when town is not null && ActiveLine(town) is { } swapped && Pick(swapped.Holders, Number(value)) is { } mover:
                 Send(new SetShift(mover.Id, mover.Shift == Shift.Day ? Shift.Night : Shift.Day) { Tick = 0 });
                 break;
-            case "take-off" when town is not null && LineNamed(town) is { } from && Pick(from.Holders, Number(value)) is { } leaver:
+            case "take-off" when town is not null && ActiveLine(town) is { } from && Pick(from.Holders, Number(value)) is { } leaver:
                 Send(new ClearPost(leaver.Id) { Tick = 0 });
                 break;
             case "attack" when town is not null && Pick(town.Policies, Number(value)) is { } policy:
                 Send(new SetAttackOnSight(town.Number, policy.Race, !policy.Attack) { Tick = 0 });
                 break;
-            case "policy-page":
-                s_policyPage = Math.Max(0, s_policyPage + Number(value));
-                break;
             case "duty" when town is not null && Pick(town.Lines, Number(value)) is { } guarded:
                 Send(new SetDuty(guarded.Sites[0], !guarded.Gate) { Tick = 0 });
                 break;
-            case "set-duty" when town is not null && LineNamed(town) is { } duty:
+            case "set-duty" when town is not null && ActiveLine(town) is { Sites.Count: > 0 } duty:
                 Send(new SetDuty(duty.Sites[0], value == "1") { Tick = 0 });
                 break;
-            case "guard-off" when town is not null && LineNamed(town) is { } house && Pick(house.Holders, Number(value)) is { } guard:
+            case "guard-off" when town is not null && ActiveLine(town) is { } house && Pick(house.Holders, Number(value)) is { } guard:
                 Send(new ReleaseGuard(guard.Id) { Tick = 0 });
                 break;
-            case "sells" when town is not null && LineNamed(town) is { } counters:
+            case "sells" when town is not null && ActiveLine(town) is { } counters:
                 foreach (var site in counters.Sites) Send(new SetSells(site, counters.Sells ^ (Goods)Number(value)) { Tick = 0 });
                 break;
-            case "buy-surplus" when town is not null && LineNamed(town) is { } shopLine && shopLine.Sites.Count > 0:
+            case "buy-surplus" when town is not null && ActiveLine(town) is { } shopLine && shopLine.Sites.Count > 0:
                 Send(new SetBuySurplus(shopLine.Sites[0], !shopLine.BuySurplus) { Tick = 0 });
                 break;
             case "reclaim" when town is not null && Pick(town.People, Number(value)) is { FromPlayer: true } settled:
@@ -568,9 +596,6 @@ sealed class FiefdomUi : IUiExtension
                 break;
             case "free-slave" when town is not null && Pick(town.Slaves, Number(value)) is { } freedSlave:
                 Send(new FreeTownSlave(town.Number, freedSlave.Id) { Tick = 0 });
-                break;
-            case "slave-page":
-                s_slavePage = Math.Max(0, s_slavePage + Number(value));
                 break;
             case "trader-dest" when town is not null:
                 string nextDest = NextTradeDestination(town);
@@ -622,20 +647,28 @@ sealed class FiefdomUi : IUiExtension
         s_titleDrafts.TryGetValue(titleKey, out var draft) ? draft : FiefdomSystem.View.Titles.GetValueOrDefault(titleKey, JobTitle.Empty);
 
     /// <summary>
-    /// Handles text changes from the Before / After title edit boxes, updating the live preview immediately and queueing <see cref="SetJobTitle"/>.
+    /// Handles text changes from search boxes and Before / After title edit boxes.
     /// </summary>
     static void OnText(string argument, string text)
     {
         int colon = argument.IndexOf(':');
         if (colon < 0) return;
-        string side = argument[..colon], titleKey = argument[(colon + 1)..];
-        if (titleKey.Length == 0) return;
+        string kind = argument[..colon], target = argument[(colon + 1)..];
         string raw = text.Replace("\r", "").Replace("\n", "");
+        if (kind == "search")
+        {
+            if (raw.Length > 40) raw = raw[..40];
+            if (target == "work") s_workSearch = raw;
+            else if (target == "res") s_resSearch = raw;
+            else if (target == "policy") s_policySearch = raw;
+            return;
+        }
+        if (target.Length == 0) return;
         if (raw.Length > 24) raw = raw[..24];
-        var cur = CurrentTitle(titleKey);
-        var next = side == "before" ? cur with { Before = raw } : side == "after" ? cur with { After = raw } : cur;
-        s_titleDrafts[titleKey] = next;
-        Send(new SetJobTitle(titleKey, next.Before, next.After) { Tick = 0 });
+        var cur = CurrentTitle(target);
+        var next = kind == "before" ? cur with { Before = raw } : kind == "after" ? cur with { After = raw } : cur;
+        s_titleDrafts[target] = next;
+        Send(new SetJobTitle(target, next.Before, next.After) { Tick = 0 });
     }
 
     /// <summary>
@@ -649,17 +682,29 @@ sealed class FiefdomUi : IUiExtension
     static T? Pick<T>(IReadOnlyList<T> list, int index) where T : class => index >= 0 && index < list.Count ? list[index] : null;
 
     /// <summary>
-    /// The line of work whose people the Work tab shows, or null.
+    /// The selected work line in <paramref name="town"/>, or null when none is selected or it no longer exists.
     /// </summary>
-    static WorkLine? LineNamed(TownView town) => s_line is { } key ? town.Lines.FirstOrDefault(l => l.Key == key) : null;
+    static WorkLine? ActiveLine(TownView town) =>
+        s_line is { } key ? town.Lines.FirstOrDefault(l => l.Key == key) : null;
+
+    /// <summary>
+    /// Work category index (1 Production, 2 Shops, 3 Defense, 4 Town Roles, 5 Animals).
+    /// </summary>
+    static int WorkCategoryOf(WorkLine line) => line.Kind switch
+    {
+        PostKind.Counter => 2,
+        PostKind.Guard or PostKind.Turret => 3,
+        PostKind.Runner or PostKind.Jailor or PostKind.Trader or PostKind.CaravanGuard or PostKind.BeastHandler => 4,
+        PostKind.AnimalRole or PostKind.AnimalOffer => 5,
+        _ => 1,
+    };
 
     #endregion
 
     #region The Fiefdom window
 
     /// <summary>
-    /// The window: the town's name, the tab buttons and the open tab; over a clear backdrop that closes it on a click elsewhere. Nothing while
-    /// closed, and it closes itself when the town stops being one.
+    /// The fixed-size five-tab Fiefdom window over a clear backdrop that closes it on a click outside.
     /// </summary>
     static UiNode BuildWindow(UiFrameContext frame, Keys keys)
     {
@@ -673,529 +718,1542 @@ sealed class FiefdomUi : IUiExtension
             return hidden;
         }
 
-        var sheet = new Sheet(keys, 660);
-        sheet.Title("window-title", $"Fiefdom: {town.Name}");
-        sheet.Buttons([.. Tabs.Select((name, i) => ($"tab-{i}", name, $"tab:{i}", i == s_tab))]);
-        sheet.Gap(6);
+        float winW = Math.Clamp(frame.Viewport.Width - 24f, 640f, 920f);
+        float winH = Math.Clamp(frame.Viewport.Height - 24f, 460f, 600f);
+        float winX = Math.Max(8f, (frame.Viewport.Width - winW) / 2f);
+        float winY = Math.Max(8f, (frame.Viewport.Height - winH) / 2f);
+
+        var panel = new UiNode(keys.Node("window")) { Placement = new(winW, winH, winX, winY), Style = keys.Panel };
+
+        // Header strip (title, live status pills, close button)
+        const float pad = 10f, headerH = 36f;
+        float headerW = winW - pad * 2;
+        var header = new UiNode(keys.Node("win-header")) { Placement = new(headerW, headerH, pad, 8f), Style = keys.HeaderBar };
+
+        long net = town.Budget.NetPerDay;
+        string netHex = net >= 0 ? HexGood : HexBad;
+        string netSign = net >= 0 ? "+" : "";
+        string openHex = town.Open ? HexGood : HexBad;
+        string idleHex = town.Unposted.Count > 0 ? HexGold : HexDim;
+        (string Id, string Text, float W, bool Essential)[] pills =
+        [
+            ("pill-res", $"Residents {HexBright}{town.Residents}/{town.Cap}", 112f, true),
+            ("pill-beds", $"Beds {HexBright}{town.FreeBeds} free", 92f, false),
+            ("pill-idle", $"Idle {idleHex}{town.Unposted.Count}", 62f, false),
+            ("pill-net", $"Net {netHex}{netSign}{net:N0}/d", 112f, true),
+            ("pill-open", $"Settlers {openHex}{(town.Open ? "Open" : "Closed")}", 104f, true),
+        ];
+        bool compactHeader = headerW < 780f;
+        float pillRight = 34f; // leave space for X close button
+        for (int p = pills.Length - 1; p >= 0; p--)
+        {
+            var pill = pills[p];
+            if (compactHeader && !pill.Essential) continue;
+            header.Children.Add(new UiNode(keys.Node(pill.Id), UiNodeKind.Label)
+            {
+                Placement = new(pill.W, 24f, Right: pillRight, Top: 6f), Style = keys.Pill, Text = pill.Text,
+            });
+            pillRight += pill.W + 5f;
+        }
+
+        float titleW = Math.Max(120f, headerW - pillRight - 16f);
+        header.Children.Add(new UiNode(keys.Node("window-title"), UiNodeKind.Label)
+        {
+            Placement = new(titleW, headerH, 10f, 0f), Style = keys.TitleLeft, Text = $"Fiefdom: {Esc(town.Name)}",
+        });
+
+        header.Children.Add(new UiNode(keys.Node("window-close"), UiNodeKind.Button)
+        {
+            Placement = new(24f, 24f, Right: 5f, Top: 6f), Style = keys.Small, Text = "X", Action = keys.Do, Argument = "close",
+        });
+        panel.Children.Add(header);
+
+        // Five top-level tabs
+        const float tabY = 48f, tabH = 28f, tabGap = 6f;
+        float tabW = (winW - pad * 2 - tabGap * (Tabs.Length - 1)) / Tabs.Length;
+        for (int i = 0; i < Tabs.Length; i++)
+        {
+            panel.Children.Add(new UiNode(keys.Node($"tab-{i}"), UiNodeKind.Button)
+            {
+                Placement = new(tabW, tabH, pad + i * (tabW + tabGap), tabY),
+                Style = i == s_tab ? keys.Chosen : keys.Button,
+                Text = Tabs[i],
+                Action = keys.Do,
+                Argument = $"tab:{i}",
+            });
+        }
+
+        // Body container
+        const float bodyY = tabY + tabH + 8f;
+        float bodyW = winW - pad * 2;
+        float bodyH = winH - bodyY - 10f;
+        var body = new UiNode(keys.Node("win-body")) { Placement = new(bodyW, bodyH, pad, bodyY), Pickable = false };
         switch (s_tab)
         {
             case 1:
-                SettlersTab(sheet, town);
+                BuildWorkTab(body, bodyW, bodyH, keys, town);
                 break;
             case 2:
-                RacesTab(sheet, town);
+                BuildResidentsTab(body, bodyW, bodyH, keys, town);
                 break;
             case 3:
-                ResidentsTab(sheet, town);
-                break;
-            case 5:
-                PoliciesTab(sheet, town);
+                BuildSettlersTab(body, bodyW, bodyH, keys, town);
                 break;
             case 4:
-                WorkTab(sheet, town);
+                BuildPoliciesTab(body, bodyW, bodyH, keys, town);
                 break;
             default:
-                TownTab(sheet, fiefdom.Counts.GetValueOrDefault(window.Town), town);
+                BuildOverviewTab(body, bodyW, bodyH, keys, fiefdom.Counts.GetValueOrDefault(window.Town), town);
                 break;
         }
-        sheet.Gap(6);
-        if (s_tab == 0) sheet.Buttons(("window-stop", "Stop being a town", "stop", false), ("window-close", "Close", "close", false));
-        else sheet.Buttons(("window-close", "Close", "close", false));
-        return sheet.Centred(frame.Viewport, "window", keys.Do, "close");
+        panel.Children.Add(body);
+
+        var root = new UiNode(keys.Node("window-backdrop")) { Style = keys.Backdrop, Action = keys.Do, Argument = "close" };
+        root.Children.Add(panel);
+        return root;
     }
 
-    /// <summary>
-    /// The Town tab: the buildings, their rules, the posts and the storage boxes.
-    /// </summary>
-    static void TownTab(Sheet sheet, TownCounts? counts, TownView town)
+    #endregion
+
+    #region Tab 0: Overview
+
+    static void BuildOverviewTab(UiNode parent, float w, float h, Keys keys, TownCounts? counts, TownView town)
     {
         counts ??= new TownCounts(0, 0, 0, 0, 0);
-        sheet.Line("town-buildings", $"Buildings: {counts.Buildings}. Residents live in {counts.Homes}; every box is town stock in {counts.Storehouses}.");
-        sheet.Line("town-posts", $"Work posts: {town.Posts.Count} (see the Work tab).");
-        sheet.Line("town-boxes", $"Storage boxes: {counts.Boxes} ({counts.TownStock} town stock, {counts.Boxes - counts.TownStock} kept for you)");
-        sheet.Line("town-visitors", town.VisitorDrawNote);
-        var b = town.Budget;
-        string netSign = b.NetPerDay >= 0 ? "+" : "";
-        sheet.Line("town-budget-head", "Daily budget (estimate):");
-        sheet.Line("town-budget-wages",
-            $"   Projected wages: -{b.TotalWagesPerDay:N0} cats/day (workers {b.WorkerWagesPerDay:N0}, guards {b.GuardWagesPerDay:N0}, town roles {b.RoleWagesPerDay:N0})", note: true);
-        sheet.Line("town-budget-takings",
-            $"   Yesterday's takings: +{b.YesterdayTakings:N0} cats (merchant cuts {b.YesterdayMerchantCut:N0}, direct & inn {b.YesterdayDirectSales:N0}, traders {b.YesterdayTraderProfit:N0})", note: true);
-        sheet.Line("town-budget-net",
-            $"   Net: {netSign}{b.NetPerDay:N0} cats/day   |   Today's takings so far: +{b.TodayTakings:N0} cats");
-        sheet.Line("town-how-1", "A building's use comes from its furniture (or cosmetic pieces marked as work posts).", note: true);
-        sheet.Line("town-how-2", "Select a building to let residents live there; select a box to make it town stock or keep it for yourself.", note: true);
-        sheet.Line("town-how-3", "A building's own Open to public switch decides whether outsiders may come in.", note: true);
-    }
+        float y = 0f;
 
-    /// <summary>
-    /// The Settlers tab: open or closed, the steward, the pull and when the next group comes, the cap, the pace, the weather rule and the races.
-    /// </summary>
-    static void SettlersTab(Sheet sheet, TownView town)
-    {
-        sheet.Buttons(("set-open", town.Open ? "Settlers: Open" : "Settlers: Closed", "open", town.Open));
-        sheet.Line("set-next", town.NextGroup);
-        sheet.Line("set-steward", $"Steward: {town.Steward}");
-        sheet.Line("set-steward-note", town.StewardNote, note: true);
-        if (!town.StewardId.IsNone) sheet.Buttons(("set-steward-clear", "Remove steward (then you answer every group)", "steward-clear", false));
-        string stewardSample = town.Steward is "none" or "away" ? "Bob"
-            : town.Steward.IndexOf(" (", StringComparison.Ordinal) is int paren and > 0 ? town.Steward[..paren] : town.Steward;
-        sheet.TitleEditor("set-steward-title", FiefdomSystem.StewardTitleKey, stewardSample, "Steward title");
-        sheet.Line("set-pull", $"Pull: {town.Pull} of 100");
-        sheet.Line("set-pull-why", $"   {string.Join(", ", town.PullReasons)}", note: true);
-        sheet.Buttons(("set-cap-down", "Cap -5", "cap:-5", false), ("set-cap", $"Cap: {town.Cap}", "cap:0", false),
-            ("set-cap-up", "Cap +5", "cap:5", false), ("set-pace", $"Pace: {town.Pace}", "pace", false));
-        sheet.Buttons(("set-acap-down", "Animals -2", "animal-cap:-2", false),
-            ("set-acap", $"Animal cap: {town.Animals.Count}/{town.AnimalCap}", "animal-cap:0", false),
-            ("set-acap-up", "Animals +2", "animal-cap:2", false));
-        sheet.Line("set-region", town.Harms.Length > 0
-            ? $"Region: {town.Region}. Its weather can bring {town.Harms}."
-            : $"Region: {town.Region}. Its weather harms no one.");
-        sheet.Buttons(("set-harmed", town.AllowHarmed ? "Let in people the weather hurts: Yes" : "Let in people the weather hurts: No", "harmed",
-            town.AllowHarmed));
-        int kept = town.Races.Count(r => r.Blocked);
-        sheet.Line("set-races", town.Races.Count == 0 ? "No settler groups come from this region."
-            : $"Races: {town.Races.Count - kept} welcome, {kept} kept out. Choose them on the Races tab.", note: true);
-    }
-
-    /// <summary>
-    /// The Races tab: the races the town's region could send, under the game's own race groups (from the data, so races and groups other mods add
-    /// show up by themselves). Each group has a button that keeps all of it out or lets all of it in, and a group of several races a smaller button
-    /// per race. Paged when it is long.
-    /// </summary>
-    static void RacesTab(Sheet sheet, TownView town)
-    {
-        if (town.Races.Count == 0)
-        {
-            sheet.Line("race-none", "No settler groups come from this region, so no races to choose.", note: true);
-            return;
-        }
-        sheet.Line("race-how", "Races who may settle here, by the game's race groups. Press to keep one out or let it in.", note: true);
-        sheet.Line("race-how-2", "A race not kept out is welcome, so races added by other mods are welcome until you say otherwise.", note: true);
-
-        // Each group is a row of its own, then its races three to a row.
-        var rows = new List<(string Id, string Caption, string Argument, bool Lit, bool Small)[]>();
-        int n = 0;
-        foreach (var group in town.Races.GroupBy(r => r.Group))
-        {
-            var races = group.ToList();
-            int kept = races.Count(r => r.Blocked);
-            string state = kept == 0 ? "all welcome" : kept == races.Count ? "all kept out" : $"{kept} of {races.Count} kept out";
-            rows.Add([($"race-group-{n++}", $"{group.Key}: {state}", $"group:{group.Key}", kept == 0, false)]);
-            if (races.Count < 2) continue;
-            for (int i = 0; i < races.Count; i += 3)
-                rows.Add([.. races.Skip(i).Take(3).Select(r =>
-                    ($"race-{n++}", r.Blocked ? $"{r.Name}: out" : r.Name, $"race:{r.Id}", !r.Blocked, true))]);
-        }
-
-        int pages = (rows.Count + RaceRowsPerPage - 1) / RaceRowsPerPage;
-        s_racePage = Math.Min(s_racePage, pages - 1);
-        foreach (var row in rows.Skip(s_racePage * RaceRowsPerPage).Take(RaceRowsPerPage)) sheet.Buttons(row);
-        if (pages > 1)
-            sheet.Buttons(("race-prev", "Previous page", "race-page:-1", false), ("race-page", $"Page {s_racePage + 1} of {pages}", "race-page:0", false),
-                ("race-next", "Next page", "race-page:1", false));
-    }
-
-    /// <summary>
-    /// The Residents tab: residents, beds and homes, the groups coming or waiting (with Accept and Refuse), and the town's news.
-    /// </summary>
-    static void ResidentsTab(Sheet sheet, TownView town)
-    {
-        sheet.Line("res-count", $"Residents: {town.Residents} (cap {town.Cap}). Beds in homes: {town.Beds}, {town.FreeBeds} free.");
-        if (town.Homes.Count == 0) sheet.Line("res-nohome", "No homes yet: select a building with beds and let residents live there.", note: true);
-        for (int i = 0; i < town.Homes.Count; i++)
-            sheet.Line($"res-home-{i}", $"   {town.Homes[i].Name}: {town.Homes[i].Residents} living in, {town.Homes[i].Beds} beds");
-
-        if (town.People.Count > 0)
-        {
-            int pages = (town.People.Count + PeoplePerPage - 1) / PeoplePerPage;
-            s_peoplePage = Math.Min(s_peoplePage, pages - 1);
-            sheet.Line("res-people", "Who does what:", note: true);
-            for (int i = s_peoplePage * PeoplePerPage; i < Math.Min(town.People.Count, (s_peoplePage + 1) * PeoplePerPage); i++)
-            {
-                var person = town.People[i];
-                string label = person.Post.Length > 0 ? $"   {person.Name}: {person.Post}" : $"   {person.Name}: no post";
-                if (person.FromPlayer)
-                    sheet.Cells(($"res-person-{i}", label, null, 6.2f, false), ($"res-reclaim-{i}", "Rejoin squad", $"reclaim:{i}", 1.8f, false));
-                else
-                    sheet.Line($"res-person-{i}", label);
-            }
-            if (pages > 1)
-                sheet.Buttons(("people-prev", "Previous page", "people-page:-1", false), ("people-pages", $"Page {s_peoplePage + 1} of {pages}", "people-page:0", false),
-                    ("people-next", "Next page", "people-page:1", false));
-        }
-
-        if (town.Animals.Count > 0)
-        {
-            int animalPages = (town.Animals.Count + SlavesPerPage - 1) / SlavesPerPage;
-            s_animalPage = Math.Min(s_animalPage, animalPages - 1);
-            sheet.Line("res-animals-head", $"Town animals ({town.Animals.Count}/{town.AnimalCap}):", note: true);
-            for (int i = s_animalPage * SlavesPerPage; i < Math.Min(town.Animals.Count, (s_animalPage + 1) * SlavesPerPage); i++)
-            {
-                var a = town.Animals[i];
-                string tags = a.Robot ? " [machine]" : a.HasBackpack ? " [backpack]" : "";
-                string label = $"   {a.Name} ({a.Race}{tags}): {a.Role}";
-                if (a.FromPlayer)
-                    sheet.Cells(($"res-animal-{i}", label, null, 6.2f, false), ($"res-reclaim-animal-{i}", "Rejoin squad", $"reclaim-animal:{i}", 1.8f, false));
-                else
-                    sheet.Line($"res-animal-{i}", label);
-            }
-            if (animalPages > 1)
-                sheet.Buttons(("animal-prev", "Previous page", "animal-page:-1", false), ("animal-pages", $"Page {s_animalPage + 1} of {animalPages}", "animal-page:0", false),
-                    ("animal-next", "Next page", "animal-page:1", false));
-        }
-
-        if (town.Slaves.Count > 0)
-        {
-            int slavePages = (town.Slaves.Count + SlavesPerPage - 1) / SlavesPerPage;
-            s_slavePage = Math.Min(s_slavePage, slavePages - 1);
-            sheet.Line("res-slaves-head", $"Enslaved workers ({town.Slaves.Count}):", note: true);
-            for (int i = s_slavePage * SlavesPerPage; i < Math.Min(town.Slaves.Count, (s_slavePage + 1) * SlavesPerPage); i++)
-            {
-                var s = town.Slaves[i];
-                sheet.Cells(($"res-slave-{i}", $"   {s.Name}: {s.Status}", null, 6.4f, false),
-                    ($"res-free-slave-{i}", "Free", $"free-slave:{i}", 1.6f, false));
-            }
-            if (slavePages > 1)
-                sheet.Buttons(("slave-prev", "Previous page", "slave-page:-1", false), ("slave-pages", $"Page {s_slavePage + 1} of {slavePages}", "slave-page:0", false),
-                    ("slave-next", "Next page", "slave-page:1", false));
-        }
-
+        // Pin waiting and incoming settler groups right at the top
         foreach (var group in town.Groups)
         {
-            sheet.Line($"res-group-{group.Serial}", group.Text);
-            if (!group.Waiting) continue;
-            if (group.CannotAccept is { } why) sheet.Line($"res-group-why-{group.Serial}", $"Can't take them in: {why}.", note: true);
-            if (group.CannotAccept is null)
-                sheet.Buttons(($"res-accept-{group.Serial}", "Accept", $"accept:{group.Serial}", false),
-                    ($"res-refuse-{group.Serial}", "Refuse", $"refuse:{group.Serial}", false));
-            else sheet.Buttons(($"res-refuse-{group.Serial}", "Refuse", $"refuse:{group.Serial}", false));
+            float btnArea = !group.Waiting ? 0f : group.CannotAccept is null ? 156f : 80f;
+            float txtW = Math.Max(160f, w - btnArea - 20f);
+            int maxChars = Math.Max(28, (int)(txtW / 7.2f));
+            string prefix = group.Waiting ? "At the gate: " : "On their way: ";
+            var lines = WrapText(prefix + group.Text, maxChars).ToList();
+            var whyLines = group.Waiting && group.CannotAccept is { } why ? WrapText($"Cannot accept: {why}.", maxChars).ToList() : [];
+            float barH = Math.Max(32f, (lines.Count + whyLines.Count) * 18f + 12f);
+
+            var bar = new UiNode(keys.Node($"ov-group-{group.Serial}")) { Placement = new(w, barH, 0f, y), Style = group.Waiting ? keys.NoticeBar : keys.RowOdd };
+            float ly = 6f;
+            for (int li = 0; li < lines.Count; li++)
+            {
+                string lineTxt = li == 0
+                    ? $"{(group.Waiting ? HexGold : HexBright)}{prefix}{HexInk}{Esc(lines[li][prefix.Length..])}"
+                    : $"{HexInk}{Esc(lines[li])}";
+                bar.Children.Add(new UiNode(keys.Node($"ov-group-txt-{group.Serial}-{li}"), UiNodeKind.Label)
+                {
+                    Placement = new(txtW, 18f, 10f, ly), Style = keys.Text, Text = lineTxt,
+                });
+                ly += 18f;
+            }
+            for (int wi = 0; wi < whyLines.Count; wi++)
+            {
+                bar.Children.Add(new UiNode(keys.Node($"ov-group-why-{group.Serial}-{wi}"), UiNodeKind.Label)
+                {
+                    Placement = new(txtW, 18f, 10f, ly), Style = keys.Note, Text = $"{HexBad}{Esc(whyLines[wi])}",
+                });
+                ly += 18f;
+            }
+            if (group.Waiting)
+            {
+                if (group.CannotAccept is null)
+                {
+                    bar.Children.Add(new UiNode(keys.Node($"ov-accept-{group.Serial}"), UiNodeKind.Button)
+                    {
+                        Placement = new(70f, 24f, Right: 82f, Top: 4f), Style = keys.SmallChosen, Text = "Accept", Action = keys.Do, Argument = $"accept:{group.Serial}",
+                    });
+                }
+                bar.Children.Add(new UiNode(keys.Node($"ov-refuse-{group.Serial}"), UiNodeKind.Button)
+                {
+                    Placement = new(70f, 24f, Right: 6f, Top: 4f), Style = keys.Small, Text = "Refuse", Action = keys.Do, Argument = $"refuse:{group.Serial}",
+                });
+            }
+            parent.Children.Add(bar);
+            y += barH + 6f;
         }
 
-        sheet.Line("res-news", "News:", note: true);
-        if (town.News.Count == 0) sheet.Line("res-news-none", "   Nothing yet.", note: true);
-        for (int i = town.News.Count - 1; i >= 0; i--) sheet.Line($"res-news-{i}", $"   {town.News[i]}");
+        float remH = h - y;
+        const float colGap = 10f;
+        float colW = (w - colGap) / 2f;
+
+        // Left column: Town Summary card + scrollable Town News card
+        string visNote = town.VisitorDrawNote.StartsWith("Visitors: ", StringComparison.OrdinalIgnoreCase)
+            ? town.VisitorDrawNote[10..] : town.VisitorDrawNote;
+        int maxVisChars = Math.Max(24, (int)((colW - 110f) / 7.2f));
+        var visLines = WrapText(visNote, maxVisChars).ToList();
+        float summaryH = 128f + Math.Max(1, visLines.Count) * 18f;
+        var summary = MakeCard(keys, "ov-summary", "TOWN SUMMARY", town.Region, 0f, y, colW, summaryH);
+        int totalPlaces = town.Lines.Sum(l => l.Kind == PostKind.CaravanGuard ? l.Holders.Count : l.Capacity);
+        int filledPlaces = town.Lines.Sum(l => l.Holders.Count);
+        float sy = 28f;
+        sy = AddKvRow(summary, keys, "ov-s-bld", sy, 0, "Buildings", $"{counts.Buildings} ({counts.Homes} homes, {counts.Storehouses} storehouses)");
+        sy = AddKvRow(summary, keys, "ov-s-posts", sy, 1, "Work posts", $"{filledPlaces} of {totalPlaces} places filled");
+        sy = AddKvRow(summary, keys, "ov-s-boxes", sy, 2, "Storage boxes", $"{counts.TownStock} town stock, {counts.Boxes - counts.TownStock} kept for you");
+        var visRow = new UiNode(keys.Node("ov-s-vis"))
+        {
+            Placement = new(new UiLength(-12f, 1f), visLines.Count * 18f + 6f, 6f, sy), Style = keys.RowOdd, Pickable = false,
+        };
+        visRow.Children.Add(new UiNode(keys.Node("ov-s-vis-k"), UiNodeKind.Label)
+        {
+            Placement = new(96f, 18f, 6f, 3f), Style = keys.Text, Text = "Visitor draw",
+        });
+        for (int vi = 0; vi < visLines.Count; vi++)
+        {
+            visRow.Children.Add(new UiNode(keys.Node($"ov-s-vis-v-{vi}"), UiNodeKind.Label)
+            {
+                Placement = new(new UiLength(-108f, 1f), 18f, Right: 6f, Top: 3f + vi * 18f), Style = keys.RightText, Text = Esc(visLines[vi]),
+            });
+        }
+        summary.Children.Add(visRow);
+        parent.Children.Add(summary);
+
+        float newsY = y + summaryH + 8f;
+        float newsH = Math.Max(80f, h - newsY);
+        var newsCard = MakeCard(keys, "ov-news", "TOWN NEWS", "", 0f, newsY, colW, newsH);
+        var newsScroll = new UiNode(keys.Node("ov-news-scroll"), UiNodeKind.ScrollView)
+        {
+            Placement = new(colW - 12f, newsH - 34f, 6f, 28f), Flow = UiFlow.Column, Gap = 2f, ScrollBar = true, ScrollStep = 24f,
+        };
+        if (town.News.Count == 0)
+        {
+            newsScroll.Children.Add(new UiNode(keys.Node("ov-news-none"), UiNodeKind.Label)
+            {
+                Placement = new(UiLength.Fill, 22f), Style = keys.Note, Text = "Nothing yet.",
+            });
+        }
+        else
+        {
+            int maxNewsChars = Math.Max(26, (int)((colW - 42f) / 7.2f));
+            int idx = 0;
+            for (int i = town.News.Count - 1; i >= 0; i--)
+            {
+                var wrapped = WrapText(town.News[i], maxNewsChars).ToList();
+                var entry = new UiNode(keys.Node($"ov-news-{i}"))
+                {
+                    Placement = new(UiLength.Fill, wrapped.Count * 18f + 4f),
+                    Style = idx % 2 == 0 ? keys.RowEven : keys.RowOdd,
+                    Pickable = false,
+                };
+                for (int wi = 0; wi < wrapped.Count; wi++)
+                {
+                    entry.Children.Add(new UiNode(keys.Node($"ov-news-{i}-{wi}"), UiNodeKind.Label)
+                    {
+                        Placement = new(new UiLength(-12f, 1f), 18f, 6f, 2f + wi * 18f), Style = keys.Text, Text = Esc(wrapped[wi]),
+                    });
+                }
+                newsScroll.Children.Add(entry);
+                idx++;
+            }
+        }
+        newsCard.Children.Add(newsScroll);
+        parent.Children.Add(newsCard);
+
+        // Right column: Daily Budget card + compact footer with "Stop being a town"
+        float rightX = colW + colGap;
+        float budgetH = Math.Max(140f, remH - 34f);
+        var b = town.Budget;
+        string netSign = b.NetPerDay >= 0 ? "+" : "";
+        string netStr = $"{(b.NetPerDay >= 0 ? HexGood : HexBad)}{netSign}{b.NetPerDay:N0} cats/day";
+        var budget = MakeCard(keys, "ov-budget", "DAILY BUDGET (ESTIMATE)", netStr, rightX, y, colW, budgetH);
+        float by = 28f;
+        by = AddKvRow(budget, keys, "ov-b-w", by, 0, "Worker wages", $"{HexBad}-{b.WorkerWagesPerDay:N0} cats");
+        by = AddKvRow(budget, keys, "ov-b-g", by, 1, "Guard wages", $"{HexBad}-{b.GuardWagesPerDay:N0} cats");
+        by = AddKvRow(budget, keys, "ov-b-r", by, 2, "Town role wages", $"{HexBad}-{b.RoleWagesPerDay:N0} cats");
+        by = AddKvRow(budget, keys, "ov-b-wt", by, 3, $"{HexBright}Total projected wages", $"{HexBad}-{b.TotalWagesPerDay:N0} cats/day");
+        by += 6f;
+        by = AddKvRow(budget, keys, "ov-b-mc", by, 4, "Merchant cuts (yesterday)", $"{HexGood}+{b.YesterdayMerchantCut:N0} cats");
+        by = AddKvRow(budget, keys, "ov-b-ds", by, 5, "Direct sales & inn (yesterday)", $"{HexGood}+{b.YesterdayDirectSales:N0} cats");
+        by = AddKvRow(budget, keys, "ov-b-tr", by, 6, "Caravan profit (yesterday)", $"{HexGood}+{b.YesterdayTraderProfit:N0} cats");
+        by = AddKvRow(budget, keys, "ov-b-tt", by, 7, $"{HexBright}Yesterday's total takings", $"{HexGood}+{b.YesterdayTakings:N0} cats");
+        by += 6f;
+        by = AddKvRow(budget, keys, "ov-b-td", by, 8, "Today's takings so far", $"{HexGold}+{b.TodayTakings:N0} cats");
+        if (town.LastPaid > 0 || town.LastUnpaid > 0)
+        {
+            string unpaidPart = town.LastUnpaid > 0 ? $", {HexBad}{town.LastUnpaid} unpaid" : "";
+            AddKvRow(budget, keys, "ov-b-last", by, 9, "Last day change", $"{HexInk}{town.LastPaid:N0} cats paid{unpaidPart}");
+        }
+        parent.Children.Add(budget);
+
+        float footY = y + budgetH + 6f;
+        parent.Children.Add(new UiNode(keys.Node("ov-hint"), UiNodeKind.Label)
+        {
+            Placement = new(colW - 144f, 26f, rightX, footY), Style = keys.Note, Text = "Select a building or box to set its rules.",
+        });
+        parent.Children.Add(new UiNode(keys.Node("window-stop"), UiNodeKind.Button)
+        {
+            Placement = new(138f, 26f, rightX + colW - 138f, footY), Style = keys.Danger, Text = "Stop being a town", Action = keys.Do, Argument = "stop",
+        });
     }
 
-    /// <summary>
-    /// The Work tab: one line for each kind of work in each building (the same furniture together), with the hours it keeps (a button that cycles
-    /// them), how many work it of how many places, minus and plus (taking off, or putting on someone without a post), and People. Paged; can show
-    /// only lines with places open. People shows one line instead.
-    /// </summary>
-    static void WorkTab(Sheet sheet, TownView town)
+    #endregion
+
+    #region Tab 1: Work
+
+    static void BuildWorkTab(UiNode parent, float w, float h, Keys keys, TownView town)
     {
         if (town.Lines.Count == 0)
         {
-            sheet.Line("work-none", "No work posts yet.");
-            sheet.Line("work-none-how", "Furniture people work makes posts: benches, farms, wells, mines, refineries, gun turrets and shop counters. A building whose Lives here is Guards makes guard places, one per bed.", note: true);
+            var empty = MakeCard(keys, "work-empty", "WORK POSTS", "", 0f, 0f, w, h);
+            empty.Children.Add(new UiNode(keys.Node("work-none"), UiNodeKind.Label)
+            {
+                Placement = new(w - 24f, 24f, 12f, 36f), Style = keys.Text, Text = "No work posts yet.",
+            });
+            empty.Children.Add(new UiNode(keys.Node("work-none-how"), UiNodeKind.Label)
+            {
+                Placement = new(w - 24f, 44f, 12f, 64f), Style = keys.Note,
+                Text = "Build benches, farms, wells, mines, turrets or shop counters, or set a building's Lives here to Guards.",
+            });
+            parent.Children.Add(empty);
             return;
         }
-        if (LineNamed(town) is { } shown)
+
+        // Row 1: Toolbar (Search + Clear, All/Open/Assigned, Sort, Put idle to work)
+        float x = 0f;
+        const float barH = 26f;
+        parent.Children.Add(new UiNode(keys.Node("work-search-lbl"), UiNodeKind.Label)
         {
-            PeopleView(sheet, town, shown);
-            return;
+            Placement = new(58f, barH, x, 0f), Style = keys.Note, Text = "Search:",
+        });
+        x += 60f;
+        float idleBtnW = town.Unposted.Count > 0 ? 166f : 0f;
+        float maxSearch = Math.Clamp(w - 384f - idleBtnW, 84f, 168f);
+        float searchW = s_workSearch.Length > 0 ? Math.Max(66f, maxSearch - 24f) : maxSearch;
+        parent.Children.Add(new UiNode(keys.Node("work-search"), UiNodeKind.TextBox)
+        {
+            Placement = new(searchW, barH, x, 0f), Style = keys.Input, Text = s_workSearch, Action = keys.TextAction, Argument = "search:work", MaxLength = 40,
+        });
+        x += searchW + 3f;
+        if (s_workSearch.Length > 0)
+        {
+            parent.Children.Add(new UiNode(keys.Node("work-search-clr"), UiNodeKind.Button)
+            {
+                Placement = new(21f, barH, x, 0f), Style = keys.Small, Text = "X", Action = keys.Do, Argument = "clear-search:work",
+            });
+            x += 24f;
         }
-        s_line = null;
+        x += 4f;
 
-        sheet.Line("work-count", $"Residents: {town.Residents}. At work: {town.Residents - town.Unposted.Count}. Without a post: {town.Unposted.Count}.");
-        string bill = town.LastPaid > 0 || town.LastUnpaid > 0
-            ? $" Last day change: {town.LastPaid} cats paid{(town.LastUnpaid > 0 ? $", {town.LastUnpaid} went unpaid" : "")}." : "";
-        string estNet = town.Budget.NetPerDay >= 0 ? $"+{town.Budget.NetPerDay:N0}" : $"{town.Budget.NetPerDay:N0}";
-        sheet.Line("work-wage", $"Est. daily: -{town.Budget.TotalWagesPerDay:N0} cats wages, +{town.Budget.YesterdayTakings:N0} yesterday's takings (net {estNet} cats/day).{bill}", note: true);
-        sheet.Line("work-share", $"Merchants take no wage: they run their own shop (15% discount for you, {FiefdomSettings.Current.PlayerSalesCutPercent}% of visitor sales paid to you).", note: true);
-        sheet.Line("work-how", $"Day {FiefdomSystem.DayShiftStarts}:00 to {FiefdomSystem.NightShiftStarts}:00, night the rest. Workers step away to eat when hungry.", note: true);
+        (string Id, string Label, int Val, float W)[] filters =
+        [
+            ("work-all", "All", 0, 44f),
+            ("work-open", "Open", 1, 56f),
+            ("work-assigned", "Assigned", 2, 74f),
+        ];
+        foreach (var f in filters)
+        {
+            parent.Children.Add(new UiNode(keys.Node(f.Id), UiNodeKind.Button)
+            {
+                Placement = new(f.W, barH, x, 0f), Style = s_workFilter == f.Val ? keys.SmallChosen : keys.Small,
+                Text = f.Label, Action = keys.Do, Argument = $"work-filter:{f.Val}",
+            });
+            x += f.W + 2f;
+        }
+        x += 6f;
+
+        parent.Children.Add(new UiNode(keys.Node("work-sort"), UiNodeKind.Button)
+        {
+            Placement = new(126f, barH, x, 0f), Style = keys.Small, Text = WorkSortLabels[s_workSort], Action = keys.Do, Argument = "work-sort",
+        });
+
         if (town.Unposted.Count > 0)
-            sheet.Buttons(("work-all", "Show all", "work-filter:0", !s_openOnly, true), ("work-open", "Places open", "work-filter:1", s_openOnly, true),
-                ("work-idle", $"Put {town.Unposted.Count} without a post to work", "work-idle", false, true));
-        else
-            sheet.Buttons(("work-all", "Show all", "work-filter:0", !s_openOnly, true), ("work-open", "Places open", "work-filter:1", s_openOnly, true));
+        {
+            parent.Children.Add(new UiNode(keys.Node("work-idle"), UiNodeKind.Button)
+            {
+                Placement = new(162f, barH, Right: 0f, Top: 0f), Style = keys.SmallChosen,
+                Text = $"Put {town.Unposted.Count} idle to work", Action = keys.Do, Argument = "work-idle",
+            });
+        }
 
-        var shownLines = Enumerable.Range(0, town.Lines.Count).Where(i => !s_openOnly || town.Lines[i].Holders.Count < town.Lines[i].Capacity).ToList();
-        sheet.Cells(("work-head-name", "Work, where", null, 4.6f, false), ("work-head-hours", "Hours", null, 2.1f, false),
-            ("work-head-count", "Workers", null, 2.6f, false), ("work-head-people", "", null, 1.4f, false));
-        if (shownLines.Count == 0) sheet.Line("work-all-full", "Every place is filled.", note: true);
-        int pages = Math.Max(1, (shownLines.Count + LinesPerPage - 1) / LinesPerPage);
-        s_workPage = Math.Min(s_workPage, pages - 1);
-        foreach (int i in shownLines.Skip(s_workPage * LinesPerPage).Take(LinesPerPage))
+        // Row 2: Category pills with counts
+        int[] catCounts = new int[WorkCategoryNames.Length];
+        catCounts[0] = town.Lines.Count;
+        foreach (var line in town.Lines) catCounts[WorkCategoryOf(line)]++;
+        if (s_workCat > 0 && catCounts[s_workCat] == 0) s_workCat = 0;
+        float cx = 0f;
+        const float catY = 30f, catH = 22f;
+        for (int c = 0; c < WorkCategoryNames.Length; c++)
+        {
+            if (c > 0 && catCounts[c] == 0) continue;
+            string cap = $"{WorkCategoryNames[c]} ({catCounts[c]})";
+            float cw = Math.Max(64f, cap.Length * 7.2f + 16f);
+            parent.Children.Add(new UiNode(keys.Node($"work-cat-{c}"), UiNodeKind.Button)
+            {
+                Placement = new(cw, catH, cx, catY), Style = s_workCat == c ? keys.SmallChosen : keys.Small,
+                Text = cap, Action = keys.Do, Argument = $"work-cat:{c}",
+            });
+            cx += cw + 4f;
+        }
+
+        // Filter and sort work lines (retaining their original index in town.Lines for action arguments)
+        string q = s_workSearch.Trim();
+        var visible = new List<int>(town.Lines.Count);
+        for (int i = 0; i < town.Lines.Count; i++)
         {
             var line = town.Lines[i];
-            string lineLabel = line.CustomWage is { } cw ? $"{line.Name}, {line.Where} ({cw} cats)" : $"{line.Name}, {line.Where}";
-            sheet.Cells(($"work-line-{i}", lineLabel, null, 4.6f, false),
-                line.Kind == PostKind.Guard ? ($"work-hours-{i}", line.Gate ? "Gates" : "Patrol", $"duty:{i}", 2.1f, line.Gate)
-                    : line.Kind is PostKind.Runner or PostKind.Jailor or PostKind.Trader or PostKind.CaravanGuard or PostKind.BeastHandler or PostKind.AnimalRole or PostKind.AnimalOffer ? ($"work-hours-{i}", "Day and night", null, 2.1f, false)
-                    : ($"work-hours-{i}", HoursName(line.Hours), $"hours:{i}", 2.1f, line.Hours != Hours.DayAndNight),
-                ($"work-minus-{i}", "-", $"minus:{i}", 0.7f, false),
-                ($"work-n-{i}", line.Kind == PostKind.CaravanGuard ? $"{line.Holders.Count}" : $"{line.Holders.Count}/{line.Capacity}", null, 1.2f, false),
-                ($"work-plus-{i}", "+", $"plus:{i}", 0.7f, false),
-                ($"work-people-{i}", "People", $"people:{i}", 1.4f, false));
+            if (s_workCat > 0 && WorkCategoryOf(line) != s_workCat) continue;
+            if (s_workFilter == 1 && line.Kind != PostKind.CaravanGuard && line.Holders.Count >= line.Capacity) continue;
+            if (s_workFilter == 2 && line.Holders.Count == 0) continue;
+            if (q.Length > 0
+                && !line.Name.Contains(q, StringComparison.OrdinalIgnoreCase)
+                && !line.Where.Contains(q, StringComparison.OrdinalIgnoreCase)
+                && !WorkCategoryNames[WorkCategoryOf(line)].Contains(q, StringComparison.OrdinalIgnoreCase))
+                continue;
+            visible.Add(i);
         }
-        if (pages > 1)
-            sheet.Buttons(("work-prev", "Previous page", "work-page:-1", false), ("work-page", $"Page {s_workPage + 1} of {pages}", "work-page:0", false),
-                ("work-next", "Next page", "work-page:1", false));
-    }
 
-    /// <summary>
-    /// One line of work: its hours to choose, who works it (with their shift, why they are away, and Take off), Add someone by name, and for
-    /// counters what they sell.
-    /// </summary>
-    static void PeopleView(Sheet sheet, TownView town, WorkLine line)
-    {
-        sheet.Line("people-title", $"{line.Name}, {line.Where}");
-        sheet.Line("people-count", line.Kind == PostKind.CaravanGuard
-            ? $"{line.Holders.Count} assigned (no limit)."
-            : $"{line.Holders.Count} of {line.Capacity} places filled.", note: true);
-        if (line.Kind is PostKind.Guard or PostKind.Runner or PostKind.Jailor or PostKind.Trader or PostKind.CaravanGuard or PostKind.BeastHandler or PostKind.AnimalRole or PostKind.AnimalOffer)
+        if (s_workSort == 0)
         {
-            GuardView(sheet, town, line);
-            return;
-        }
-        Hours[] all = [Hours.DayAndNight, Hours.Day, Hours.Night, Hours.TwoShifts];
-        sheet.Buttons([.. all.Select(h => ($"people-hours-{(int)h}", HoursName(h), $"set-hours:{(int)h}", line.Hours == h, true))]);
-        for (int j = 0; j < line.Holders.Count; j++)
-        {
-            var h = line.Holders[j];
-            string away = h.Unpaid ? " (unpaid, stopped)" : h.Eating ? " (eating)" : "";
-            if (line.Hours == Hours.TwoShifts)
-                sheet.Cells(($"people-name-{j}", $"{h.Name}: {Names.Of(h.Shift)}{away}", null, 4.4f, false),
-                    ($"people-swap-{j}", h.Shift == Shift.Day ? "Move to night" : "Move to day", $"swap:{j}", 2f, false),
-                    ($"people-off-{j}", "Take off", $"take-off:{j}", 1.6f, false));
-            else
-                sheet.Cells(($"people-name-{j}", $"{h.Name}: {Names.Of(h.Shift)}{away}", null, 6.4f, false),
-                    ($"people-off-{j}", "Take off", $"take-off:{j}", 1.6f, false));
-        }
-        if (line.Holders.Count < line.Capacity)
-        {
-            sheet.Buttons(("people-pick", s_picking ? "Close the list" : "Add someone by name", "pick", s_picking));
-            if (s_picking && town.Unposted.Count == 0) sheet.Line("people-pick-none", "Everyone already has a post.", note: true);
-            if (s_picking)
-                for (int i = 0; i < Math.Min(town.Unposted.Count, 24); i += 3)
-                    sheet.Buttons([.. town.Unposted.Skip(i).Take(3).Select((p, k) => ($"people-person-{i + k}", p.Name, $"add-name:{i + k}", false, true))]);
-        }
-        if (line.Kind == PostKind.Counter)
-        {
-            var tier = FiefdomSystem.ShopTierOf(line.Sells);
-            string tierShort = tier.Label switch
+            visible.Sort((a, b) =>
             {
-                "None" => "None (pick a category)",
-                "Specialty" => "Specialty (1 kind: faster restock, stronger draw)",
-                "Mixed" => "Mixed (2-3 kinds: normal)",
-                _ => "Overstretched (4+ kinds: slower restock, half draw)",
-            };
-            sheet.Line("people-shop-status", $"Purse: {line.Purse:N0} cats  |  Stock: {line.StockCount}  |  Tier: {tierShort}", note: true);
-            sheet.Line("people-sells", "Sells (changing wipes current stock; new goods trickle in slowly):", note: true);
-            SellsRows(sheet, line.Sells);
-            sheet.Buttons(("people-buy-surplus", line.BuySurplus ? "Buy town surplus: On" : "Buy town surplus: Off", "buy-surplus", line.BuySurplus, true));
-            sheet.Line("people-surplus-note", line.BuySurplus
-                ? $"Buys excess matching goods from Town stock at {FiefdomSettings.Current.MerchantWholesalePercent}% wholesale to resell to visitors."
-                : "Off: stocks only from outside and never touches your town stock.", note: true);
+                int cmp = WorkCategoryOf(town.Lines[a]).CompareTo(WorkCategoryOf(town.Lines[b]));
+                if (cmp != 0) return cmp;
+                cmp = StringComparer.OrdinalIgnoreCase.Compare(town.Lines[a].Name, town.Lines[b].Name);
+                return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(town.Lines[a].Where, town.Lines[b].Where);
+            });
         }
-        if (line.UniformKey.Length > 0)
-            UniformSection(sheet, "people-uniform", line.Uniform, line.UniformKey,
-                "workers wear their own; pieces are taken from town stock or bought at town shops");
-        if (line.TitleKey.Length > 0)
-            sheet.TitleEditor("people-title-edit", line.TitleKey, line.Holders.Count > 0 ? line.Holders[0].Name : "Bob");
-        sheet.Buttons(("people-back", "Back to all work", "people-back", false));
-    }
-
-    /// <summary>
-    /// Uniform summary line and set/clear buttons for any town job or for enslaved workers.
-    /// </summary>
-    static void UniformSection(Sheet sheet, string prefix, string uniformText, string uniformKey, string emptyNote, string label = "Uniform")
-    {
-        sheet.Line(prefix, uniformText.Length == 0
-            ? $"{label}: none ({emptyNote})."
-            : $"{label}: {uniformText}.", note: true);
-        if (uniformText.Length == 0)
-            sheet.Buttons((prefix + "-set", "Use selected character's outfit", $"set-uniform:{uniformKey}", false, true));
+        else if (s_workSort == 1)
+        {
+            visible.Sort((a, b) =>
+            {
+                int cmp = StringComparer.OrdinalIgnoreCase.Compare(town.Lines[a].Name, town.Lines[b].Name);
+                return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(town.Lines[a].Where, town.Lines[b].Where);
+            });
+        }
         else
-            sheet.Buttons(
-                (prefix + "-set", "Update from selected", $"set-uniform:{uniformKey}", false, true),
-                (prefix + "-clear", "Clear uniform", $"clear-uniform:{uniformKey}", false, true));
-    }
-
-    /// <summary>
-    /// The Policies tab: every race (people or animals) seen in or near the town lately, and any the guards attack on sight, each with a switch:
-    /// leave be, or attack on sight inside the town. Paged.
-    /// </summary>
-    static void PoliciesTab(Sheet sheet, TownView town)
-    {
-        sheet.Buttons(("policy-enslave", town.EnslavePrisoners ? "Enslave caged prisoners: On" : "Enslave caged prisoners: Off", "enslave", town.EnslavePrisoners, true));
-        sheet.Line("policy-enslave-how", town.EnslavePrisoners
-            ? "On: town jailors shackle and enslave caged prisoners, let them out by day to work open town machines for free, and lock them back up at night. If no jailor is on watch, slaves outside their cages will try to escape."
-            : "Off: town jailors lock downed hostiles in cages and feed them without enslaving them.", note: true);
-        UniformSection(sheet, "policy-slave-uniform", town.SlaveUniform, FiefdomSystem.SlaveUniformKey,
-            "slaves are stripped to shackles; set an outfit below and stock it in town stock to dress them", "Slave uniform");
-        sheet.Line("policy-how", "Guards attack anyone of a marked race who comes inside the town.", note: true);
-        sheet.Line("policy-how-2", "Attacks cost you with that race's factions. Lists who came near this week.", note: true);
-        if (town.Policies.Count == 0)
         {
-            sheet.Line("policy-none", "Nobody but your own people has come near the town lately.");
-            return;
-        }
-        int pages = (town.Policies.Count + PoliciesPerPage - 1) / PoliciesPerPage;
-        s_policyPage = Math.Min(s_policyPage, pages - 1);
-        for (int i = s_policyPage * PoliciesPerPage; i < Math.Min(town.Policies.Count, (s_policyPage + 1) * PoliciesPerPage); i++)
-        {
-            var p = town.Policies[i];
-            sheet.Cells(($"policy-name-{i}", $"{p.Name} ({p.Seen})", null, 5.6f, false),
-                ($"policy-attack-{i}", p.Attack ? "Attack on sight" : "Leave be", $"attack:{i}", 2.4f, p.Attack));
-        }
-        if (pages > 1)
-            sheet.Buttons(("policy-prev", "Previous page", "policy-page:-1", false), ("policy-pages", $"Page {s_policyPage + 1} of {pages}", "policy-page:0", false),
-                ("policy-next", "Next page", "policy-page:1", false));
-    }
-
-    /// <summary>
-    /// One guardhouse: its duty to choose, its guards (with Take off, which sends them back to live in a home), Add someone by name.
-    /// </summary>
-    static void GuardView(Sheet sheet, TownView town, WorkLine line)
-    {
-        bool guards = line.Kind == PostKind.Guard;
-        if (guards)
-        {
-            sheet.Buttons(("people-duty-0", "Patrol the town", "set-duty:0", !line.Gate, true), ("people-duty-1", "Watch the gates", "set-duty:1", line.Gate, true));
-            if (!line.Gate)
+            visible.Sort((a, b) =>
             {
-                Hours[] all = [Hours.DayAndNight, Hours.Day, Hours.Night, Hours.TwoShifts];
-                sheet.Buttons([.. all.Select(h => ($"people-hours-{(int)h}", HoursName(h), $"set-hours:{(int)h}", line.Hours == h, true))]);
-            }
-            sheet.Line("people-duty-how", line.Gate
-                ? "One mans a gate, the rest stand guard; they fight in town and heal each other."
-                : "They patrol between the town's buildings on their shift, fight in town and heal each other; off-shift guards rest in their beds.", note: true);
-            sheet.Cells(("people-captain", $"Guard captain: {town.Captain} (right-click to appoint)", null, 6.2f, false),
-                ("people-captain-title-btn", s_editCaptainTitle ? "Hide captain title" : "Captain title", "toggle-captain-title", 1.8f, s_editCaptainTitle));
-            if (s_editCaptainTitle)
-                sheet.TitleEditor("people-captain-title", FiefdomSystem.CaptainTitleKey,
-                    town.Captain is "none" or "away" ? "Steve" : town.Captain, "Captain title");
-            UniformSection(sheet, "people-uniform", town.Uniform, FiefdomSystem.GuardUniformKey,
-                "guards wear their own; right-click a character in town or click below");
-            sheet.Line("people-armory", "Guards change into it at a storage box inside this guardhouse (its armory); porters restock it from town stock, and guards buy missing pieces at town shops.", note: true);
-            sheet.Line("people-orders", "Guards are not yours to command: like residents, they keep to their duty on their own.", note: true);
+                int cmp = StringComparer.OrdinalIgnoreCase.Compare(town.Lines[a].Where, town.Lines[b].Where);
+                return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(town.Lines[a].Name, town.Lines[b].Name);
+            });
         }
-        else if (line.Kind == PostKind.Jailor)
+
+        // Ensure a valid selected line for the right-hand inspector
+        WorkLine? selected = s_line is { } selKey ? town.Lines.FirstOrDefault(l => l.Key == selKey) : null;
+        if (selected is null && visible.Count > 0)
         {
-            sheet.Line("people-jailor-how", "Day and night they cage downed hostiles and escaped slaves, feed hungry prisoners and slaves from town stock, and when the enslaving policy is on, shackle prisoners and let them out to work open machines by day.", note: true);
-            sheet.Line("people-jailor-wage", $"Paid two shifts a day ({FiefdomSettings.Current.WagePerShift * 2} cats). One jailor for every four cages (at least one).", note: true);
+            selected = town.Lines[visible[0]];
+            s_line = selected.Key;
+        }
+
+        // Split panes: left scrollable list (59%), right scrollable inspector (41%)
+        const float splitY = catY + catH + 6f, splitGap = 8f;
+        float splitH = Math.Max(120f, h - splitY);
+        float leftW = MathF.Floor((w - splitGap) * 0.59f);
+        float rightW = w - splitGap - leftW;
+
+        var leftCard = new UiNode(keys.Node("work-left")) { Placement = new(leftW, splitH, 0f, splitY), Style = keys.Card };
+        var colHead = new UiNode(keys.Node("work-col-head")) { Placement = new(leftW - 4f, 22f, 2f, 2f), Style = keys.HeaderBar, Pickable = false };
+        colHead.Children.Add(new UiNode(keys.Node("work-ch-name"), UiNodeKind.Label)
+        {
+            Placement = new(new UiLength(-178f, 1f), 20f, 8f, 1f), Style = keys.CardTitle, Text = "WORKSTATION & LOCATION",
+        });
+        colHead.Children.Add(new UiNode(keys.Node("work-ch-hours"), UiNodeKind.Label)
+        {
+            Placement = new(74f, 20f, Right: 96f, Top: 1f), Style = keys.CardTitle, Text = "SHIFT",
+        });
+        colHead.Children.Add(new UiNode(keys.Node("work-ch-staff"), UiNodeKind.Label)
+        {
+            Placement = new(82f, 20f, Right: 8f, Top: 1f), Style = keys.RightText, Text = $"{HexDim}STAFF",
+        });
+        leftCard.Children.Add(colHead);
+
+        var leftScroll = new UiNode(keys.Node("work-scroll"), UiNodeKind.ScrollView)
+        {
+            Placement = new(leftW - 4f, splitH - 28f, 2f, 26f), Flow = UiFlow.Column, Gap = 1f, ScrollBar = true, ScrollStep = 28f,
+        };
+
+        if (visible.Count == 0)
+        {
+            leftScroll.Children.Add(new UiNode(keys.Node("work-none-match"), UiNodeKind.Label)
+            {
+                Placement = new(UiLength.Fill, 28f), Style = keys.Note, Text = "  No workstations match the current filter.",
+            });
+        }
+        else
+        {
+            int lastCat = -1;
+            int rowIdx = 0;
+            foreach (int i in visible)
+            {
+                var line = town.Lines[i];
+                int cat = WorkCategoryOf(line);
+                if (s_workSort == 0 && s_workCat == 0 && cat != lastCat)
+                {
+                    lastCat = cat;
+                    leftScroll.Children.Add(new UiNode(keys.Node($"work-gh-{cat}"), UiNodeKind.Label)
+                    {
+                        Placement = new(UiLength.Fill, 20f), Style = keys.GroupHead, Text = WorkCategoryNames[cat].ToUpperInvariant(),
+                    });
+                }
+
+                bool isSel = selected is not null && selected.Key == line.Key;
+                var row = new UiNode(keys.Node($"work-row-{i}"))
+                {
+                    Placement = new(UiLength.Fill, 28f),
+                    Style = isSel ? keys.RowSelected : (rowIdx % 2 == 0 ? keys.RowEven : keys.RowOdd),
+                };
+                if (isSel)
+                {
+                    row.Children.Add(new UiNode(keys.Node($"work-sel-bar-{i}"))
+                    {
+                        Placement = new(3f, 28f, 0f, 0f), Style = keys.GoldAccent, Pickable = false,
+                    });
+                }
+
+                string shortWhere = line.Where.StartsWith("in the ", StringComparison.OrdinalIgnoreCase) ? line.Where[7..] : line.Where;
+                string wageTag = line.CustomWage is { } cw ? $" {HexDim}({cw}c)" : "";
+                string labelText = $"{(isSel ? HexGold : HexBright)}{Esc(line.Name)} {HexDim}· {Esc(shortWhere)}{wageTag}";
+                row.Children.Add(new UiNode(keys.Node($"work-people-{i}"), UiNodeKind.Button)
+                {
+                    Placement = new(new UiLength(-174f, 1f), 26f, 3f, 1f),
+                    Style = isSel ? keys.RowBtnSelected : keys.RowBtn,
+                    Text = labelText,
+                    Action = keys.Do,
+                    Argument = $"people:{i}",
+                });
+
+                // Shift / Duty cell (keeps work-hours-{i} ID for test harness)
+                bool fixedHours = line.Kind is PostKind.Runner or PostKind.Jailor or PostKind.Trader or PostKind.CaravanGuard or PostKind.BeastHandler or PostKind.AnimalRole or PostKind.AnimalOffer;
+                if (line.Kind == PostKind.Guard)
+                {
+                    row.Children.Add(new UiNode(keys.Node($"work-hours-{i}"), UiNodeKind.Button)
+                    {
+                        Placement = new(74f, 22f, Right: 92f, Top: 3f), Style = line.Gate ? keys.SmallChosen : keys.Small,
+                        Text = line.Gate ? "Gates" : "Patrol", Action = keys.Do, Argument = $"duty:{i}",
+                    });
+                }
+                else if (fixedHours)
+                {
+                    row.Children.Add(new UiNode(keys.Node($"work-hours-{i}"), UiNodeKind.Label)
+                    {
+                        Placement = new(74f, 22f, Right: 92f, Top: 3f), Style = keys.Note, Text = "All day",
+                    });
+                }
+                else
+                {
+                    row.Children.Add(new UiNode(keys.Node($"work-hours-{i}"), UiNodeKind.Button)
+                    {
+                        Placement = new(74f, 22f, Right: 92f, Top: 3f), Style = line.Hours != Hours.DayAndNight ? keys.SmallChosen : keys.Small,
+                        Text = HoursShort(line.Hours), Action = keys.Do, Argument = $"hours:{i}",
+                    });
+                }
+
+                // Minus, Count, Plus stepper (keeps work-minus-{i} / work-plus-{i} IDs)
+                row.Children.Add(new UiNode(keys.Node($"work-minus-{i}"), UiNodeKind.Button)
+                {
+                    Placement = new(22f, 22f, Right: 66f, Top: 3f), Style = keys.Small, Text = "-", Action = keys.Do, Argument = $"minus:{i}",
+                    Enabled = line.Holders.Count > 0,
+                });
+
+                bool unlimited = line.Kind == PostKind.CaravanGuard;
+                string countHex = line.Holders.Count == 0 ? HexDim : (!unlimited && line.Holders.Count >= line.Capacity ? HexGood : HexGold);
+                string countText = unlimited ? $"{countHex}{line.Holders.Count}" : $"{countHex}{line.Holders.Count}/{line.Capacity}";
+                row.Children.Add(new UiNode(keys.Node($"work-n-{i}"), UiNodeKind.Label)
+                {
+                    Placement = new(38f, 22f, Right: 26f, Top: 3f), Style = keys.CenterText, Text = countText,
+                });
+
+                bool canAdd = unlimited || line.Holders.Count < line.Capacity;
+                row.Children.Add(new UiNode(keys.Node($"work-plus-{i}"), UiNodeKind.Button)
+                {
+                    Placement = new(22f, 22f, Right: 2f, Top: 3f), Style = keys.Small, Text = "+", Action = keys.Do, Argument = $"plus:{i}",
+                    Enabled = canAdd,
+                });
+
+                leftScroll.Children.Add(row);
+                rowIdx++;
+            }
+        }
+
+        leftCard.Children.Add(leftScroll);
+        parent.Children.Add(leftCard);
+
+        // Right pane: Inspector for selected work line
+        var rightCard = new UiNode(keys.Node("work-right")) { Placement = new(rightW, splitH, leftW + splitGap, splitY), Style = keys.Card };
+        var detailScroll = new UiNode(keys.Node("work-detail-scroll"), UiNodeKind.ScrollView)
+        {
+            Placement = new(rightW - 8f, splitH - 8f, 4f, 4f), Flow = UiFlow.Column, Gap = 5f, Padding = 4f, ScrollBar = true, ScrollStep = 26f,
+        };
+        if (selected is not null)
+            BuildWorkInspector(detailScroll, keys, town, selected);
+        else
+            detailScroll.Children.Add(new UiNode(keys.Node("work-det-empty"), UiNodeKind.Label)
+            {
+                Placement = new(UiLength.Fill, 24f), Style = keys.Note, Text = "Select a workstation on the left.",
+            });
+        rightCard.Children.Add(detailScroll);
+        parent.Children.Add(rightCard);
+    }
+
+    static void BuildWorkInspector(UiNode into, Keys keys, TownView town, WorkLine line)
+    {
+        bool unlimited = line.Kind == PostKind.CaravanGuard;
+        bool isAnimal = line.Kind is PostKind.AnimalRole or PostKind.AnimalOffer;
+        bool isGuard = line.Kind == PostKind.Guard;
+
+        // Inspector header row
+        var head = new UiNode(keys.Node("insp-head")) { Placement = new(UiLength.Fill, 26f), Style = keys.GroupHead };
+        head.Children.Add(new UiNode(keys.Node("insp-title"), UiNodeKind.Label)
+        {
+            Placement = new(new UiLength(-84f, 1f), 24f, 4f, 1f), Style = keys.Text,
+            Text = $"{HexBright}{Esc(line.Name)} {HexDim}· {Esc(line.Where)}",
+        });
+        head.Children.Add(new UiNode(keys.Node("insp-cap"), UiNodeKind.Label)
+        {
+            Placement = new(78f, 24f, Right: 4f, Top: 1f), Style = keys.RightText,
+            Text = unlimited ? $"{HexGold}{line.Holders.Count} assigned" : $"{HexGold}{line.Holders.Count} / {line.Capacity}",
+        });
+        into.Children.Add(head);
+
+        // Station-specific controls
+        if (isGuard)
+        {
+            into.Children.Add(MakeButtonRow(keys, "insp-duty", 24f,
+                ("people-duty-0", "Patrol town", "set-duty:0", !line.Gate),
+                ("people-duty-1", "Watch gates", "set-duty:1", line.Gate)));
+            if (!line.Gate)
+                into.Children.Add(MakeShiftRow(keys, line.Hours));
+            into.Children.Add(new UiNode(keys.Node("people-duty-how"), UiNodeKind.Label)
+            {
+                Placement = new(UiLength.Fill, 20f), Style = keys.Note,
+                Text = line.Gate ? "Mans the gates, fights in town, heals each other." : "Patrols buildings on shift; off-shift guards rest in beds.",
+            });
+
+            var capRow = new UiNode(keys.Node("insp-cap-row")) { Placement = new(UiLength.Fill, 24f), Pickable = false };
+            capRow.Children.Add(new UiNode(keys.Node("people-captain"), UiNodeKind.Label)
+            {
+                Placement = new(new UiLength(-108f, 1f), 22f, 0f, 1f), Style = keys.Text, Text = $"Captain: {Esc(town.Captain)}",
+            });
+            capRow.Children.Add(new UiNode(keys.Node("people-captain-title-btn"), UiNodeKind.Button)
+            {
+                Placement = new(104f, 22f, Right: 0f, Top: 1f), Style = s_editCaptainTitle ? keys.SmallChosen : keys.Small,
+                Text = s_editCaptainTitle ? "Hide title" : "Captain title", Action = keys.Do, Argument = "toggle-captain-title",
+            });
+            into.Children.Add(capRow);
+            if (s_editCaptainTitle)
+                AddCompactTitleEditor(into, keys, "people-captain-title", FiefdomSystem.CaptainTitleKey,
+                    town.Captain is "none" or "away" ? "Steve" : town.Captain, "Captain title");
+        }
+        else if (line.Kind == PostKind.Counter)
+        {
+            into.Children.Add(MakeShiftRow(keys, line.Hours));
+            var tier = FiefdomSystem.ShopTierOf(line.Sells);
+            into.Children.Add(new UiNode(keys.Node("people-shop-status"), UiNodeKind.Label)
+            {
+                Placement = new(UiLength.Fill, 20f), Style = keys.Note,
+                Text = $"Purse: {HexBright}{line.Purse:N0}c  {HexDim}|  Stock: {HexBright}{line.StockCount}  {HexDim}|  {HexGold}{tier.Label}",
+            });
+            AddGoodsGrid(into, keys, "people-sells", "sells", line.Sells);
+            var surp = new UiNode(keys.Node("insp-surplus")) { Placement = new(UiLength.Fill, 24f), Pickable = false };
+            surp.Children.Add(new UiNode(keys.Node("insp-surplus-lbl"), UiNodeKind.Label)
+            {
+                Placement = new(new UiLength(-72f, 1f), 22f, 0f, 1f), Style = keys.Text,
+                Text = $"Buy town surplus ({FiefdomSettings.Current.MerchantWholesalePercent}% wholesale)",
+            });
+            surp.Children.Add(new UiNode(keys.Node("people-buy-surplus"), UiNodeKind.Button)
+            {
+                Placement = new(66f, 22f, Right: 0f, Top: 1f), Style = line.BuySurplus ? keys.SmallChosen : keys.Small,
+                Text = line.BuySurplus ? "On" : "Off", Action = keys.Do, Argument = "buy-surplus",
+            });
+            into.Children.Add(surp);
         }
         else if (line.Kind == PostKind.Trader)
         {
-            sheet.Line("people-trader-how", "Loads surplus goods from town stock (above town reserves), travels to a friendly town to sell them for you, and returns home.", note: true);
-            sheet.Line("people-trader-wage", $"Paid two shifts a day ({FiefdomSettings.Current.WagePerShift * 2} cats). Sale proceeds go straight to your money.", note: true);
             string destName = "Nearest friendly town";
             if (!string.IsNullOrEmpty(town.TraderDestination))
                 destName = town.TradeTowns.FirstOrDefault(t => t.Id == town.TraderDestination)?.Name ?? "Nearest friendly town";
-            sheet.Buttons(("people-trader-dest", $"Destination: {destName}", "trader-dest", !string.IsNullOrEmpty(town.TraderDestination), true));
-            sheet.Line("people-trader-goods", "Surplus goods to export:", note: true);
-            Goods[] kinds = [Goods.Food, Goods.Medicine, Goods.Drugs, Goods.Weapons, Goods.Armour, Goods.Bags, Goods.Robotics, Goods.Other];
-            var tbtns = kinds.Select(k => ($"people-tgoods-{(int)k}", GoodsName(k), $"trader-goods:{(int)k}", (town.TraderGoods & k) != 0, true)).ToArray();
-            sheet.Buttons(tbtns[..4]);
-            sheet.Buttons(tbtns[4..]);
-        }
-        else if (line.Kind == PostKind.CaravanGuard)
-        {
-            sheet.Line("people-cguard-how", "Walks with your caravan traders, fights off road threats, bandages wounds, and attempts a rescue if a trader is downed or captured. Returns home day or night if a trader is lost.", note: true);
-            sheet.Line("people-cguard-wage", $"Paid two shifts a day ({FiefdomSettings.Current.WagePerShift * 2} cats). No cap: assign as many residents as you like.", note: true);
-        }
-        else if (line.Kind == PostKind.BeastHandler)
-        {
-            sheet.Line("people-handler-how", $"Feeds hungry organic town animals from town stock, tops up Animal Feeders, and trains town animals up to skill {FiefdomSettings.Current.BeastTrainingCap} (robotic animals need no food).", note: true);
-            sheet.Line("people-handler-wage", $"Paid two shifts a day ({FiefdomSettings.Current.WagePerShift * 2} cats). One handler for every four town animals (at least one).", note: true);
-        }
-        else if (line.Kind is PostKind.AnimalRole or PostKind.AnimalOffer)
-        {
-            string note = line.Key.StartsWith(FiefdomSystem.PackAnimalLine, StringComparison.Ordinal)
-                ? "Caravan pack animals wearing a backpack carry extra surplus goods alongside your caravan traders. Right-click a town animal and choose Manage inventory to equip a backpack."
-                : line.Key.StartsWith(FiefdomSystem.GuardAnimalLine, StringComparison.Ordinal)
-                    ? "Guard animals patrol alongside your town guards and muster with your Guard Captain when enemies approach."
-                    : line.Key.StartsWith(FiefdomSystem.CaravanAnimalLine, StringComparison.Ordinal)
-                        ? "Caravan guard animals walk alongside your caravan traders and fight off road threats."
-                        : "Town animals assigned here take this building's animal job from another mod.";
-            sheet.Line("people-animal-how", note, note: true);
-            for (int j = 0; j < line.Holders.Count; j++)
+            var destRow = new UiNode(keys.Node("insp-dest")) { Placement = new(UiLength.Fill, 24f), Pickable = false };
+            destRow.Children.Add(new UiNode(keys.Node("insp-dest-lbl"), UiNodeKind.Label)
             {
-                var h = line.Holders[j];
-                sheet.Cells(($"people-name-{j}", h.Name, null, 6.4f, false),
-                    ($"people-off-{j}", "Take off", $"animal-off:{j}", 1.6f, false));
-            }
-            if (line.Holders.Count < line.Capacity)
+                Placement = new(90f, 22f, 0f, 1f), Style = keys.Text, Text = "Destination:",
+            });
+            destRow.Children.Add(new UiNode(keys.Node("people-trader-dest"), UiNodeKind.Button)
             {
-                sheet.Buttons(("people-pick", s_picking ? "Close the list" : "Assign town animal", "pick", s_picking));
-                if (s_picking && town.FreeAnimals.Count == 0) sheet.Line("people-pick-none", "No unassigned town animals (right-click your animal in town: Settle in town).", note: true);
-                if (s_picking)
-                {
-                    bool packLine = line.Key.StartsWith(FiefdomSystem.PackAnimalLine, StringComparison.Ordinal);
-                    for (int i = 0; i < Math.Min(town.FreeAnimals.Count, 24); i += 3)
-                        sheet.Buttons([.. town.FreeAnimals.Skip(i).Take(3).Select((a, k) =>
-                            ($"people-person-{i + k}", packLine ? $"{a.Name}{(a.HasBackpack ? " [pack]" : "")}" : a.Name, $"add-animal:{i + k}", false, true))]);
-                }
-            }
-            sheet.Buttons(("people-back", "Back to all work", "people-back", false));
-            return;
+                Placement = new(new UiLength(-94f, 1f), 22f, 94f, 1f), Style = !string.IsNullOrEmpty(town.TraderDestination) ? keys.SmallChosen : keys.Small,
+                Text = destName, Action = keys.Do, Argument = "trader-dest",
+            });
+            into.Children.Add(destRow);
+            into.Children.Add(new UiNode(keys.Node("people-trader-goods"), UiNodeKind.Label)
+            {
+                Placement = new(UiLength.Fill, 18f), Style = keys.Note, Text = "Surplus goods to export:",
+            });
+            AddGoodsGrid(into, keys, "people-tgoods", "trader-goods", town.TraderGoods);
+        }
+        else if (line.Kind is PostKind.Machine or PostKind.Turret or PostKind.Offer or PostKind.Custom or PostKind.Cosmetic)
+        {
+            into.Children.Add(MakeShiftRow(keys, line.Hours));
         }
         else
         {
-            sheet.Line("people-runners-how", "Day and night they bring town food to hungry townspeople and tidy loose ground items into town stock.", note: true);
-            sheet.Line("people-runners-wage", $"Paid two shifts a day ({FiefdomSettings.Current.WagePerShift * 2} cats). One for every five people at work or on guard.", note: true);
+            string roleNote = line.Kind switch
+            {
+                PostKind.Jailor => $"Cages hostiles and feeds prisoners ({FiefdomSettings.Current.WagePerShift * 2}c/day).",
+                PostKind.CaravanGuard => $"Escorts traders and rescues downed caravan members ({FiefdomSettings.Current.WagePerShift * 2}c/day).",
+                PostKind.BeastHandler => $"Feeds and trains town animals up to skill {FiefdomSettings.Current.BeastTrainingCap} ({FiefdomSettings.Current.WagePerShift * 2}c/day).",
+                PostKind.Runner => $"Brings food to hungry townspeople and tidies ground items ({FiefdomSettings.Current.WagePerShift * 2}c/day).",
+                _ when line.Key.StartsWith(FiefdomSystem.PackAnimalLine, StringComparison.Ordinal) => "Pack animals wearing a backpack haul extra caravan goods.",
+                _ when line.Key.StartsWith(FiefdomSystem.GuardAnimalLine, StringComparison.Ordinal) => "Guard animals patrol and muster with your town guards.",
+                _ when line.Key.StartsWith(FiefdomSystem.CaravanAnimalLine, StringComparison.Ordinal) => "Caravan guard animals walk and fight alongside traders.",
+                _ => "Town animals assigned to this building's job.",
+            };
+            into.Children.Add(new UiNode(keys.Node("insp-role-note"), UiNodeKind.Label)
+            {
+                Placement = new(UiLength.Fill, 20f), Style = keys.Note, Text = roleNote,
+            });
         }
-        for (int j = 0; j < line.Holders.Count; j++)
+
+        // Assigned holders section
+        into.Children.Add(new UiNode(keys.Node("insp-assigned-head"), UiNodeKind.Label)
         {
-            var h = line.Holders[j];
-            string shift = guards && line.Hours == Hours.TwoShifts ? (h.Shift == Shift.Day ? ", day shift" : ", night shift") : "";
-            sheet.Cells(($"people-name-{j}", $"{h.Name}{shift}{(h.Unpaid ? " (unpaid)" : "")}", null, 6.4f, false),
-                ($"people-off-{j}", "Take off", guards ? $"guard-off:{j}" : $"take-off:{j}", 1.6f, false));
+            Placement = new(UiLength.Fill, 18f), Style = keys.CardTitle, Text = "ASSIGNED",
+        });
+
+        if (line.Holders.Count == 0)
+        {
+            into.Children.Add(new UiNode(keys.Node("insp-none"), UiNodeKind.Label)
+            {
+                Placement = new(UiLength.Fill, 20f), Style = keys.Note, Text = "Nobody assigned yet.",
+            });
         }
-        if (line.Holders.Count < line.Capacity)
+        else
         {
-            sheet.Buttons(("people-pick", s_picking ? "Close the list" : "Add someone by name", "pick", s_picking));
-            if (s_picking && town.Unposted.Count == 0) sheet.Line("people-pick-none", "Every resident already has a post.", note: true);
+            for (int j = 0; j < line.Holders.Count; j++)
+            {
+                var h = line.Holders[j];
+                bool canSwap = !isGuard && !isAnimal && line.Hours == Hours.TwoShifts;
+                string status = h.Unpaid ? $" {HexBad}(unpaid)" : h.Eating ? $" {HexDim}(eating)" : "";
+                string shiftStr = isAnimal ? "" : $" {HexDim}· {Names.Of(h.Shift)}";
+                var wrow = new UiNode(keys.Node($"insp-wrow-{j}"))
+                {
+                    Placement = new(UiLength.Fill, 24f), Style = j % 2 == 0 ? keys.RowEven : keys.RowOdd,
+                };
+                float btnsW = canSwap ? 136f : 68f;
+                wrow.Children.Add(new UiNode(keys.Node($"people-name-{j}"), UiNodeKind.Label)
+                {
+                    Placement = new(new UiLength(-btnsW - 8f, 1f), 22f, 6f, 1f), Style = keys.Text,
+                    Text = $"{HexBright}{Esc(h.Name)}{shiftStr}{status}",
+                });
+                if (canSwap)
+                {
+                    wrow.Children.Add(new UiNode(keys.Node($"people-swap-{j}"), UiNodeKind.Button)
+                    {
+                        Placement = new(64f, 20f, Right: 70f, Top: 2f), Style = keys.Small,
+                        Text = h.Shift == Shift.Day ? "To night" : "To day", Action = keys.Do, Argument = $"swap:{j}",
+                    });
+                }
+                string offArg = isAnimal ? $"animal-off:{j}" : isGuard ? $"guard-off:{j}" : $"take-off:{j}";
+                wrow.Children.Add(new UiNode(keys.Node($"people-off-{j}"), UiNodeKind.Button)
+                {
+                    Placement = new(64f, 20f, Right: 2f, Top: 2f), Style = keys.Small,
+                    Text = "Take off", Action = keys.Do, Argument = offArg,
+                });
+                into.Children.Add(wrow);
+            }
+        }
+
+        // Inline Assign by name picker
+        if (unlimited || line.Holders.Count < line.Capacity)
+        {
+            int avail = isAnimal ? town.FreeAnimals.Count : town.Unposted.Count;
+            string pickLabel = s_picking ? "Close picker"
+                : isAnimal ? $"+ Assign town animal ({avail} free)" : $"+ Assign by name ({avail} idle)";
+            into.Children.Add(new UiNode(keys.Node("people-pick"), UiNodeKind.Button)
+            {
+                Placement = new(UiLength.Fill, 24f), Style = s_picking ? keys.SmallChosen : keys.Small,
+                Text = pickLabel, Action = keys.Do, Argument = "pick",
+            });
             if (s_picking)
-                for (int i = 0; i < Math.Min(town.Unposted.Count, 24); i += 3)
-                    sheet.Buttons([.. town.Unposted.Skip(i).Take(3).Select((p, k) => ($"people-person-{i + k}", p.Name, $"add-name:{i + k}", false, true))]);
+            {
+                if (avail == 0)
+                {
+                    into.Children.Add(new UiNode(keys.Node("people-pick-none"), UiNodeKind.Label)
+                    {
+                        Placement = new(UiLength.Fill, 20f), Style = keys.Note,
+                        Text = isAnimal ? "No free town animals." : "Every resident already has a post.",
+                    });
+                }
+                else if (isAnimal)
+                {
+                    bool packLine = line.Key.StartsWith(FiefdomSystem.PackAnimalLine, StringComparison.Ordinal);
+                    for (int i = 0; i < Math.Min(town.FreeAnimals.Count, 24); i += 2)
+                    {
+                        var pair = town.FreeAnimals.Skip(i).Take(2)
+                            .Select((a, k) => ($"people-person-{i + k}", packLine ? $"{a.Name}{(a.HasBackpack ? " [pack]" : "")}" : a.Name, $"add-animal:{i + k}", false))
+                            .ToArray();
+                        into.Children.Add(MakeButtonRow(keys, $"insp-apick-{i}", 22f, pair));
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < Math.Min(town.Unposted.Count, 24); i += 2)
+                    {
+                        var pair = town.Unposted.Skip(i).Take(2)
+                            .Select((p, k) => ($"people-person-{i + k}", p.Name, $"add-name:{i + k}", false))
+                            .ToArray();
+                        into.Children.Add(MakeButtonRow(keys, $"insp-pick-{i}", 22f, pair));
+                    }
+                }
+            }
         }
-        else sheet.Line("people-full", guards ? "Every bed is taken: build more beds in this building for more guards." : "Every place is filled.", note: true);
-        if (!guards && line.UniformKey.Length > 0)
-            UniformSection(sheet, "people-uniform", line.Uniform, line.UniformKey,
-                "workers wear their own; pieces are taken from town stock or bought at town shops");
-        if (line.TitleKey.Length > 0)
-            sheet.TitleEditor("people-title-edit", line.TitleKey, line.Holders.Count > 0 ? line.Holders[0].Name : "Bob");
-        sheet.Buttons(("people-back", "Back to all work", "people-back", false));
+
+        else if (isGuard)
+        {
+            into.Children.Add(new UiNode(keys.Node("people-full"), UiNodeKind.Label)
+            {
+                Placement = new(UiLength.Fill, 20f), Style = keys.Note, Text = "Every bed is taken: build more beds here for more guards.",
+            });
+        }
+
+        // Uniform section
+        string uniKey = isGuard ? FiefdomSystem.GuardUniformKey : line.UniformKey;
+        string uniText = isGuard ? town.Uniform : line.Uniform;
+        if (!isAnimal && uniKey.Length > 0)
+            AddCompactUniformRow(into, keys, "people-uniform", "Uniform", uniText, uniKey);
+
+        // Job title editor
+        if (!isAnimal && line.TitleKey.Length > 0)
+            AddCompactTitleEditor(into, keys, "people-title-edit", line.TitleKey, line.Holders.Count > 0 ? line.Holders[0].Name : "Bob", "Job title");
+    }
+
+    static UiNode MakeShiftRow(Keys keys, Hours current)
+    {
+        Hours[] all = [Hours.DayAndNight, Hours.Day, Hours.Night, Hours.TwoShifts];
+        return MakeButtonRow(keys, "insp-shifts", 22f,
+            [.. all.Select(h => ($"people-hours-{(int)h}", HoursShort(h), $"set-hours:{(int)h}", current == h))]);
+    }
+
+    static void AddGoodsGrid(UiNode into, Keys keys, string idPrefix, string verb, Goods current)
+    {
+        Goods[] kinds = [Goods.Food, Goods.Medicine, Goods.Drugs, Goods.Weapons, Goods.Armour, Goods.Bags, Goods.Robotics, Goods.Other];
+        var row1 = kinds[..4].Select(k => ($"{idPrefix}-{(int)k}", GoodsName(k), $"{verb}:{(int)k}", (current & k) != 0)).ToArray();
+        var row2 = kinds[4..].Select(k => ($"{idPrefix}-{(int)k}", GoodsName(k), $"{verb}:{(int)k}", (current & k) != 0)).ToArray();
+        into.Children.Add(MakeButtonRow(keys, $"{idPrefix}-r1", 22f, row1));
+        into.Children.Add(MakeButtonRow(keys, $"{idPrefix}-r2", 22f, row2));
+    }
+
+    static void AddCompactUniformRow(UiNode into, Keys keys, string prefix, string label, string uniformText, string uniformKey)
+    {
+        var row = new UiNode(keys.Node(prefix + "-row")) { Placement = new(UiLength.Fill, 24f), Pickable = false };
+        bool has = uniformText.Length > 0;
+        float btnW = has ? 148f : 106f;
+        row.Children.Add(new UiNode(keys.Node(prefix), UiNodeKind.Label)
+        {
+            Placement = new(new UiLength(-btnW - 6f, 1f), 22f, 0f, 1f), Style = keys.Note,
+            Text = has ? $"{label}: {HexInk}{Esc(uniformText)}" : $"{label}: none",
+        });
+        row.Children.Add(new UiNode(keys.Node(prefix + "-set"), UiNodeKind.Button)
+        {
+            Placement = new(has ? 92f : 104f, 22f, Right: has ? 52f : 0f, Top: 1f), Style = keys.Small,
+            Text = has ? "Use selected" : "Use selected", Action = keys.Do, Argument = $"set-uniform:{uniformKey}",
+        });
+        if (has)
+        {
+            row.Children.Add(new UiNode(keys.Node(prefix + "-clear"), UiNodeKind.Button)
+            {
+                Placement = new(48f, 22f, Right: 0f, Top: 1f), Style = keys.Small,
+                Text = "Clear", Action = keys.Do, Argument = $"clear-uniform:{uniformKey}",
+            });
+        }
+        into.Children.Add(row);
+    }
+
+    static void AddCompactTitleEditor(UiNode into, Keys keys, string idPrefix, string titleKey, string sampleName, string heading)
+    {
+        var cur = CurrentTitle(titleKey);
+        var head = new UiNode(keys.Node(idPrefix + "-head-row")) { Placement = new(UiLength.Fill, 18f), Pickable = false };
+        head.Children.Add(new UiNode(keys.Node(idPrefix + "-head"), UiNodeKind.Label)
+        {
+            Placement = new(new UiLength(0f, 0.46f), 18f, 0f, 0f), Style = keys.Note, Text = $"{heading} (all towns):",
+        });
+        head.Children.Add(new UiNode(keys.Node(idPrefix + "-preview"), UiNodeKind.Label)
+        {
+            Placement = new(new UiLength(0f, 0.54f), 18f, new UiLength(0f, 0.46f), 0f), Style = keys.RightText,
+            Text = cur.IsEmpty ? $"{HexDim}Shown as: {Esc(sampleName)}" : $"{HexGold}Shown as: {Esc(cur.Format(sampleName))}",
+        });
+        into.Children.Add(head);
+
+        var row = new UiNode(keys.Node(idPrefix + "-inputs")) { Placement = new(UiLength.Fill, 24f), Pickable = false };
+        row.Children.Add(new UiNode(keys.Node(idPrefix + "-lbl1"), UiNodeKind.Label)
+        {
+            Placement = new(52f, 22f, 0f, 1f), Style = keys.Note, Text = "Prefix:",
+        });
+        row.Children.Add(new UiNode(keys.Node(idPrefix + "-before"), UiNodeKind.TextBox)
+        {
+            Placement = new(new UiLength(-82f, 0.50f), 22f, 54f, 1f), Style = keys.Input, Text = cur.Before,
+            Action = keys.TextAction, Argument = $"before:{titleKey}", MaxLength = 24,
+        });
+        row.Children.Add(new UiNode(keys.Node(idPrefix + "-lbl2"), UiNodeKind.Label)
+        {
+            Placement = new(52f, 22f, new UiLength(-24f, 0.50f), 1f), Style = keys.Note, Text = "Suffix:",
+        });
+        row.Children.Add(new UiNode(keys.Node(idPrefix + "-after"), UiNodeKind.TextBox)
+        {
+            Placement = new(new UiLength(-82f, 0.50f), 22f, new UiLength(30f, 0.50f), 1f), Style = keys.Input, Text = cur.After,
+            Action = keys.TextAction, Argument = $"after:{titleKey}", MaxLength = 24,
+        });
+        row.Children.Add(new UiNode(keys.Node(idPrefix + "-clear"), UiNodeKind.Button)
+        {
+            Placement = new(46f, 22f, Right: 0f, Top: 1f), Style = keys.Small, Text = "Clear", Action = keys.Do, Argument = $"title-clear:{titleKey}",
+        });
+        into.Children.Add(row);
+    }
+
+    #endregion
+
+    #region Tab 2: Residents
+
+    static void BuildResidentsTab(UiNode parent, float w, float h, Keys keys, TownView town)
+    {
+        bool showSlaves = town.Slaves.Count > 0 || town.EnslavePrisoners;
+        if (!showSlaves && s_resSubTab == 3) s_resSubTab = 0;
+
+        // Top sub-tabs + People search/filter
+        float x = 0f;
+        const float barH = 26f;
+        (string Id, string Label, int Val, bool Show)[] subs =
+        [
+            ("res-sub-0", $"People ({town.People.Count})", 0, true),
+            ("res-sub-1", $"Homes ({town.Homes.Count})", 1, true),
+            ("res-sub-2", $"Animals ({town.Animals.Count}/{town.AnimalCap})", 2, true),
+            ("res-sub-3", $"Slaves ({town.Slaves.Count})", 3, showSlaves),
+        ];
+        foreach (var s in subs)
+        {
+            if (!s.Show) continue;
+            float sw = Math.Max(78f, s.Label.Length * 7.5f + 18f);
+            parent.Children.Add(new UiNode(keys.Node(s.Id), UiNodeKind.Button)
+            {
+                Placement = new(sw, barH, x, 0f), Style = s_resSubTab == s.Val ? keys.SmallChosen : keys.Small,
+                Text = s.Label, Action = keys.Do, Argument = $"res-sub:{s.Val}",
+            });
+            x += sw + 4f;
+        }
+
+        if (s_resSubTab == 0)
+        {
+            float right = 0f;
+            (string Id, string Label, int Val, float W)[] rfilt =
+            [
+                ("res-f-2", "Idle", 2, 44f),
+                ("res-f-1", "Working", 1, 64f),
+                ("res-f-0", "All", 0, 38f),
+            ];
+            foreach (var rf in rfilt)
+            {
+                parent.Children.Add(new UiNode(keys.Node(rf.Id), UiNodeKind.Button)
+                {
+                    Placement = new(rf.W, barH, Right: right, Top: 0f), Style = s_resFilter == rf.Val ? keys.SmallChosen : keys.Small,
+                    Text = rf.Label, Action = keys.Do, Argument = $"res-filter:{rf.Val}",
+                });
+                right += rf.W + 2f;
+            }
+            right += 6f;
+            if (s_resSearch.Length > 0)
+            {
+                parent.Children.Add(new UiNode(keys.Node("res-search-clr"), UiNodeKind.Button)
+                {
+                    Placement = new(21f, barH, Right: right, Top: 0f), Style = keys.Small, Text = "X", Action = keys.Do, Argument = "clear-search:res",
+                });
+                right += 24f;
+            }
+            parent.Children.Add(new UiNode(keys.Node("res-search"), UiNodeKind.TextBox)
+            {
+                Placement = new(156f, barH, Right: right, Top: 0f), Style = keys.Input, Text = s_resSearch,
+                Action = keys.TextAction, Argument = "search:res", MaxLength = 40,
+            });
+            parent.Children.Add(new UiNode(keys.Node("res-search-lbl"), UiNodeKind.Label)
+            {
+                Placement = new(58f, barH, Right: right + 160f, Top: 0f), Style = keys.Note, Text = "Search:",
+            });
+        }
+
+        const float cardY = barH + 8f;
+        float cardH = Math.Max(100f, h - cardY);
+        var card = new UiNode(keys.Node("res-card")) { Placement = new(w, cardH, 0f, cardY), Style = keys.Card };
+        var rhead = new UiNode(keys.Node("res-col-head")) { Placement = new(w - 6f, 22f, 3f, 3f), Style = keys.HeaderBar, Pickable = false };
+        if (s_resSubTab == 0)
+        {
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-1"), UiNodeKind.Label) { Placement = new(new UiLength(0f, 0.30f), 20f, 8f, 1f), Style = keys.CardTitle, Text = "NAME" });
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-2"), UiNodeKind.Label) { Placement = new(new UiLength(-166f, 0.70f), 20f, new UiLength(8f, 0.30f), 1f), Style = keys.CardTitle, Text = "ASSIGNED POST" });
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-3"), UiNodeKind.Label) { Placement = new(120f, 20f, Right: 8f, Top: 1f), Style = keys.RightText, Text = $"{HexDim}STATUS" });
+        }
+        else if (s_resSubTab == 1)
+        {
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-1"), UiNodeKind.Label) { Placement = new(new UiLength(-220f, 1f), 20f, 8f, 1f), Style = keys.CardTitle, Text = "BUILDING" });
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-2"), UiNodeKind.Label) { Placement = new(210f, 20f, Right: 8f, Top: 1f), Style = keys.RightText, Text = $"{HexDim}BEDS OCCUPIED" });
+        }
+        else if (s_resSubTab == 2)
+        {
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-1"), UiNodeKind.Label) { Placement = new(new UiLength(0f, 0.44f), 20f, 8f, 1f), Style = keys.CardTitle, Text = "ANIMAL" });
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-2"), UiNodeKind.Label) { Placement = new(new UiLength(-104f, 0.56f), 20f, new UiLength(8f, 0.44f), 1f), Style = keys.CardTitle, Text = "ROLE" });
+        }
+        else
+        {
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-1"), UiNodeKind.Label) { Placement = new(new UiLength(-84f, 1f), 20f, 8f, 1f), Style = keys.CardTitle, Text = "NAME & STATUS" });
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-2"), UiNodeKind.Label) { Placement = new(76f, 20f, Right: 8f, Top: 1f), Style = keys.RightText, Text = $"{HexDim}ACTION" });
+        }
+        card.Children.Add(rhead);
+
+        var scroll = new UiNode(keys.Node("res-scroll"), UiNodeKind.ScrollView)
+        {
+            Placement = new(w - 6f, cardH - 30f, 3f, 27f), Flow = UiFlow.Column, Gap = 1f, ScrollBar = true, ScrollStep = 28f,
+        };
+
+        if (s_resSubTab == 0)
+        {
+            string q = s_resSearch.Trim();
+            int shown = 0;
+            for (int i = 0; i < town.People.Count; i++)
+            {
+                var p = town.People[i];
+                bool working = p.Post.Length > 0;
+                if (s_resFilter == 1 && !working) continue;
+                if (s_resFilter == 2 && working) continue;
+                if (q.Length > 0 && !p.Name.Contains(q, StringComparison.OrdinalIgnoreCase) && !p.Post.Contains(q, StringComparison.OrdinalIgnoreCase)) continue;
+
+                var row = new UiNode(keys.Node($"res-person-row-{i}"))
+                {
+                    Placement = new(UiLength.Fill, 26f), Style = shown % 2 == 0 ? keys.RowEven : keys.RowOdd,
+                };
+                row.Children.Add(new UiNode(keys.Node($"res-person-{i}"), UiNodeKind.Label)
+                {
+                    Placement = new(new UiLength(0f, 0.30f), 24f, 8f, 1f), Style = keys.Text, Text = $"{HexBright}{Esc(p.Name)}",
+                });
+                row.Children.Add(new UiNode(keys.Node($"res-post-{i}"), UiNodeKind.Label)
+                {
+                    Placement = new(new UiLength(-166f, 0.70f), 24f, new UiLength(8f, 0.30f), 1f), Style = keys.Text,
+                    Text = working ? $"{HexInk}{Esc(p.Post)}" : $"{HexDim}No post",
+                });
+                row.Children.Add(new UiNode(keys.Node($"res-state-{i}"), UiNodeKind.Label)
+                {
+                    Placement = new(68f, 24f, Right: p.FromPlayer ? 92f : 8f, Top: 1f), Style = keys.RightText,
+                    Text = working ? $"{HexGood}Working" : $"{HexGold}Idle",
+                });
+                if (p.FromPlayer)
+                {
+                    row.Children.Add(new UiNode(keys.Node($"res-reclaim-{i}"), UiNodeKind.Button)
+                    {
+                        Placement = new(82f, 20f, Right: 4f, Top: 3f), Style = keys.Small, Text = "Rejoin squad", Action = keys.Do, Argument = $"reclaim:{i}",
+                    });
+                }
+                scroll.Children.Add(row);
+                shown++;
+            }
+            if (shown == 0)
+            {
+                scroll.Children.Add(new UiNode(keys.Node("res-people-empty"), UiNodeKind.Label)
+                {
+                    Placement = new(UiLength.Fill, 26f), Style = keys.Note,
+                    Text = town.People.Count == 0 ? "  No residents yet." : "  No residents match the current filter.",
+                });
+            }
+        }
+        else if (s_resSubTab == 1)
+        {
+            if (town.Homes.Count == 0)
+            {
+                scroll.Children.Add(new UiNode(keys.Node("res-nohome"), UiNodeKind.Label)
+                {
+                    Placement = new(UiLength.Fill, 26f), Style = keys.Note, Text = "  No homes yet: select a building with beds and let residents live there.",
+                });
+            }
+            else
+            {
+                for (int i = 0; i < town.Homes.Count; i++)
+                {
+                    var hm = town.Homes[i];
+                    int free = Math.Max(0, hm.Beds - hm.Residents);
+                    var row = new UiNode(keys.Node($"res-home-{i}"))
+                    {
+                        Placement = new(UiLength.Fill, 26f), Style = i % 2 == 0 ? keys.RowEven : keys.RowOdd,
+                    };
+                    row.Children.Add(new UiNode(keys.Node($"res-home-n-{i}"), UiNodeKind.Label)
+                    {
+                        Placement = new(new UiLength(-220f, 1f), 24f, 8f, 1f), Style = keys.Text, Text = $"{HexBright}{Esc(hm.Name)}",
+                    });
+                    row.Children.Add(new UiNode(keys.Node($"res-home-b-{i}"), UiNodeKind.Label)
+                    {
+                        Placement = new(210f, 24f, Right: 8f, Top: 1f), Style = keys.RightText,
+                        Text = $"{hm.Residents} / {hm.Beds} beds ({(free > 0 ? HexGood : HexDim)}{free} free{HexInk})",
+                    });
+                    scroll.Children.Add(row);
+                }
+            }
+        }
+        else if (s_resSubTab == 2)
+        {
+            if (town.Animals.Count == 0)
+            {
+                scroll.Children.Add(new UiNode(keys.Node("res-noanimal"), UiNodeKind.Label)
+                {
+                    Placement = new(UiLength.Fill, 26f), Style = keys.Note, Text = "  No town animals yet. Right-click your animal in town and choose Settle in town.",
+                });
+            }
+            else
+            {
+                for (int i = 0; i < town.Animals.Count; i++)
+                {
+                    var a = town.Animals[i];
+                    string tags = a.Robot ? " [machine]" : a.HasBackpack ? " [backpack]" : "";
+                    var row = new UiNode(keys.Node($"res-animal-row-{i}"))
+                    {
+                        Placement = new(UiLength.Fill, 26f), Style = i % 2 == 0 ? keys.RowEven : keys.RowOdd,
+                    };
+                    row.Children.Add(new UiNode(keys.Node($"res-animal-{i}"), UiNodeKind.Label)
+                    {
+                        Placement = new(new UiLength(0f, 0.44f), 24f, 8f, 1f), Style = keys.Text,
+                        Text = $"{HexBright}{Esc(a.Name)} {HexDim}({Esc(a.Race)}{tags})",
+                    });
+                    row.Children.Add(new UiNode(keys.Node($"res-animal-role-{i}"), UiNodeKind.Label)
+                    {
+                        Placement = new(new UiLength(-104f, 0.56f), 24f, new UiLength(8f, 0.44f), 1f), Style = keys.Text, Text = Esc(a.Role),
+                    });
+                    if (a.FromPlayer)
+                    {
+                        row.Children.Add(new UiNode(keys.Node($"res-reclaim-animal-{i}"), UiNodeKind.Button)
+                        {
+                            Placement = new(86f, 20f, Right: 4f, Top: 3f), Style = keys.Small, Text = "Rejoin squad", Action = keys.Do, Argument = $"reclaim-animal:{i}",
+                        });
+                    }
+                    scroll.Children.Add(row);
+                }
+            }
+        }
+        else
+        {
+            if (town.Slaves.Count == 0)
+            {
+                scroll.Children.Add(new UiNode(keys.Node("res-noslaves"), UiNodeKind.Label)
+                {
+                    Placement = new(UiLength.Fill, 26f), Style = keys.Note, Text = "  No enslaved workers in town.",
+                });
+            }
+            else
+            {
+                for (int i = 0; i < town.Slaves.Count; i++)
+                {
+                    var s = town.Slaves[i];
+                    var row = new UiNode(keys.Node($"res-slave-row-{i}"))
+                    {
+                        Placement = new(UiLength.Fill, 26f), Style = i % 2 == 0 ? keys.RowEven : keys.RowOdd,
+                    };
+                    row.Children.Add(new UiNode(keys.Node($"res-slave-{i}"), UiNodeKind.Label)
+                    {
+                        Placement = new(new UiLength(-84f, 1f), 24f, 8f, 1f), Style = keys.Text,
+                        Text = $"{HexBright}{Esc(s.Name)} {HexDim}· {HexInk}{Esc(s.Status)}",
+                    });
+                    row.Children.Add(new UiNode(keys.Node($"res-free-slave-{i}"), UiNodeKind.Button)
+                    {
+                        Placement = new(68f, 20f, Right: 4f, Top: 3f), Style = keys.Small, Text = "Free", Action = keys.Do, Argument = $"free-slave:{i}",
+                    });
+                    scroll.Children.Add(row);
+                }
+            }
+        }
+
+        card.Children.Add(scroll);
+        parent.Children.Add(card);
+    }
+
+    #endregion
+
+    #region Tab 3: Settlers (includes Allowed Races)
+
+    static void BuildSettlersTab(UiNode parent, float w, float h, Keys keys, TownView town)
+    {
+        const float gap = 10f;
+        float leftW = MathF.Floor((w - gap) * 0.52f);
+        float rightW = w - gap - leftW;
+
+        // Left card: single-line settler rules and steward
+        var left = MakeCard(keys, "set-left", "SETTLER RULES AND STEWARD", "", 0f, 0f, leftW, h);
+        var lscroll = new UiNode(keys.Node("set-left-scroll"), UiNodeKind.ScrollView)
+        {
+            Placement = new(leftW - 10f, h - 34f, 5f, 28f), Flow = UiFlow.Column, Gap = 4f, Padding = 3f, ScrollBar = true, ScrollStep = 26f,
+        };
+
+        // Settlers Open/Closed
+        var rOpen = MakeSettingRow(keys, "set-r-open", 0, "Settlers");
+        rOpen.Children.Add(new UiNode(keys.Node("set-open"), UiNodeKind.Button)
+        {
+            Placement = new(78f, 22f, Right: 4f, Top: 3f), Style = town.Open ? keys.SmallChosen : keys.Small,
+            Text = town.Open ? "Open" : "Closed", Action = keys.Do, Argument = "open",
+        });
+        lscroll.Children.Add(rOpen);
+
+        lscroll.Children.Add(new UiNode(keys.Node("set-next"), UiNodeKind.Label)
+        {
+            Placement = new(UiLength.Fill, 20f), Style = keys.Note, Text = $"  {Esc(town.NextGroup)}",
+        });
+
+        // Resident cap
+        var rCap = MakeSettingRow(keys, "set-r-cap", 1, "Resident cap");
+        rCap.Children.Add(new UiNode(keys.Node("set-cap-down"), UiNodeKind.Button)
+        {
+            Placement = new(32f, 22f, Right: 96f, Top: 3f), Style = keys.Small, Text = "-5", Action = keys.Do, Argument = "cap:-5",
+        });
+        rCap.Children.Add(new UiNode(keys.Node("set-cap"), UiNodeKind.Label)
+        {
+            Placement = new(56f, 22f, Right: 38f, Top: 3f), Style = keys.CenterText, Text = $"{town.Residents} / {town.Cap}",
+        });
+        rCap.Children.Add(new UiNode(keys.Node("set-cap-up"), UiNodeKind.Button)
+        {
+            Placement = new(32f, 22f, Right: 4f, Top: 3f), Style = keys.Small, Text = "+5", Action = keys.Do, Argument = "cap:5",
+        });
+        lscroll.Children.Add(rCap);
+
+        // Animal cap
+        var rACap = MakeSettingRow(keys, "set-r-acap", 2, "Animal cap");
+        rACap.Children.Add(new UiNode(keys.Node("set-acap-down"), UiNodeKind.Button)
+        {
+            Placement = new(32f, 22f, Right: 96f, Top: 3f), Style = keys.Small, Text = "-2", Action = keys.Do, Argument = "animal-cap:-2",
+        });
+        rACap.Children.Add(new UiNode(keys.Node("set-acap"), UiNodeKind.Label)
+        {
+            Placement = new(56f, 22f, Right: 38f, Top: 3f), Style = keys.CenterText, Text = $"{town.Animals.Count} / {town.AnimalCap}",
+        });
+        rACap.Children.Add(new UiNode(keys.Node("set-acap-up"), UiNodeKind.Button)
+        {
+            Placement = new(32f, 22f, Right: 4f, Top: 3f), Style = keys.Small, Text = "+2", Action = keys.Do, Argument = "animal-cap:2",
+        });
+        lscroll.Children.Add(rACap);
+
+        // Arrival pace
+        var rPace = MakeSettingRow(keys, "set-r-pace", 3, "Arrival pace");
+        rPace.Children.Add(new UiNode(keys.Node("set-pace"), UiNodeKind.Button)
+        {
+            Placement = new(96f, 22f, Right: 4f, Top: 3f), Style = keys.Small, Text = town.Pace.ToString(), Action = keys.Do, Argument = "pace",
+        });
+        lscroll.Children.Add(rPace);
+
+        // Weather & harmed settlers
+        string weatherLabel = town.Harms.Length > 0 ? $"Weather ({town.Harms})" : $"Weather ({town.Region}: none)";
+        var rWeather = MakeSettingRow(keys, "set-r-weather", 4, weatherLabel);
+        rWeather.Children.Add(new UiNode(keys.Node("set-harmed"), UiNodeKind.Button)
+        {
+            Placement = new(132f, 22f, Right: 4f, Top: 3f), Style = town.AllowHarmed ? keys.SmallChosen : keys.Small,
+            Text = town.AllowHarmed ? "Allow harmed: Yes" : "Allow harmed: No", Action = keys.Do, Argument = "harmed",
+        });
+        lscroll.Children.Add(rWeather);
+
+        // Town pull
+        var rPull = MakeSettingRow(keys, "set-r-pull", 5, "Town pull");
+        rPull.Children.Add(new UiNode(keys.Node("set-pull"), UiNodeKind.Label)
+        {
+            Placement = new(90f, 22f, Right: 8f, Top: 3f), Style = keys.RightText, Text = $"{HexGold}{town.Pull} / 100",
+        });
+        lscroll.Children.Add(rPull);
+        if (town.PullReasons.Count > 0)
+        {
+            int maxPullChars = Math.Max(28, (int)((leftW - 36f) / 6.8f));
+            int pi = 0;
+            foreach (string chunk in WrapText(string.Join(", ", town.PullReasons), maxPullChars))
+            {
+                lscroll.Children.Add(new UiNode(keys.Node($"set-pull-why-{pi++}"), UiNodeKind.Label)
+                {
+                    Placement = new(UiLength.Fill, 17f), Style = keys.Note, Text = $"  {Esc(chunk)}",
+                });
+            }
+        }
+
+        // Steward
+        var rStew = MakeSettingRow(keys, "set-r-steward", 6, $"Steward: {town.Steward}");
+        if (!town.StewardId.IsNone)
+        {
+            rStew.Children.Add(new UiNode(keys.Node("set-steward-clear"), UiNodeKind.Button)
+            {
+                Placement = new(74f, 22f, Right: 4f, Top: 3f), Style = keys.Small, Text = "Remove", Action = keys.Do, Argument = "steward-clear",
+            });
+        }
+        lscroll.Children.Add(rStew);
+        lscroll.Children.Add(new UiNode(keys.Node("set-steward-note"), UiNodeKind.Label)
+        {
+            Placement = new(UiLength.Fill, 20f), Style = keys.Note, Text = $"  {Esc(town.StewardNote)}",
+        });
+
+        string stewardSample = town.Steward is "none" or "away" ? "Bob"
+            : town.Steward.IndexOf(" (", StringComparison.Ordinal) is int paren and > 0 ? town.Steward[..paren] : town.Steward;
+        AddCompactTitleEditor(lscroll, keys, "set-steward-title", FiefdomSystem.StewardTitleKey, stewardSample, "Steward title");
+
+        left.Children.Add(lscroll);
+        parent.Children.Add(left);
+
+        // Right card: Allowed Races (scrollable, grouped by race group)
+        int keptCount = town.Races.Count(r => r.Blocked);
+        string raceSummary = town.Races.Count == 0 ? "None in region" : $"{town.Races.Count - keptCount} welcome, {keptCount} out";
+        var right = MakeCard(keys, "set-right", "ALLOWED RACES (SETTLERS)", raceSummary, leftW + gap, 0f, rightW, h);
+        var rscroll = new UiNode(keys.Node("race-scroll"), UiNodeKind.ScrollView)
+        {
+            Placement = new(rightW - 10f, h - 34f, 5f, 28f), Flow = UiFlow.Column, Gap = 4f, Padding = 2f, ScrollBar = true, ScrollStep = 28f,
+        };
+
+        if (town.Races.Count == 0)
+        {
+            rscroll.Children.Add(new UiNode(keys.Node("race-none"), UiNodeKind.Label)
+            {
+                Placement = new(UiLength.Fill, 24f), Style = keys.Note, Text = "  No settler groups come from this region.",
+            });
+        }
+        else
+        {
+            int n = 0;
+            foreach (var group in town.Races.GroupBy(r => r.Group))
+            {
+                var races = group.ToList();
+                int kept = races.Count(r => r.Blocked);
+                string state = kept == 0 ? "All welcome" : kept == races.Count ? "All kept out" : $"{kept}/{races.Count} out";
+                var gh = new UiNode(keys.Node($"race-gh-{n}")) { Placement = new(UiLength.Fill, 24f), Style = keys.GroupHead };
+                gh.Children.Add(new UiNode(keys.Node($"race-gh-lbl-{n}"), UiNodeKind.Label)
+                {
+                    Placement = new(new UiLength(-112f, 1f), 22f, 6f, 1f), Style = keys.CardTitle, Text = group.Key.ToUpperInvariant(),
+                });
+                gh.Children.Add(new UiNode(keys.Node($"race-group-{n++}"), UiNodeKind.Button)
+                {
+                    Placement = new(102f, 20f, Right: 4f, Top: 2f), Style = kept == 0 ? keys.SmallChosen : keys.Small,
+                    Text = state, Action = keys.Do, Argument = $"group:{group.Key}",
+                });
+                rscroll.Children.Add(gh);
+
+                for (int i = 0; i < races.Count; i += 2)
+                {
+                    var pair = races.Skip(i).Take(2)
+                        .Select(r => ($"race-{n++}", r.Blocked ? $"{r.Name}: out" : r.Name, $"race:{r.Id}", !r.Blocked))
+                        .ToArray();
+                    rscroll.Children.Add(MakeButtonRow(keys, $"race-row-{n}", 24f, pair));
+                }
+            }
+        }
+
+        right.Children.Add(rscroll);
+        parent.Children.Add(right);
+    }
+
+    #endregion
+
+    #region Tab 4: Policies
+
+    static void BuildPoliciesTab(UiNode parent, float w, float h, Keys keys, TownView town)
+    {
+        // Compact top card: Enslavement toggle + Slave uniform
+        const float topH = 66f;
+        var top = new UiNode(keys.Node("pol-top")) { Placement = new(w, topH, 0f, 0f), Style = keys.Card };
+        var r1 = new UiNode(keys.Node("pol-r1")) { Placement = new(w - 12f, 26f, 6f, 6f), Style = keys.RowEven };
+        r1.Children.Add(new UiNode(keys.Node("pol-ens-lbl"), UiNodeKind.Label)
+        {
+            Placement = new(new UiLength(-78f, 1f), 24f, 8f, 1f), Style = keys.Text,
+            Text = $"{HexBright}Enslave caged prisoners  {HexDim}· Jailors shackle prisoners to work open machines by day",
+        });
+        r1.Children.Add(new UiNode(keys.Node("policy-enslave"), UiNodeKind.Button)
+        {
+            Placement = new(66f, 22f, Right: 4f, Top: 2f), Style = town.EnslavePrisoners ? keys.SmallChosen : keys.Small,
+            Text = town.EnslavePrisoners ? "On" : "Off", Action = keys.Do, Argument = "enslave",
+        });
+        top.Children.Add(r1);
+
+        var r2 = new UiNode(keys.Node("pol-r2")) { Placement = new(w - 12f, 26f, 6f, 34f), Style = keys.RowOdd };
+        bool hasSlaveUni = town.SlaveUniform.Length > 0;
+        r2.Children.Add(new UiNode(keys.Node("policy-slave-uniform"), UiNodeKind.Label)
+        {
+            Placement = new(new UiLength(hasSlaveUni ? -210f : -160f, 1f), 24f, 8f, 1f), Style = keys.Text,
+            Text = hasSlaveUni ? $"{HexBright}Slave uniform: {HexInk}{Esc(town.SlaveUniform)}" : $"{HexBright}Slave uniform: {HexDim}none (stripped to shackles)",
+        });
+        r2.Children.Add(new UiNode(keys.Node("policy-slave-uniform-set"), UiNodeKind.Button)
+        {
+            Placement = new(146f, 22f, Right: hasSlaveUni ? 58f : 4f, Top: 2f), Style = keys.Small,
+            Text = hasSlaveUni ? "Update from selected" : "Use selected outfit", Action = keys.Do, Argument = $"set-uniform:{FiefdomSystem.SlaveUniformKey}",
+        });
+        if (hasSlaveUni)
+        {
+            r2.Children.Add(new UiNode(keys.Node("policy-slave-uniform-clear"), UiNodeKind.Button)
+            {
+                Placement = new(50f, 22f, Right: 4f, Top: 2f), Style = keys.Small,
+                Text = "Clear", Action = keys.Do, Argument = $"clear-uniform:{FiefdomSystem.SlaveUniformKey}",
+            });
+        }
+        top.Children.Add(r2);
+        parent.Children.Add(top);
+
+        // Search toolbar
+        const float barY = topH + 8f, barH = 26f;
+        float sx = 0f;
+        parent.Children.Add(new UiNode(keys.Node("policy-search-lbl"), UiNodeKind.Label)
+        {
+            Placement = new(58f, barH, sx, barY), Style = keys.Note, Text = "Search:",
+        });
+        sx += 60f;
+        parent.Children.Add(new UiNode(keys.Node("policy-search"), UiNodeKind.TextBox)
+        {
+            Placement = new(196f, barH, sx, barY), Style = keys.Input, Text = s_policySearch,
+            Action = keys.TextAction, Argument = "search:policy", MaxLength = 40,
+        });
+        sx += 200f;
+        if (s_policySearch.Length > 0)
+        {
+            parent.Children.Add(new UiNode(keys.Node("policy-search-clr"), UiNodeKind.Button)
+            {
+                Placement = new(22f, barH, sx, barY), Style = keys.Small, Text = "X", Action = keys.Do, Argument = "clear-search:policy",
+            });
+            sx += 26f;
+        }
+        parent.Children.Add(new UiNode(keys.Node("policy-how"), UiNodeKind.Label)
+        {
+            Placement = new(w - sx - 4f, barH, sx + 6f, barY), Style = keys.Note,
+            Text = "Guards attack marked races on sight inside town (costs faction relations).",
+        });
+
+        // Scrollable race list
+        const float listY = barY + barH + 8f;
+        float listH = Math.Max(80f, h - listY);
+        var card = new UiNode(keys.Node("pol-card")) { Placement = new(w, listH, 0f, listY), Style = keys.Card };
+        var phead = new UiNode(keys.Node("pol-col-head")) { Placement = new(w - 6f, 22f, 3f, 3f), Style = keys.HeaderBar, Pickable = false };
+        phead.Children.Add(new UiNode(keys.Node("pol-ch-1"), UiNodeKind.Label)
+        {
+            Placement = new(new UiLength(-136f, 1f), 20f, 8f, 1f), Style = keys.CardTitle, Text = "RACE & LAST SEEN",
+        });
+        phead.Children.Add(new UiNode(keys.Node("pol-ch-2"), UiNodeKind.Label)
+        {
+            Placement = new(126f, 20f, Right: 8f, Top: 1f), Style = keys.RightText, Text = $"{HexDim}GUARD RESPONSE",
+        });
+        card.Children.Add(phead);
+
+        var scroll = new UiNode(keys.Node("policy-scroll"), UiNodeKind.ScrollView)
+        {
+            Placement = new(w - 6f, listH - 30f, 3f, 27f), Flow = UiFlow.Column, Gap = 1f, ScrollBar = true, ScrollStep = 28f,
+        };
+
+        string q = s_policySearch.Trim();
+        int shown = 0;
+        for (int i = 0; i < town.Policies.Count; i++)
+        {
+            var p = town.Policies[i];
+            if (q.Length > 0 && !p.Name.Contains(q, StringComparison.OrdinalIgnoreCase)) continue;
+            var row = new UiNode(keys.Node($"policy-row-{i}"))
+            {
+                Placement = new(UiLength.Fill, 26f), Style = shown % 2 == 0 ? keys.RowEven : keys.RowOdd,
+            };
+            row.Children.Add(new UiNode(keys.Node($"policy-name-{i}"), UiNodeKind.Label)
+            {
+                Placement = new(new UiLength(-136f, 1f), 24f, 8f, 1f), Style = keys.Text,
+                Text = $"{HexBright}{Esc(p.Name)} {HexDim}· {Esc(p.Seen)}",
+            });
+            row.Children.Add(new UiNode(keys.Node($"policy-attack-{i}"), UiNodeKind.Button)
+            {
+                Placement = new(122f, 22f, Right: 4f, Top: 2f), Style = p.Attack ? keys.SmallChosen : keys.Small,
+                Text = p.Attack ? "Attack on sight" : "Leave be", Action = keys.Do, Argument = $"attack:{i}",
+            });
+            scroll.Children.Add(row);
+            shown++;
+        }
+        if (shown == 0)
+        {
+            scroll.Children.Add(new UiNode(keys.Node("policy-none"), UiNodeKind.Label)
+            {
+                Placement = new(UiLength.Fill, 26f), Style = keys.Note,
+                Text = town.Policies.Count == 0 ? "  Nobody outside your faction has come near the town lately." : "  No races match your search.",
+            });
+        }
+
+        card.Children.Add(scroll);
+        parent.Children.Add(card);
+    }
+
+    #endregion
+
+    #region Shared UI helpers
+
+    static UiNode MakeCard(Keys keys, string id, string title, string rightNote, float x, float y, float w, float h)
+    {
+        var card = new UiNode(keys.Node(id)) { Placement = new(w, h, x, y), Style = keys.Card };
+        card.Children.Add(new UiNode(keys.Node(id + "-t"), UiNodeKind.Label)
+        {
+            Placement = new(w - 196f, 22f, 8f, 4f), Style = keys.CardTitle, Text = title,
+        });
+        if (rightNote.Length > 0)
+        {
+            card.Children.Add(new UiNode(keys.Node(id + "-r"), UiNodeKind.Label)
+            {
+                Placement = new(185f, 22f, Right: 8f, Top: 4f), Style = keys.RightText, Text = rightNote,
+            });
+        }
+        return card;
+    }
+
+    static float AddKvRow(UiNode card, Keys keys, string id, float y, int rowIdx, string keyText, string valueText)
+    {
+        var row = new UiNode(keys.Node(id))
+        {
+            Placement = new(new UiLength(-12f, 1f), 24f, 6f, y), Style = rowIdx % 2 == 0 ? keys.RowEven : keys.RowOdd,
+        };
+        row.Children.Add(new UiNode(keys.Node(id + "-k"), UiNodeKind.Label)
+        {
+            Placement = new(new UiLength(0f, 0.56f), 22f, 6f, 1f), Style = keys.Text, Text = keyText,
+        });
+        row.Children.Add(new UiNode(keys.Node(id + "-v"), UiNodeKind.Label)
+        {
+            Placement = new(new UiLength(-12f, 0.44f), 22f, Right: 6f, Top: 1f), Style = keys.RightText, Text = valueText,
+        });
+        card.Children.Add(row);
+        return y + 25f;
+    }
+
+    static UiNode MakeSettingRow(Keys keys, string id, int rowIdx, string label)
+    {
+        var row = new UiNode(keys.Node(id))
+        {
+            Placement = new(UiLength.Fill, 28f), Style = rowIdx % 2 == 0 ? keys.RowEven : keys.RowOdd,
+        };
+        row.Children.Add(new UiNode(keys.Node(id + "-lbl"), UiNodeKind.Label)
+        {
+            Placement = new(new UiLength(-148f, 1f), 24f, 8f, 2f), Style = keys.Text, Text = Esc(label),
+        });
+        return row;
+    }
+
+    static UiNode MakeButtonRow(Keys keys, string id, float height, params (string Id, string Caption, string Arg, bool Lit)[] buttons)
+    {
+        var row = new UiNode(keys.Node(id)) { Placement = new(UiLength.Fill, height), Pickable = false };
+        if (buttons.Length == 0) return row;
+        float share = 1f / buttons.Length;
+        for (int i = 0; i < buttons.Length; i++)
+        {
+            var (bid, cap, arg, lit) = buttons[i];
+            row.Children.Add(new UiNode(keys.Node(bid), UiNodeKind.Button)
+            {
+                Placement = new(new UiLength(i == buttons.Length - 1 ? 0f : -4f, share), height, new UiLength(0f, i * share), 0f),
+                Style = lit ? keys.SmallChosen : keys.Small,
+                Text = cap,
+                Action = keys.Do,
+                Argument = arg,
+            });
+        }
+        return row;
     }
 
     /// <summary>
-    /// The name of the hours a line keeps.
+    /// Compact shift label for single-line work rows.
     /// </summary>
-    static string HoursName(Hours hours) => hours switch
+    static string HoursShort(Hours hours) => hours switch
     {
         Hours.Day => "Day only",
         Hours.Night => "Night only",
         Hours.TwoShifts => "Two shifts",
-        _ => "Day and night",
+        _ => "All day",
     };
-
-    /// <summary>
-    /// The goods kinds a counter sells, one small switch each (lit: sold), in two rows.
-    /// </summary>
-    static void SellsRows(Sheet sheet, Goods sells)
-    {
-        Goods[] kinds = [Goods.Food, Goods.Medicine, Goods.Drugs, Goods.Weapons, Goods.Armour, Goods.Bags, Goods.Robotics, Goods.Other];
-        var buttons = kinds.Select(k => ($"people-sells-{(int)k}", GoodsName(k), $"sells:{(int)k}", (sells & k) != 0, true)).ToArray();
-        sheet.Buttons(buttons[..4]);
-        sheet.Buttons(buttons[4..]);
-    }
 
     /// <summary>
     /// A goods kind's name.
     /// </summary>
     static string GoodsName(Goods kind) => kind switch
     {
-        Goods.Medicine => "medicine",
-        Goods.Drugs => "drugs",
-        Goods.Weapons => "weapons",
-        Goods.Armour => "armor",
-        Goods.Bags => "bags",
-        Goods.Robotics => "robotics",
-        Goods.Other => "other goods",
-        _ => "food",
+        Goods.Medicine => "Medicine",
+        Goods.Drugs => "Drugs",
+        Goods.Weapons => "Weapons",
+        Goods.Armour => "Armor",
+        Goods.Bags => "Bags",
+        Goods.Robotics => "Robotics",
+        Goods.Other => "Other",
+        _ => "Food",
     };
 
     #endregion
@@ -1231,10 +2289,10 @@ sealed class FiefdomUi : IUiExtension
 
     #endregion
 
-    #region Layout
+    #region Popup layout (Confirm, HireTalk, Notice)
 
     /// <summary>
-    /// A panel laid out top to bottom: a title, lines of text and rows of buttons sharing the width.
+    /// A simple top-to-bottom popup sheet used for small modal dialogs (Evict confirmation, Hiring dialogue, Settler notice).
     /// </summary>
     sealed class Sheet(Keys keys, float width)
     {
@@ -1242,24 +2300,14 @@ sealed class FiefdomUi : IUiExtension
         readonly List<UiNode> _nodes = [];
         float _y = Pad / 2;
 
-        /// <summary>
-        /// The panel's width.
-        /// </summary>
         public float Width => width;
 
-        /// <summary>
-        /// The title line.
-        /// </summary>
         public void Title(string id, string text)
         {
             _nodes.Add(new UiNode(keys.Node(id), UiNodeKind.Label) { Placement = new(width - Pad * 2, TitleH, Pad, _y), Style = keys.Title, Text = text });
             _y += TitleH;
         }
 
-        /// <summary>
-        /// A line of text (a dim note when <paramref name="note"/>), wrapped to fit the panel width so long strings never truncate with ellipses.
-        /// Preserves leading spaces on wrapped continuation lines.
-        /// </summary>
         public void Line(string id, string text, bool note = false)
         {
             int indent = 0;
@@ -1280,127 +2328,22 @@ sealed class FiefdomUi : IUiExtension
             }
         }
 
-        /// <summary>
-        /// A row of buttons of equal width: id, caption, the action's argument, and whether it is lit.
-        /// </summary>
-        public void Buttons(params (string Id, string Caption, string Argument, bool Lit)[] buttons) =>
-            Buttons([.. buttons.Select(b => (b.Id, b.Caption, b.Argument, b.Lit, false))]);
-
-        /// <summary>
-        /// A row of buttons of equal width, each in the small style when asked.
-        /// </summary>
-        public void Buttons(params (string Id, string Caption, string Argument, bool Lit, bool Small)[] buttons)
+        public void Buttons(params (string Id, string Caption, string Argument, bool Lit)[] buttons)
         {
             if (buttons.Length == 0) return;
             float bw = (width - Pad * (buttons.Length + 1)) / buttons.Length;
             for (int i = 0; i < buttons.Length; i++)
             {
-                var (id, caption, argument, lit, small) = buttons[i];
-                string style = small ? lit ? keys.SmallChosen : keys.Small : lit ? keys.Chosen : keys.Button;
+                var (id, caption, argument, lit) = buttons[i];
                 _nodes.Add(new UiNode(keys.Node(id), UiNodeKind.Button)
                 {
-                    Placement = new(bw, ButtonH, Pad + i * (bw + Pad), _y), Style = style, Text = caption,
+                    Placement = new(bw, ButtonH, Pad + i * (bw + Pad), _y), Style = lit ? keys.Chosen : keys.Button, Text = caption,
                     Action = keys.Do, Argument = argument,
                 });
             }
             _y += ButtonH + 4;
         }
 
-        /// <summary>
-        /// One row of text and buttons side by side, each as wide as its weight's share: id, text, the action's argument (null: text only), weight,
-        /// and whether a button is lit. Buttons are in the small style.
-        /// </summary>
-        public void Cells(params (string Id, string Text, string? Argument, float Weight, bool Lit)[] cells)
-        {
-            if (cells.Length == 0) return;
-            float room = width - Pad * 2 - 4 * (cells.Length - 1), total = cells.Sum(c => c.Weight), x = Pad;
-            foreach (var (id, text, argument, weight, lit) in cells)
-            {
-                float w = room * weight / total;
-                _nodes.Add(argument is null
-                    ? new UiNode(keys.Node(id), UiNodeKind.Label) { Placement = new(w, ButtonH, x, _y), Style = keys.Text, Text = text }
-                    : new UiNode(keys.Node(id), UiNodeKind.Button)
-                    {
-                        Placement = new(w, ButtonH, x, _y), Style = lit ? keys.SmallChosen : keys.Small, Text = text, Action = keys.Do, Argument = argument,
-                    });
-                x += w + 4;
-            }
-            _y += ButtonH + 4;
-        }
-
-        /// <summary>
-        /// Job title editor: top row shows the heading and a prominent gold live preview ("Shown as: Merchant Bob"); second row lays out
-        /// Prefix box, the character's name between them, Suffix box, and Clear button so it reads left-to-right.
-        /// </summary>
-        public void TitleEditor(string idPrefix, string titleKey, string sampleName, string heading = "Job title")
-        {
-            var cur = CurrentTitle(titleKey);
-            _y += 4;
-
-            // Row 1: heading on the left, prominent live preview on the right (gold when a title is set).
-            float fullW = width - Pad * 2 - 6;
-            float wHead = fullW * 0.36f, wPrev = fullW * 0.64f;
-            _nodes.Add(new UiNode(keys.Node(idPrefix + "-head"), UiNodeKind.Label)
-            {
-                Placement = new(wHead, LineH, Pad, _y), Style = keys.Text, Text = $"{heading} (all towns):",
-            });
-            string previewText = cur.IsEmpty
-                ? $"Shown as: {sampleName} (no title)"
-                : $"Shown as: {cur.Format(sampleName)}";
-            _nodes.Add(new UiNode(keys.Node(idPrefix + "-preview"), UiNodeKind.Label)
-            {
-                Placement = new(wPrev, LineH, Pad + wHead + 6, _y), Style = cur.IsEmpty ? keys.Text : keys.LitText, Text = previewText,
-            });
-            _y += LineH + 2;
-
-            // Row 2: Prefix [ box ]  <name>  Suffix [ box ]  [ Clear ]
-            float room = width - Pad * 2 - 4 * 5, x = Pad;
-            float wPreLbl = room * 0.10f, wPreBox = room * 0.27f, wName = room * 0.16f, wSufLbl = room * 0.10f, wSufBox = room * 0.25f, wClr = room * 0.12f;
-            string midName = sampleName.Length <= 13 ? sampleName : sampleName[..11] + "..";
-
-            _nodes.Add(new UiNode(keys.Node(idPrefix + "-lbl1"), UiNodeKind.Label)
-            {
-                Placement = new(wPreLbl, ButtonH, x, _y), Style = keys.Text, Text = "Prefix:",
-            });
-            x += wPreLbl + 4;
-            _nodes.Add(new UiNode(keys.Node(idPrefix + "-before"), UiNodeKind.TextBox)
-            {
-                Placement = new(wPreBox, ButtonH, x, _y), Style = keys.Input, Text = cur.Before, Action = keys.TextAction,
-                Argument = $"before:{titleKey}", MaxLength = 24,
-            });
-            x += wPreBox + 4;
-            _nodes.Add(new UiNode(keys.Node(idPrefix + "-mid"), UiNodeKind.Label)
-            {
-                Placement = new(wName, ButtonH, x, _y), Style = keys.CenterText, Text = midName,
-            });
-            x += wName + 4;
-            _nodes.Add(new UiNode(keys.Node(idPrefix + "-lbl2"), UiNodeKind.Label)
-            {
-                Placement = new(wSufLbl, ButtonH, x, _y), Style = keys.Text, Text = "Suffix:",
-            });
-            x += wSufLbl + 4;
-            _nodes.Add(new UiNode(keys.Node(idPrefix + "-after"), UiNodeKind.TextBox)
-            {
-                Placement = new(wSufBox, ButtonH, x, _y), Style = keys.Input, Text = cur.After, Action = keys.TextAction,
-                Argument = $"after:{titleKey}", MaxLength = 24,
-            });
-            x += wSufBox + 4;
-            _nodes.Add(new UiNode(keys.Node(idPrefix + "-clear"), UiNodeKind.Button)
-            {
-                Placement = new(wClr, ButtonH, x, _y), Style = keys.Small, Text = "Clear", Action = keys.Do,
-                Argument = $"title-clear:{titleKey}",
-            });
-            _y += ButtonH + 6;
-        }
-
-        /// <summary>
-        /// Empty space.
-        /// </summary>
-        public void Gap(float h) => _y += h;
-
-        /// <summary>
-        /// The panel at a point, alone.
-        /// </summary>
         public UiNode At(Vector2 at, string id)
         {
             var panel = new UiNode(keys.Node(id)) { Placement = new(width, _y + Pad / 2, at.X, at.Y), Style = keys.Panel };
@@ -1408,10 +2351,6 @@ sealed class FiefdomUi : IUiExtension
             return panel;
         }
 
-        /// <summary>
-        /// The panel in the middle of the screen over a clear backdrop whose click runs <paramref name="action"/> with
-        /// <paramref name="argument"/>.
-        /// </summary>
         public UiNode Centred(UiRect view, string id, string action, string argument)
         {
             float h = _y + Pad / 2;

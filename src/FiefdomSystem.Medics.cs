@@ -275,7 +275,7 @@ public sealed partial class FiefdomSystem
             if (resident.Town != key) continue;
             bool guard = IsGuard(id);
             if (!guard && _kitTrips.ContainsKey(id)) residentFetchingKit = true;
-            if (_treating.ContainsKey(id) || _kitTrips.ContainsKey(id)) continue;
+            if (_treating.ContainsKey(id) || _kitTrips.ContainsKey(id) || _corpseJobs.ContainsKey(id)) continue;
             if (guard && _pay.TryGetValue(id, out var pay) && pay.Unpaid > 0) continue;
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive
@@ -296,16 +296,38 @@ public sealed partial class FiefdomSystem
 
         var busy = new HashSet<ulong>(_treating.Values.Select(v => v.Patient));
         var patients = new List<(ulong Id, CharacterId C, Vector3 At, string Name)>();
+        var captivePatients = new List<(ulong Id, CharacterId C, Vector3 At, string Name)>();
         for (int s = 0; s < table.HighWater; s++)
         {
-            if (!table.Next[s].Alive || table.Cold(s) is not { IsPlayer: true, LastingId.IsNone: false } pc || pc.InCombat) continue;
-            ulong pid = pc.LastingId.Value;
-            if (busy.Contains(pid) || _treatRetry.ContainsKey(pid) || !InTown(table.Next[s].Position, town)) continue;
-            if (!FirstAidSystem.NeedsFirstAid(world, pc)) continue;
-            patients.Add((pid, table.IdOf(s), table.Next[s].Position, pc.Name));
+            if (!table.Next[s].Alive || table.Cold(s) is not { } pc || pc.InCombat) continue;
+            if (pc.IsPlayer)
+            {
+                if (pc.LastingId.IsNone) continue;
+                ulong pid = pc.LastingId.Value;
+                if (busy.Contains(pid) || _treatRetry.ContainsKey(pid) || !InTown(table.Next[s].Position, town)) continue;
+                if (!FirstAidSystem.NeedsFirstAid(world, pc)) continue;
+                patients.Add((pid, table.IdOf(s), table.Next[s].Position, pc.Name));
+            }
+            else if (pc.Medical is { Dead: false })
+            {
+                // Patch up living prisoners held in our town's cages and enslaved town workers so they do not bleed to death.
+                bool inTownCage = pc.IsImprisoned && pc.InWhat is { } cageId
+                    && world.Buildings.Find(cageId) is { Complete: true } cageSite
+                    && cageSite.Owner == world.Player.Faction && TownOf(world, cageSite) == town.Number;
+                bool townSlave = !inTownCage && pc.SlaveState == 1 && pc.SlaveOwner == world.Player.Faction
+                    && !pc.LastingId.IsNone && _slaves.TryGetValue(pc.LastingId.Value, out var sr) && sr.Town == key
+                    && InTown(table.Next[s].Position, town);
+                if (!inTownCage && !townSlave) continue;
+                if (!FirstAidSystem.NeedsFirstAid(world, pc)) continue;
+                ulong pid = world.LastingIds.GetOrGive(table.IdOf(s)).Value;
+                if (busy.Contains(pid) || _treatRetry.ContainsKey(pid)) continue;
+                captivePatients.Add((pid, table.IdOf(s), table.Next[s].Position, pc.Name));
+            }
         }
-        if (patients.Count == 0) return;
+        if (patients.Count == 0 && captivePatients.Count == 0) return;
         patients.Sort((a, b) => a.Id.CompareTo(b.Id));
+        captivePatients.Sort((a, b) => a.Id.CompareTo(b.Id));
+        patients.AddRange(captivePatients);
 
         bool untreated = false;
         foreach (var patient in patients)
