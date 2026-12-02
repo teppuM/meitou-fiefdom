@@ -46,16 +46,68 @@ public sealed partial class FiefdomSystem
 
     static long WalkTicks(float distance) => 1800 + (long)(distance * 4);
 
+    /// <summary>
+    /// How far past a town's radius a captive with no cage left is carried out: the corpse dump distance.
+    /// </summary>
+    const float CarryOutPast = 130f;
+
     sealed class CaptiveJob
     {
         public string Town = "";
         public CharacterId Target;
         public string TargetName = "";
         public string? CageId;
+        /// <summary>Set instead of <see cref="CageId"/> when no cage is left: carry the captive out of town to this point.</summary>
+        public Vector3? Dump;
         public bool PickedUp;
+        /// <summary>The put-in-cage order, or the walk to <see cref="Dump"/>, has been given.</summary>
         public bool CagingSent;
+        /// <summary>The guard reached <see cref="Dump"/> and was told to set the captive down.</summary>
+        public bool Dropping;
         public long WalkLimit;
     }
+
+    /// <summary>
+    /// Where a captive lying at <paramref name="from"/> inside <paramref name="town"/> is carried out to: straight out from the town's centre, past
+    /// its edge by <see cref="CarryOutPast"/>, and further out in steps of that while the point lies inside another of the player's towns, so two
+    /// towns never hand the same captive back and forth. Never past <see cref="CaptiveReach"/>, so the town can still fetch the captive for a cage
+    /// later. False when no such point is found.
+    /// </summary>
+    static bool DumpPointFor(PlayerTown town, Vector3 from, List<(PlayerTown Town, TownState State)> live, out Vector3 dump)
+    {
+        var centre = Centre(town);
+        var dir = new Vector2(from.X - centre.X, from.Z - centre.Y);
+        dir = dir.LengthSquared() < 1f ? new Vector2(1f, 0f) : Vector2.Normalize(dir);
+        for (float past = CarryOutPast; past <= CaptiveReach; past += CarryOutPast)
+        {
+            float dist = town.Radius + past;
+            dump = new Vector3(centre.X + dir.X * dist, from.Y, centre.Y + dir.Y * dist);
+            if (!InAnyTown(dump, live)) return true;
+        }
+        dump = default;
+        return false;
+    }
+
+    /// <summary>
+    /// Whether a point lies inside any of the player's live towns.
+    /// </summary>
+    static bool InAnyTown(Vector3 at, List<(PlayerTown Town, TownState State)> live)
+    {
+        foreach (var (town, _) in live)
+            if (InTown(at, town)) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// Captives whose carry out of town failed once (the walk ran out of time, or they were dropped on the way): they are not carried out again
+    /// while they stay down, so a blocked drop point cannot keep a guard walking the same captive back and forth. They still wait for a cage.
+    /// </summary>
+    readonly HashSet<CharacterId> _noCarryOut = [];
+
+    /// <summary>
+    /// Whether a captive may be carried out of town when no cage is left: never the player's own escaped slave, who would be set free by it.
+    /// </summary>
+    static bool MayCarryOut(CharacterCold captive, int playerFaction) => !(captive.SlaveState == 2 && captive.SlaveOwner == playerFaction);
 
     /// <summary>
     /// Active captive hauls, by guard lasting id (not saved: a guard still carrying a captive after a reload is adopted again).
@@ -115,7 +167,9 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// Every second: drives the guards' captive hauls. Every three seconds: notes who is fighting the player's people near each town, and once a
     /// town has been quiet for <see cref="FightOverTicks"/>, sends its free guards to carry living downed enemies (inside the town or up to
-    /// <see cref="CaptiveReach"/> outside it) into the town's free cages, nearest guard to each.
+    /// <see cref="CaptiveReach"/> outside it) into the town's free cages, nearest guard to each. Cages go to the player's escaped slaves first,
+    /// then to the captives nearest the town. Captives still lying inside the town once every cage is spoken for are carried out past its edge
+    /// instead (escaped slaves excepted); those outside it are left where they lie until a cage frees up.
     /// </summary>
     void StepCaptives(World world)
     {
@@ -123,6 +177,9 @@ public sealed partial class FiefdomSystem
 
         foreach (var (cid, until) in _captiveRetry.ToList())
             if (until <= world.Tick || !table.IsAlive(cid)) _captiveRetry.Remove(cid);
+        if (_noCarryOut.Count > 0)
+            _noCarryOut.RemoveWhere(cid => !table.TryResolveNext(cid, out int ns) || !table.Next[ns].Alive
+                || table.Cold(ns) is not { Medical: { Dead: false, Incapacitated: true } });
 
         foreach (var (guardId, job) in _captiveJobs.ToList())
             DriveCaptiveJob(world, guardId, job);
@@ -138,7 +195,8 @@ public sealed partial class FiefdomSystem
         foreach (var j in _captiveJobs.Values) if (j.CageId is not null) claimedCages.Add(j.CageId);
         foreach (var r in _jailorRounds.Values) if (r.CageId is not null) claimedCages.Add(r.CageId);
 
-        foreach (var (town, state) in LiveTowns(world))
+        var live = LiveTowns(world);
+        foreach (var (town, state) in live)
         {
             var centre = Centre(town);
             float r2 = town.Radius * town.Radius;
@@ -146,7 +204,7 @@ public sealed partial class FiefdomSystem
 
             // Who is fighting: the town's guards, anyone near fighting one of the player's people, any enemy still standing within reach.
             bool fighting = false;
-            var downed = new List<(CharacterId Id, Vector3 Pos, string Name, int Slot)>();
+            var downed = new List<(CharacterId Id, Vector3 Pos, string Name, bool Inside, bool MayCarryOut)>();
             for (int s = 0; s < table.HighWater; s++)
             {
                 if (!table.Next[s].Alive || table.Cold(s) is not { IsPlayer: false, IsImprisoned: false } cold || cold.Medical is { Dead: true }) continue;
@@ -174,7 +232,7 @@ public sealed partial class FiefdomSystem
                 if (!cold.CarriedBy.IsNone || cold.Race is not { Carriable: true } || SquadRegistry.IsAnimal(cold)) continue;
                 if (_captiveRetry.ContainsKey(id) || CaptiveClaimed(id) || IsClaimedByOtherJailor(id)) continue;
                 if (!CageableHostile(id, cold, state, playerFaction)) continue;
-                downed.Add((id, pos, cold.Name, s));
+                downed.Add((id, pos, cold.Name, d2 <= r2, MayCarryOut(cold, playerFaction) && !_noCarryOut.Contains(id)));
             }
 
             // Gather the town's free guards; a guard in a fight keeps the town fighting.
@@ -212,14 +270,20 @@ public sealed partial class FiefdomSystem
             }
 
             // A guard still carrying a living captive (after a reload, or a hand-off from a fight) carries on to a cage. Only Fiefdom's own hauls give
-            // a guard a living non-player to carry (guards take no player orders), so any such body is a captive; with no free cage it is put down
-            // to be fetched later.
+            // a guard a living non-player to carry (guards take no player orders), so any such body is a captive; with no free cage it is carried
+            // out of town when the guard is inside it, else put down to be fetched later.
             foreach (var (id, cold, slot) in carrying)
             {
                 if (!CarriesCaptive(table, cold) || !table.TryResolveNext(cold.Carrying, out int bs) || table.Cold(bs) is not { } body) continue;
                 if (cages.Count == 0)
                 {
-                    PutCaptiveDown(world, world.LastingIds.Find(new LastingId(id)), slot, cold.Carrying);
+                    var at = table.Next[slot].Position;
+                    if (InTown(at, town) && MayCarryOut(body, playerFaction) && !_noCarryOut.Contains(cold.Carrying) && DumpPointFor(town, at, live, out var dump))
+                        _captiveJobs[id] = new CaptiveJob
+                        {
+                            Town = state.Key, Target = cold.Carrying, TargetName = body.Name, Dump = dump, PickedUp = true, WalkLimit = world.Tick + WalkTicks(0),
+                        };
+                    else PutCaptiveDown(world, world.LastingIds.Find(new LastingId(id)), slot, cold.Carrying);
                     continue;
                 }
                 string cageId = cages[0];
@@ -231,28 +295,49 @@ public sealed partial class FiefdomSystem
                 };
             }
 
-            if (downed.Count == 0 || workers.Count == 0 || cages.Count == 0) continue;
+            if (downed.Count == 0 || workers.Count == 0) continue;
+            int downedCount = downed.Count, freeCages = cages.Count, freeGuards = workers.Count;
+            bool announced = false;
 
-            // Nearest captives to the town first, each to the nearest free guard.
-            downed.Sort((a, b) => Vector2.DistanceSquared(new(a.Pos.X, a.Pos.Z), centre).CompareTo(Vector2.DistanceSquared(new(b.Pos.X, b.Pos.Z), centre)));
+            // Escaped slaves first (carrying them out would free them), then the captives nearest the town, each to the nearest free guard. Once
+            // the cages run out, captives inside the town are carried out past its edge; those outside it wait for a cage.
+            downed.Sort((a, b) => a.MayCarryOut != b.MayCarryOut ? (a.MayCarryOut ? 1 : -1)
+                : Vector2.DistanceSquared(new(a.Pos.X, a.Pos.Z), centre).CompareTo(Vector2.DistanceSquared(new(b.Pos.X, b.Pos.Z), centre)));
             foreach (var captive in downed)
             {
-                if (workers.Count == 0 || cages.Count == 0) break;
+                if (workers.Count == 0) break;
+                string? cageId = null;
+                Vector3? dump = null;
+                if (cages.Count > 0)
+                {
+                    cageId = cages[0];
+                    cages.RemoveAt(0);
+                    claimedCages.Add(cageId);
+                }
+                else if (captive.Inside && captive.MayCarryOut && DumpPointFor(town, captive.Pos, live, out var d)) dump = d;
+                else continue;
+
                 int best = 0;
                 for (int i = 1; i < workers.Count; i++)
                     if (Vector3.DistanceSquared(workers[i].Pos, captive.Pos) < Vector3.DistanceSquared(workers[best].Pos, captive.Pos)) best = i;
                 var w = workers[best];
                 workers.RemoveAt(best);
-                string cageId = cages[0];
-                cages.RemoveAt(0);
-                claimedCages.Add(cageId);
 
+                if (!announced)
+                {
+                    Log($"{town.Name}: fight over; {downedCount} downed to take, {freeCages} free cage(s), {freeGuards} free guard(s)");
+                    announced = true;
+                }
                 _captiveJobs[w.Id] = new CaptiveJob
                 {
-                    Town = state.Key, Target = captive.Id, TargetName = captive.Name, CageId = cageId, WalkLimit = world.Tick + WalkTicks(Vector3.Distance(w.Pos, captive.Pos)),
+                    Town = state.Key, Target = captive.Id, TargetName = captive.Name, CageId = cageId, Dump = dump,
+                    WalkLimit = world.Tick + WalkTicks(Vector3.Distance(w.Pos, captive.Pos)),
                 };
                 world.Commands.Enqueue(new PickUpOrder([w.C], captive.Id) { Tick = world.Tick + 1 });
-                Log($"{town.Name}: {_residents[w.Id].Name} sent to cage {captive.Name}");
+                int from = (int)Vector2.Distance(new(captive.Pos.X, captive.Pos.Z), centre);
+                Log(cageId is not null
+                    ? $"{town.Name}: {_residents[w.Id].Name} sent to cage {captive.Name} ({from} from the centre, town radius {(int)town.Radius})"
+                    : $"{town.Name}: {_residents[w.Id].Name} sent to carry {captive.Name} out of town (no free cage; {from} from the centre, town radius {(int)town.Radius})");
             }
         }
     }
@@ -266,6 +351,27 @@ public sealed partial class FiefdomSystem
         var table = world.Characters;
         foreach (var (guardId, job) in _captiveJobs)
         {
+            if (job.Dump is { } dump)
+            {
+                if (job.Dropping) continue;
+                var dg = world.LastingIds.Find(new LastingId(guardId));
+                if (dg.IsNone || !table.TryResolveNext(dg, out int ds) || table.Cold(ds) is not { } dcold || dcold.Carrying != job.Target) continue;
+                var at = table.Next[ds].Position;
+                if (!job.CagingSent)
+                {
+                    if (world.GiveOrder(dg, TaskType.MoveCusOrdered, point: dump).Verdict != OrderVerdict.Run) continue;
+                    job.PickedUp = true;
+                    job.CagingSent = true;
+                    job.WalkLimit = world.Tick + WalkTicks(Vector3.Distance(at, dump));
+                }
+                else if (Vector2.DistanceSquared(new(at.X, at.Z), new(dump.X, dump.Z)) <= 36f * 36f)
+                {
+                    // Set down the tick the guard arrives: left idle out here with a body, the patrol goal would take over and drop it anyway.
+                    if (world.GiveOrder(dg, TaskType.PutDownObject, point: at).Verdict != OrderVerdict.Run) _carry?.LetGo(world, ds);
+                    job.Dropping = true;
+                }
+                continue;
+            }
             if (job.CagingSent || job.CageId is null) continue;
             var gc = world.LastingIds.Find(new LastingId(guardId));
             if (gc.IsNone || !table.TryResolveNext(gc, out int slot) || table.Cold(slot) is not { } cold || cold.Carrying != job.Target) continue;
@@ -290,11 +396,13 @@ public sealed partial class FiefdomSystem
             || table.Cold(slot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold
             || cold.InCombat)
         {
+            Log($"{TownName(world, job.Town)}: {(_residents.TryGetValue(guardId, out var gr) ? gr.Name : "a guard")} stopped hauling {job.TargetName} (guard gone, down or fighting)");
             _captiveJobs.Remove(guardId);
             return;
         }
         if (_pay.TryGetValue(guardId, out var pay) && pay.Unpaid > 0)
         {
+            Log($"{TownName(world, job.Town)}: {cold.Name} stopped hauling {job.TargetName} (unpaid)");
             if (cold.Carrying == job.Target) PutCaptiveDown(world, gc, slot, job.Target);
             _captiveJobs.Remove(guardId);
             return;
@@ -302,6 +410,7 @@ public sealed partial class FiefdomSystem
 
         if (!table.TryResolveNext(job.Target, out int ts) || !table.Next[ts].Alive || table.Cold(ts) is not { Medical.Dead: false } target)
         {
+            Log($"{TownName(world, job.Town)}: {cold.Name} stopped hauling {job.TargetName} (they died)");
             _captiveJobs.Remove(guardId);
             return;
         }
@@ -314,6 +423,15 @@ public sealed partial class FiefdomSystem
             return;
         }
 
+        if (job.Dump is not null && job.PickedUp && target.CarriedBy.IsNone && FindTown(world, job.Town) is { } outOf
+            && !InAnyTown(table.Next[ts].Position, LiveTowns(world)))
+        {
+            TownOf(job.Town).Tell(world.GameHours, $"{cold.Name} carried {target.Name} out of town (no free cage)");
+            Log($"{outOf.Name}: guard {cold.Name} carried {target.Name} out of town");
+            _captiveJobs.Remove(guardId);
+            return;
+        }
+
         if (cold.Carrying == job.Target)
         {
             if (!job.PickedUp)
@@ -321,12 +439,45 @@ public sealed partial class FiefdomSystem
                 job.PickedUp = true;
             }
 
+            if (job.Dump is { } dump)
+            {
+                var at = table.Next[slot].Position;
+                if (world.Tick > job.WalkLimit)
+                {
+                    if (InAnyTown(at, LiveTowns(world)))
+                    {
+                        Log($"{TownName(world, job.Town)}: {cold.Name} gave up carrying {job.TargetName} out of town (walk too long); put down, left for a cage");
+                        _noCarryOut.Add(job.Target);
+                        PutCaptiveDown(world, gc, slot, job.Target);
+                        _captiveJobs.Remove(guardId);
+                    }
+                    else if (!job.Dropping)
+                    {
+                        // Already out of every town: set down here, and the next step reports it as carried out.
+                        if (world.GiveOrder(gc, TaskType.PutDownObject, point: at).Verdict != OrderVerdict.Run) _carry?.LetGo(world, slot);
+                        job.Dropping = true;
+                    }
+                }
+                else if (!job.Dropping && (!job.CagingSent || table.Next[slot].Task != (byte)CharacterTask.GoTo))
+                {
+                    // Given again whenever the guard stops short of the drop point, as body clearing does.
+                    if (world.GiveOrder(gc, TaskType.MoveCusOrdered, point: dump).Verdict == OrderVerdict.Run && !job.CagingSent)
+                    {
+                        job.CagingSent = true;
+                        job.WalkLimit = world.Tick + WalkTicks(Vector3.Distance(at, dump));
+                    }
+                }
+                return;
+            }
+
             var cage = job.CageId is not null ? world.Fixtures.Find(job.CageId) : null;
             if (cage is null || !FixtureRegistry.IsFree(table, cage))
             {
-                // The cage was taken meanwhile: the next free one in the town, else put the captive down to try later.
+                // The cage was taken meanwhile: the next free one in the town, else carry the captive out of town when inside it, else put them
+                // down to try later.
                 cage = null;
-                if (FindTown(world, job.Town) is { } town)
+                var town = FindTown(world, job.Town);
+                if (town is not null)
                     foreach (var site in world.Buildings.All)
                     {
                         if (!site.Complete || site.Owner != world.Player.Faction || TownOf(world, site) != town.Number) continue;
@@ -336,6 +487,21 @@ public sealed partial class FiefdomSystem
                     }
                 if (cage is null)
                 {
+                    var at = table.Next[slot].Position;
+                    if (town is not null && InTown(at, town) && MayCarryOut(target, world.Player.Faction) && !_noCarryOut.Contains(job.Target)
+                        && DumpPointFor(town, at, LiveTowns(world), out var outPoint))
+                    {
+                        Log($"{town.Name}: {cold.Name} found no free cage for {job.TargetName}; carrying them out of town");
+                        job.CageId = null;
+                        job.Dump = outPoint;
+                        job.CagingSent = false;
+                        if (world.GiveOrder(gc, TaskType.MoveCusOrdered, point: outPoint).Verdict == OrderVerdict.Run)
+                        {
+                            job.CagingSent = true;
+                            job.WalkLimit = world.Tick + WalkTicks(Vector3.Distance(at, outPoint));
+                        }
+                        return;
+                    }
                     Log($"{TownName(world, job.Town)}: {cold.Name} found no free cage for {job.TargetName}; put down to try later");
                     PutCaptiveDown(world, gc, slot, job.Target);
                     _captiveJobs.Remove(guardId);
@@ -364,6 +530,11 @@ public sealed partial class FiefdomSystem
         // Not carrying: dropped on the way, or not yet picked up.
         if (job.PickedUp || !target.CarriedBy.IsNone || !target.Medical.Incapacitated)
         {
+            if (job.PickedUp && target.CarriedBy.IsNone && target.Medical.Incapacitated)
+            {
+                _captiveRetry[job.Target] = world.Tick + 900;
+                if (job.Dump is not null) _noCarryOut.Add(job.Target);
+            }
             Log($"{TownName(world, job.Town)}: {cold.Name} stopped going for {job.TargetName} ({(job.PickedUp ? "dropped on the way" : !target.CarriedBy.IsNone ? "someone else has them" : "they came round")}; now {(CharacterTask)table.Next[slot].Task}, running {cold.Running?.Row}, held {PlayerOrders.Holds(world, slot)}, sleep-bed {_bedHealing.ContainsKey(guardId)}, mustered {_mustered.ContainsKey(job.Town)})");
             _captiveJobs.Remove(guardId);
             return;
