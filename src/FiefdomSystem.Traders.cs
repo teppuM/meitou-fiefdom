@@ -316,6 +316,7 @@ public sealed partial class FiefdomSystem
                 if (id == 0 || _residents[id].Town != key || IsGuard(id) || _traders.Count(t => t.Value == key) >= TraderPlaces(key)) return true;
                 ClearOtherRoles(world, id);
                 _traders[id] = key;
+                SeatTrader(world, key, id);
                 ProtectFromDitchNow(world, id);
                 TownOf(key).Tell(world.GameHours, $"{_residents[id].Name} is now a town trader");
                 Log($"{town.Name}: {_residents[id].Name} is a town trader");
@@ -362,6 +363,7 @@ public sealed partial class FiefdomSystem
     void StopCaravanGuard(World world, ulong id)
     {
         if (!_caravanGuards.Remove(id, out string? key)) return;
+        DropCaravanGuard(id);
         var c = world.LastingIds.Find(new LastingId(id));
         if (!c.IsNone && world.Characters.TryResolveNext(c, out int slot) && world.Characters.Cold(slot) is { } cold)
             HandInJobUniform(world, cold, key, CaravanGuardTitleKey);
@@ -429,6 +431,7 @@ public sealed partial class FiefdomSystem
     void StopTrader(World world, ulong id)
     {
         if (!_traders.Remove(id, out string? key)) return;
+        UnseatTrader(id);
         _traderTrips.Remove(id);
         _traderCooldown.Remove(id);
         var c = world.LastingIds.Find(new LastingId(id));
@@ -609,7 +612,8 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void StepTraders(World world)
     {
-        if (world.Tick % 30 != 0 || (_traders.Count == 0 && _caravanGuards.Count == 0)) return;
+        if (world.Tick % 30 != 0 || (_traders.Count == 0 && _caravanGuards.Count == 0 && _caravans.Count == 0)) return;
+        StepCaravans(world);
 
         var table = world.Characters;
         foreach (var (id, key) in _traders.ToList())
@@ -671,7 +675,11 @@ public sealed partial class FiefdomSystem
                         bool hasStock = FindSurplusForTrader(world, town, state, state.TraderGoods) is not null;
                         bool hasBag = (cold.Inventory is { } tinv && CountBackpackTradeGoods(tinv, state.TraderGoods) > 0)
                             || CountInTownPackAnimalCargo(world, town, state) > 0;
-                        if (PickTradeDestination(world, town, state) is { } dest && (hasStock || hasBag))
+                        if (CaravanLedBy(id) is not { Approved: true })
+                        {
+                            // Held: the caravan waits at home until the player sends it out.
+                        }
+                        else if (PickTradeDestination(world, town, state) is { } dest && (hasStock || hasBag))
                         {
                             _traderTrips[id] = new TraderTrip
                             {
@@ -776,7 +784,6 @@ public sealed partial class FiefdomSystem
                 rescuerAssigned.Add(tc2.LastingId.Value);
         }
 
-        var townIndex = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var (id, key) in _caravanGuards.ToList())
         {
             if (!_residents.TryGetValue(id, out var r) || r.Town != key || FindTown(world, key) is not { } town)
@@ -832,7 +839,12 @@ public sealed partial class FiefdomSystem
             }
 
             var pay = PayOf(id);
-            bool hasActive = activeByTown.TryGetValue(key, out var targets) && targets.Count > 0;
+            // A guard walks only with their own caravan's trader, while that trader is on a trip.
+            (ulong TraderId, CharacterId CharId, int Slot, CharacterCold Cold) target = default;
+            bool hasActive = false;
+            if (CaravanOfGuard(id) is { Leader: not 0 } caravan && activeByTown.TryGetValue(key, out var targets))
+                foreach (var t in targets)
+                    if (t.TraderId == caravan.Leader) { target = t; hasActive = true; break; }
             bool on = hasActive && pay.Unpaid == 0;
 
             if (!on)
@@ -845,10 +857,7 @@ public sealed partial class FiefdomSystem
                 continue;
             }
 
-            int idx = townIndex.GetValueOrDefault(key);
-            townIndex[key] = idx + 1;
-            var target = targets![idx % targets.Count];
-            var tc = target.Cold;
+            var tc = target.Cold!;
 
             // If another caravan guard is carrying the trader back to town, escort that carrier instead of the carried trader
             // so the remaining guards stay with the rescue party rather than standing where the trader was picked up.

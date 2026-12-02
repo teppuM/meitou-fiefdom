@@ -70,6 +70,11 @@ public sealed class FiefdomMod : IMod
         context.AddDebugCommand("Fiefdom: spawn caged prisoner (testing)", SpawnPrisonerNow);
         context.AddDebugCommand("Fiefdom: free first town slave (testing)", FreeSlaveNow);
         context.AddDebugCommand("Fiefdom: spawn test pack bull in squad (testing)", SpawnTestAnimalNow);
+        context.AddDebugCommand("Fiefdom: add a caravan trader (testing)", context => AddToLineNow(context, PostKind.Trader));
+        context.AddDebugCommand("Fiefdom: add a caravan guard (testing)", context => AddToLineNow(context, PostKind.CaravanGuard));
+        context.AddDebugCommand("Fiefdom: send out every caravan (testing)", SendCaravansNow);
+        context.AddDebugCommand("Fiefdom: arrange caravans evenly (testing)", ArrangeCaravansNow);
+        context.AddDebugCommand("Fiefdom: log the caravans (testing)", LogCaravansNow);
         context.Log($"{FiefdomSystem.RuleRecords.Count} buildings can take rules, {FiefdomSystem.StorageRecords.Count} are storage; {settlers}");
     }
 
@@ -343,6 +348,71 @@ public sealed class FiefdomMod : IMod
             bool next = !town.EnslavePrisoners;
             context.Enqueue(new SetEnslavePolicy(town.Number, next) { Tick = context.Tick });
             return $"{town.Name}: enslave prisoners policy {(next ? "ON" : "OFF")}.";
+        }
+        return "No Fiefdom town.";
+    }
+
+    /// <summary>
+    /// The F10 rows for caravans: put the first idle resident of the first Fiefdom town on a line.
+    /// </summary>
+    static string AddToLineNow(DebugCommandContext context, PostKind kind)
+    {
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+            if (town.Lines.FirstOrDefault(l => l.Kind == kind) is { } line)
+            {
+                if (town.Unposted.Count > 0)
+                {
+                    context.Enqueue(new AddWorker(town.Number, line.Key, CharacterId.None) { Tick = context.Tick });
+                    return $"{town.Name}: adding an idle resident to {line.Name}.";
+                }
+                // Nobody idle: take a resident who is not already a trader, a caravan guard or a guard.
+                var taken = new HashSet<CharacterId>(town.Lines
+                    .Where(l => l.Kind is PostKind.Trader or PostKind.CaravanGuard or PostKind.Guard)
+                    .SelectMany(l => l.Holders).Select(h => h.Id));
+                if (town.People.FirstOrDefault(p => !taken.Contains(p.Id)) is { } person)
+                {
+                    context.Enqueue(new AddWorker(town.Number, line.Key, person.Id) { Tick = context.Tick });
+                    return $"{town.Name}: adding {person.Name} to {line.Name}.";
+                }
+                return $"{town.Name}: nobody free for {line.Name}.";
+            }
+        return "No Fiefdom town.";
+    }
+
+    static string SendCaravansNow(DebugCommandContext context)
+    {
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+            if (town.Lines.FirstOrDefault(l => l.Kind == PostKind.Trader) is { } line)
+            {
+                foreach (var cv in line.Caravans) context.Enqueue(new SetCaravanApproved(town.Number, cv.Number, true) { Tick = context.Tick });
+                return $"{town.Name}: sending out {line.Caravans.Count} caravans.";
+            }
+        return "No Fiefdom town.";
+    }
+
+    static string ArrangeCaravansNow(DebugCommandContext context)
+    {
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+        {
+            context.Enqueue(new ArrangeCaravans(town.Number) { Tick = context.Tick });
+            return $"{town.Name}: arranging caravans evenly.";
+        }
+        return "No Fiefdom town.";
+    }
+
+    static string LogCaravansNow(DebugCommandContext context)
+    {
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+        {
+            var traders = town.Lines.FirstOrDefault(l => l.Kind == PostKind.Trader);
+            var guards = town.Lines.FirstOrDefault(l => l.Kind == PostKind.CaravanGuard);
+            string text = $"{town.Name} caravans: " + string.Join("; ", (traders?.Caravans ?? []).Select(cv =>
+                $"{cv.Number} {(cv.Leader.Length > 0 ? cv.Leader : "no trader")} " +
+                $"{((traders?.Holders.FirstOrDefault(h => h.Group == cv.Number)?.Approved ?? false) ? "sent out" : "held")} [" +
+                string.Join(", ", (guards?.Holders ?? []).Where(h => h.Group == cv.Number).Select(h => h.Name + (h.Pinned ? "*" : ""))) + "]"))
+                + "; none [" + string.Join(", ", (guards?.Holders ?? []).Where(h => h.Group == 0).Select(h => h.Name + (h.Pinned ? "*" : ""))) + "]";
+            FiefdomSystem.Log(text);
+            return text;
         }
         return "No Fiefdom town.";
     }

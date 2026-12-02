@@ -208,12 +208,43 @@ public sealed record WorkLine(string Key, string Name, string Where, PostKind Ki
     /// Key identifying this job kind for display-only titles (shared across all settlements).
     /// </summary>
     public string TitleKey { get; init; } = "";
+
+    /// <summary>
+    /// For the caravan traders and caravan guards lines: the town's caravans in number order.
+    /// </summary>
+    public IReadOnlyList<CaravanLine> Caravans { get; init; } = [];
 }
 
 /// <summary>
 /// One holder of a post: who, and on which shift.
 /// </summary>
-public sealed record HolderLine(CharacterId Id, string Name, Shift Shift, bool Eating = false, bool Unpaid = false);
+public sealed record HolderLine(CharacterId Id, string Name, Shift Shift, bool Eating = false, bool Unpaid = false)
+{
+    /// <summary>
+    /// For a trader or caravan guard: the number of their caravan (0: none).
+    /// </summary>
+    public int Group { get; init; }
+
+    /// <summary>
+    /// For a caravan guard: placed in their caravan (or kept out of all) by hand, so the steward and Arrange now leave them be.
+    /// </summary>
+    public bool Pinned { get; init; }
+
+    /// <summary>
+    /// For a trader: whether their caravan has been sent out (it trades on its own) rather than held at home.
+    /// </summary>
+    public bool Approved { get; init; }
+
+    /// <summary>
+    /// For a trader: how many guards their caravan has.
+    /// </summary>
+    public int GroupSize { get; init; }
+}
+
+/// <summary>
+/// One of a town's caravans for the Work tab: its number, its trader's name (empty while it waits for one) and how many guards it has.
+/// </summary>
+public sealed record CaravanLine(int Number, string Leader, int Guards, bool Approved, string Stage);
 
 /// <summary>
 /// One post: the furniture's building id, its name (with the building it stands in), its kind, how many may work it on each shift, its holders,
@@ -553,30 +584,31 @@ public sealed partial class FiefdomSystem
                 Uniform = UniformNames(state.JobUniforms.GetValueOrDefault(JailorTitleKey)),
             });
         }
+        var caravanLines = new List<CaravanLine>();
+        foreach (var cv in _caravans)
+            if (cv.Town == state.Key)
+                caravanLines.Add(new CaravanLine(cv.Number, cv.Leader != 0 && _residents.TryGetValue(cv.Leader, out var lr) ? lr.Name : "",
+                    cv.Members.Count, cv.Approved, cv.Leader != 0 ? TripStage(cv.Leader) : ""));
         var traders = new List<HolderLine>();
         foreach (var (id, key) in _traders)
         {
             var c = world.LastingIds.Find(new LastingId(id));
             if (key == state.Key && !c.IsNone && _residents.TryGetValue(id, out var r))
             {
-                string stageLabel = _traderTrips.TryGetValue(id, out var trip)
-                    ? trip.Stage switch
-                    {
-                        TraderStage.Loading => $"loading for {trip.DestinationName}",
-                        TraderStage.Outbound => $"outbound to {trip.DestinationName}",
-                        TraderStage.Shopping => $"shopping in {trip.DestinationName}",
-                        TraderStage.WaitingAtBar => $"waiting in {trip.DestinationName}",
-                        TraderStage.Returning => $"returning from {trip.DestinationName}",
-                        _ => trip.DestinationName,
-                    }
-                    : "";
-                string label = stageLabel.Length > 0 ? $"{r.Name} ({stageLabel})" : r.Name;
-                traders.Add(new HolderLine(c, label, Shift.Always, false, _pay.GetValueOrDefault(id)?.Unpaid > 0));
+                var led = CaravanLedBy(id);
+                string label = led is null ? r.Name : $"{r.Name} (Caravan {led.Number})";
+                traders.Add(new HolderLine(c, label, Shift.Always, false, _pay.GetValueOrDefault(id)?.Unpaid > 0)
+                {
+                    Group = led?.Number ?? 0,
+                    Approved = led?.Approved ?? false,
+                    GroupSize = led?.Members.Count ?? 0,
+                });
             }
         }
         lines.Add(new WorkLine(TraderLine + state.Key, "Caravan traders", "caravan runs", PostKind.Trader, TraderPlaces(state.Key), Hours.DayAndNight,
             traders, [], state.TraderGoods)
         {
+            Caravans = caravanLines,
             TitleKey = TraderTitleKey,
             UniformKey = TraderTitleKey,
             Uniform = UniformNames(state.JobUniforms.GetValueOrDefault(TraderTitleKey)),
@@ -586,11 +618,19 @@ public sealed partial class FiefdomSystem
         {
             var c = world.LastingIds.Find(new LastingId(id));
             if (key == state.Key && !c.IsNone && _residents.TryGetValue(id, out var r))
-                caravanGuards.Add(new HolderLine(c, r.Name, Shift.Always, false, _pay.GetValueOrDefault(id)?.Unpaid > 0));
+            {
+                var of = CaravanOfGuard(id);
+                caravanGuards.Add(new HolderLine(c, r.Name, Shift.Always, false, _pay.GetValueOrDefault(id)?.Unpaid > 0)
+                {
+                    Group = of?.Number ?? 0,
+                    Pinned = of?.Pinned.Contains(id) ?? _benchedGuards.Contains(id),
+                });
+            }
         }
         lines.Add(new WorkLine(CaravanGuardLine + state.Key, "Caravan guards", "escorting traders", PostKind.CaravanGuard,
             int.MaxValue, Hours.DayAndNight, caravanGuards, [], Goods.None)
         {
+            Caravans = caravanLines,
             TitleKey = CaravanGuardTitleKey,
             UniformKey = CaravanGuardTitleKey,
             Uniform = UniformNames(state.JobUniforms.GetValueOrDefault(CaravanGuardTitleKey)),

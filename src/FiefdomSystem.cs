@@ -67,7 +67,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     /// <summary>
     /// The save data's format number (1..20: prior formats; 21: per-job and slave uniforms; 22: town animals and beast handlers).
     /// </summary>
-    const int SaveVersion = 22;
+    const int SaveVersion = 23;
 
     /// <summary>
     /// How often, in ticks, the view is rebuilt when nothing the system knows of has changed.
@@ -185,7 +185,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     /// <summary>
     /// Writes a line to the game's log.
     /// </summary>
-    static void Log(string line) => Context?.Log(line);
+    internal static void Log(string line) => Context?.Log(line);
 
     #endregion
 
@@ -705,6 +705,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             w.Write(records.Count);
             foreach (string rec in records) w.Write(rec);
         }
+        WriteCaravans(w);
     }
 
     /// <summary>
@@ -759,6 +760,9 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _packCargoRepairPending = true;
         _traders.Clear();
         _caravanGuards.Clear();
+        _caravans.Clear();
+        _benchedGuards.Clear();
+        _caravansFromOldSave = false;
         _traderTrips.Clear();
         _traderCooldown.Clear();
         _caravanReturnWalk.Clear();
@@ -885,6 +889,8 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
                 _packManifests[id] = list;
             }
         }
+        if (version >= 23) ReadCaravans(r);
+        else _caravansFromOldSave = _traders.Count > 0;
         _dirty = true;
     }
 
@@ -1067,6 +1073,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             hasher.Add(records.Count);
             foreach (string rec in records) hasher.Add(Rng.StableHash(rec) + 980);
         }
+        HashCaravans(ref hasher);
     }
 
     #endregion
