@@ -275,6 +275,7 @@ public sealed partial class FiefdomSystem
                     if (!charTable.TryResolveNext(m, out int s) || !charTable.Next[s].Alive) continue;
                     if (charTable.Cold(s) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold) continue;
                     if (cold.InCombat || charTable.Next[s].Task == (byte)CharacterTask.Treat) continue;
+                    if (!cold.LastingId.IsNone) _patrolWalks.Remove(cold.LastingId.Value);   // the rally walk is not a patrol leg
                     world.GiveOrder(m, TaskType.MoveCusOrdered, point: rally);
                     mustered.Add(m);
                 }

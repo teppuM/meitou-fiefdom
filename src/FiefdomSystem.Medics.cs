@@ -280,7 +280,7 @@ public sealed partial class FiefdomSystem
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive
                 || table.Cold(slot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold) continue;
-            if (cold.InCombat || cold.Inventory is not { } inv || PlayerOrders.Holds(world, slot)) continue;
+            if (cold.InCombat || cold.Inventory is not { } inv || HoldsOtherOrder(world, slot, id)) continue;
             var at = table.Next[slot].Position;
             if (!InTown(at, town)) continue;
             if (HasFirstAidKit(inv))
@@ -467,7 +467,7 @@ public sealed partial class FiefdomSystem
             if (!_treating.ContainsKey(id) && !_kitTrips.ContainsKey(id)
                 && cold.Medical is { Incapacitated: false } && !cold.InCombat && !cold.IsImprisoned
                 && cold.CarriedBy.IsNone && table.Next[slot].Task != (byte)CharacterTask.Treat
-                && !PlayerOrders.Holds(world, slot)
+                && !HoldsOtherOrder(world, slot, id)
                 && cold.Inventory is { } inv && HasFirstAidKit(inv))
             {
                 medics.Add((id, townKey, c, at, cold.Name));
@@ -599,7 +599,7 @@ public sealed partial class FiefdomSystem
             if (_treating.ContainsKey(id) || _kitTrips.ContainsKey(id) || _hunts.ContainsKey(c) || _traderTrips.ContainsKey(id)
                 || _captiveJobs.ContainsKey(id) || _corpseJobs.ContainsKey(id)) continue;
             if (_caravanGuards.ContainsKey(id) && _traderTrips.Values.Any(t => t.Town == r.Town && t.Stage == TraderStage.Loading)) continue;
-            if (table.Next[slot].Task == (byte)CharacterTask.Sleep || cold.InSomething == HeldState.Bed || PlayerOrders.Holds(world, slot)) continue;
+            if (table.Next[slot].Task == (byte)CharacterTask.Sleep || cold.InSomething == HeldState.Bed || HoldsOtherOrder(world, slot, id)) continue;
 
             bool robot = IsRobot(cold);
             if (!WantsBedHeal(world, cold, robot)) continue;

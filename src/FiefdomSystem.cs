@@ -488,6 +488,10 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _captiveJobs.Clear();
         _captiveRetry.Clear();
         _noCarryOut.Clear();
+        _reachFails.Clear();
+        _corpseCarryFails.Clear();
+        _cageFails.Clear();
+        _patrolWalks.Clear();
         _foughtTown.Clear();
         _lastFight.Clear();
         _slaveUnwatchedSince.Clear();
@@ -737,6 +741,10 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _captiveJobs.Clear();
         _captiveRetry.Clear();
         _noCarryOut.Clear();
+        _reachFails.Clear();
+        _corpseCarryFails.Clear();
+        _cageFails.Clear();
+        _patrolWalks.Clear();
         _foughtTown.Clear();
         _lastFight.Clear();
         _slaves.Clear();

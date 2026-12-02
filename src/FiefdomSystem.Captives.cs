@@ -105,6 +105,102 @@ public sealed partial class FiefdomSystem
     readonly HashSet<CharacterId> _noCarryOut = [];
 
     /// <summary>
+    /// How many failed hauls give up on a body or a cage: the walk to a body, or with it to its cage or drop point, ran out of time.
+    /// </summary>
+    const int HaulStrikes = 2;
+
+    /// <summary>
+    /// How far a body must move from where its haul failed before it is tried again.
+    /// </summary>
+    const float HaulMoved = 50f;
+
+    /// <summary>
+    /// How long a failed haul is remembered: an hour of play at normal speed. A body or cage given up on is tried again after it, so failures
+    /// that had nothing to do with the way (a guard pulled off by something not seen here) cannot shut a body out for good.
+    /// </summary>
+    const long HaulFailMemory = 108000;
+
+    /// <summary>
+    /// Bodies (living captives or the dead) no hauler could reach, with how many times, where they lay and when last. Shared by caging, body
+    /// clearing and the jailors, so a body on a ledge no path reaches is not walked to for ever: after <see cref="HaulStrikes"/> failures it is
+    /// left alone until it moves or <see cref="HaulFailMemory"/> passes. Not saved: after a reload each gets its tries again.
+    /// </summary>
+    readonly Dictionary<CharacterId, (int Count, Vector3 At, long Tick)> _reachFails = [];
+
+    /// <summary>
+    /// Dead bodies that could not be carried to the corpse furnace or out of town, kept the same way: body clearing alone gives up on them.
+    /// </summary>
+    readonly Dictionary<CharacterId, (int Count, Vector3 At, long Tick)> _corpseCarryFails = [];
+
+    /// <summary>
+    /// Cages no hauler could carry a captive to, by cage id, with how many times and when last: guards and jailors use other cages (or carry
+    /// out of town) while one is given up.
+    /// </summary>
+    readonly Dictionary<string, (int Count, long Tick)> _cageFails = new(StringComparer.Ordinal);
+
+    void NoteBodyFailure(Dictionary<CharacterId, (int Count, Vector3 At, long Tick)> fails, long tick, CharacterId body, Vector3 at, string prefix,
+        string bodyName, string why)
+    {
+        int count = fails.TryGetValue(body, out var f) && Vector2.DistanceSquared(new(f.At.X, f.At.Z), new(at.X, at.Z)) <= HaulMoved * HaulMoved
+            ? f.Count + 1 : 1;
+        fails[body] = (count, at, tick);
+        if (count == HaulStrikes) Log($"{prefix}: {bodyName} left where they lie for now (at {(int)at.X} {(int)at.Y} {(int)at.Z}): {why}, {HaulStrikes} times");
+    }
+
+    static bool BodyGivenUp(Dictionary<CharacterId, (int Count, Vector3 At, long Tick)> fails, CharacterId body, Vector3 at)
+    {
+        if (!fails.TryGetValue(body, out var f)) return false;
+        if (Vector2.DistanceSquared(new(f.At.X, f.At.Z), new(at.X, at.Z)) > HaulMoved * HaulMoved)
+        {
+            fails.Remove(body);
+            return false;
+        }
+        return f.Count >= HaulStrikes;
+    }
+
+    /// <summary>Notes that a hauler could not reach <paramref name="body"/> lying at <paramref name="at"/>.</summary>
+    void NoteReachFailure(long tick, CharacterId body, Vector3 at, string prefix, string bodyName) =>
+        NoteBodyFailure(_reachFails, tick, body, at, prefix, bodyName, "no hauler could reach them");
+
+    /// <summary>Whether no hauler can reach <paramref name="body"/>, now at <paramref name="at"/>.</summary>
+    bool ReachGivenUp(CharacterId body, Vector3 at) => BodyGivenUp(_reachFails, body, at);
+
+    /// <summary>Notes that a dead body could not be carried to the furnace or out of town; it was set down at <paramref name="at"/>.</summary>
+    void NoteCorpseCarryFailure(long tick, CharacterId body, Vector3 at, string prefix, string bodyName) =>
+        NoteBodyFailure(_corpseCarryFails, tick, body, at, prefix, bodyName, "could not be carried away");
+
+    /// <summary>Whether body clearing has given up on carrying <paramref name="body"/>, now at <paramref name="at"/>.</summary>
+    bool CorpseCarryGivenUp(CharacterId body, Vector3 at) => BodyGivenUp(_corpseCarryFails, body, at);
+
+    /// <summary>Notes that a captive could not be carried to the cage <paramref name="cageId"/>.</summary>
+    void NoteCageFailure(long tick, string cageId, string prefix)
+    {
+        int count = _cageFails.TryGetValue(cageId, out var f) ? f.Count + 1 : 1;
+        _cageFails[cageId] = (count, tick);
+        if (count == HaulStrikes) Log($"{prefix}: cage {cageId} left unused for now: no captive could be carried to it, {HaulStrikes} times");
+    }
+
+    /// <summary>Whether haulers have given up on the cage <paramref name="cageId"/>.</summary>
+    bool CageGivenUp(string cageId) => _cageFails.TryGetValue(cageId, out var f) && f.Count >= HaulStrikes;
+
+    /// <summary>
+    /// Forgets failed hauls older than <see cref="HaulFailMemory"/>, and those of bodies that are gone.
+    /// </summary>
+    void PruneHaulFails(World world)
+    {
+        var table = world.Characters;
+        foreach (var fails in (ReadOnlySpan<Dictionary<CharacterId, (int Count, Vector3 At, long Tick)>>)[_reachFails, _corpseCarryFails])
+        {
+            if (fails.Count == 0) continue;
+            foreach (var (cid, f) in fails.ToList())
+                if (world.Tick - f.Tick > HaulFailMemory || !table.TryResolveNext(cid, out int hs) || !table.Next[hs].Alive) fails.Remove(cid);
+        }
+        if (_cageFails.Count > 0)
+            foreach (var (cageId, f) in _cageFails.ToList())
+                if (world.Tick - f.Tick > HaulFailMemory || world.Fixtures.Find(cageId) is null) _cageFails.Remove(cageId);
+    }
+
+    /// <summary>
     /// Whether a captive may be carried out of town when no cage is left: never the player's own escaped slave, who would be set free by it.
     /// </summary>
     static bool MayCarryOut(CharacterCold captive, int playerFaction) => !(captive.SlaveState == 2 && captive.SlaveOwner == playerFaction);
@@ -177,6 +273,7 @@ public sealed partial class FiefdomSystem
 
         foreach (var (cid, until) in _captiveRetry.ToList())
             if (until <= world.Tick || !table.IsAlive(cid)) _captiveRetry.Remove(cid);
+        PruneHaulFails(world);
         if (_noCarryOut.Count > 0)
             _noCarryOut.RemoveWhere(cid => !table.TryResolveNext(cid, out int ns) || !table.Next[ns].Alive
                 || table.Cold(ns) is not { Medical: { Dead: false, Incapacitated: true } });
@@ -230,7 +327,7 @@ public sealed partial class FiefdomSystem
                 }
 
                 if (!cold.CarriedBy.IsNone || cold.Race is not { Carriable: true } || SquadRegistry.IsAnimal(cold)) continue;
-                if (_captiveRetry.ContainsKey(id) || CaptiveClaimed(id) || IsClaimedByOtherJailor(id)) continue;
+                if (_captiveRetry.ContainsKey(id) || CaptiveClaimed(id) || IsClaimedByOtherJailor(id) || ReachGivenUp(id, pos)) continue;
                 if (!CageableHostile(id, cold, state, playerFaction)) continue;
                 downed.Add((id, pos, cold.Name, d2 <= r2, MayCarryOut(cold, playerFaction) && !_noCarryOut.Contains(id)));
             }
@@ -253,7 +350,7 @@ public sealed partial class FiefdomSystem
                     continue;
                 }
                 if (!cold.Carrying.IsNone) { carrying.Add((id, cold, slot)); continue; }
-                if (table.Next[slot].Task == (byte)CharacterTask.Sleep || PlayerOrders.Holds(world, slot)) continue;
+                if (table.Next[slot].Task == (byte)CharacterTask.Sleep || HoldsOtherOrder(world, slot, id)) continue;
                 if (!InTown(table.Next[slot].Position, town)) continue;
                 workers.Add((id, c, table.Next[slot].Position));
             }
@@ -265,7 +362,8 @@ public sealed partial class FiefdomSystem
             var cages = new List<string>();
             foreach (var site in world.Buildings.All)
             {
-                if (!site.Complete || site.Owner != playerFaction || TownOf(world, site) != town.Number || claimedCages.Contains(site.Id)) continue;
+                if (!site.Complete || site.Owner != playerFaction || TownOf(world, site) != town.Number || claimedCages.Contains(site.Id)
+                    || CageGivenUp(site.Id)) continue;
                 if (world.Fixtures.Find(site.Id) is { Kind: FixtureKind.Cage } cage && FixtureRegistry.IsFree(table, cage)) cages.Add(site.Id);
             }
 
@@ -279,19 +377,27 @@ public sealed partial class FiefdomSystem
                 {
                     var at = table.Next[slot].Position;
                     if (InTown(at, town) && MayCarryOut(body, playerFaction) && !_noCarryOut.Contains(cold.Carrying) && DumpPointFor(town, at, live, out var dump))
+                    {
+                        Log($"{town.Name}: {cold.Name} is still carrying {body.Name}; carrying them out of town");
                         _captiveJobs[id] = new CaptiveJob
                         {
                             Town = state.Key, Target = cold.Carrying, TargetName = body.Name, Dump = dump, PickedUp = true, WalkLimit = world.Tick + WalkTicks(0),
                         };
-                    else PutCaptiveDown(world, world.LastingIds.Find(new LastingId(id)), slot, cold.Carrying);
+                    }
+                    else
+                    {
+                        Log($"{town.Name}: {cold.Name} is still carrying {body.Name}; no free cage, put down");
+                        PutCaptiveDown(world, world.LastingIds.Find(new LastingId(id)), slot, cold.Carrying);
+                    }
                     continue;
                 }
                 string cageId = cages[0];
                 cages.RemoveAt(0);
                 claimedCages.Add(cageId);
+                Log($"{town.Name}: {cold.Name} is still carrying {body.Name}; taking them to cage {cageId}");
                 _captiveJobs[id] = new CaptiveJob
                 {
-                    Town = state.Key, Target = cold.Carrying, TargetName = body.Name, CageId = cageId, PickedUp = false, WalkLimit = world.Tick + WalkTicks(0),
+                    Town = state.Key, Target = cold.Carrying, TargetName = body.Name, CageId = cageId, PickedUp = true, WalkLimit = world.Tick + WalkTicks(0),
                 };
             }
 
@@ -360,6 +466,8 @@ public sealed partial class FiefdomSystem
                 if (!job.CagingSent)
                 {
                     if (world.GiveOrder(dg, TaskType.MoveCusOrdered, point: dump).Verdict != OrderVerdict.Run) continue;
+                    // A guard picked up again after a load is already carrying (and was reported then): no second "lifted" line.
+                    if (!job.PickedUp) Log($"{TownName(world, job.Town)}: {dcold.Name} lifted {job.TargetName}, carrying them out of town");
                     job.PickedUp = true;
                     job.CagingSent = true;
                     job.WalkLimit = world.Tick + WalkTicks(Vector3.Distance(at, dump));
@@ -377,6 +485,7 @@ public sealed partial class FiefdomSystem
             if (gc.IsNone || !table.TryResolveNext(gc, out int slot) || table.Cold(slot) is not { } cold || cold.Carrying != job.Target) continue;
             if (world.Fixtures.Find(job.CageId) is not { } cage || !FixtureRegistry.IsFree(table, cage)) continue;   // the slow step picks another
             if (world.GiveOrder(gc, TaskType.PutInCage, site: job.CageId).Verdict != OrderVerdict.Run) continue;
+            if (!job.PickedUp) Log($"{TownName(world, job.Town)}: {cold.Name} lifted {job.TargetName}, taking them to the cage");
             job.PickedUp = true;
             job.CagingSent = true;
             job.WalkLimit = world.Tick + WalkTicks(Vector3.Distance(table.Next[slot].Position, cage.Position));
@@ -397,6 +506,14 @@ public sealed partial class FiefdomSystem
             || cold.InCombat)
         {
             Log($"{TownName(world, job.Town)}: {(_residents.TryGetValue(guardId, out var gr) ? gr.Name : "a guard")} stopped hauling {job.TargetName} (guard gone, down or fighting)");
+            _captiveJobs.Remove(guardId);
+            return;
+        }
+        if (_mustered.ContainsKey(job.Town) || _hunts.ContainsKey(gc))
+        {
+            // The captain's muster or a hunt has taken the guard: end the haul now rather than let its walk run out and count against the body.
+            Log($"{TownName(world, job.Town)}: {cold.Name} stopped hauling {job.TargetName} ({(_hunts.ContainsKey(gc) ? "sent to attack" : "mustered")})");
+            if (cold.Carrying == job.Target) PutCaptiveDown(world, gc, slot, job.Target);
             _captiveJobs.Remove(guardId);
             return;
         }
@@ -482,7 +599,7 @@ public sealed partial class FiefdomSystem
                     {
                         if (!site.Complete || site.Owner != world.Player.Faction || TownOf(world, site) != town.Number) continue;
                         if (world.Fixtures.Find(site.Id) is { Kind: FixtureKind.Cage } c && FixtureRegistry.IsFree(table, c)
-                            && !_captiveJobs.Values.Any(j => j != job && j.CageId == site.Id)
+                            && !CageGivenUp(site.Id) && !_captiveJobs.Values.Any(j => j != job && j.CageId == site.Id)
                             && !_jailorRounds.Values.Any(r => r.CageId == site.Id)) { cage = c; break; }
                     }
                 if (cage is null)
@@ -521,6 +638,7 @@ public sealed partial class FiefdomSystem
             else if (world.Tick > job.WalkLimit)
             {
                 Log($"{TownName(world, job.Town)}: {cold.Name} gave up taking {job.TargetName} to the cage (walk too long); put down to try later");
+                if (job.CageId is not null) NoteCageFailure(world.Tick, job.CageId, TownName(world, job.Town));
                 PutCaptiveDown(world, gc, slot, job.Target);
                 _captiveJobs.Remove(guardId);
             }
@@ -544,6 +662,7 @@ public sealed partial class FiefdomSystem
             Log($"{TownName(world, job.Town)}: {cold.Name} gave up reaching {job.TargetName} (walk too long; now {(CharacterTask)table.Next[slot].Task}, running {cold.Running?.Row}, held {PlayerOrders.Holds(world, slot)}); will try again later");
             if (PlayerOrders.Holds(world, slot) && !_hunts.ContainsKey(gc)) world.Commands.Enqueue(new StopCommand([gc]) { Tick = world.Tick + 1 });
             _captiveRetry[job.Target] = world.Tick + 900;
+            NoteReachFailure(world.Tick, job.Target, table.Next[ts].Position, TownName(world, job.Town), job.TargetName);
             _captiveJobs.Remove(guardId);
         }
     }

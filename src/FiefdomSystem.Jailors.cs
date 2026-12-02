@@ -728,7 +728,7 @@ public sealed partial class FiefdomSystem
         foreach (var site in world.Buildings.All)
         {
             if (!site.Complete || site.Owner != world.Player.Faction || TownOf(world, site) != town) continue;
-            if (world.Fixtures.Find(site.Id) is { Kind: FixtureKind.Cage } cage && FixtureRegistry.IsFree(table, cage) && !CageClaimedByGuard(site.Id))
+            if (world.Fixtures.Find(site.Id) is { Kind: FixtureKind.Cage } cage && FixtureRegistry.IsFree(table, cage) && !CageClaimedByGuard(site.Id) && !CageGivenUp(site.Id))
                 return cage;
         }
         return null;
@@ -764,7 +764,7 @@ public sealed partial class FiefdomSystem
             if (!hostile) continue;
 
             var cid = table.IdOf(s);
-            if (IsClaimedByOtherJailor(cid)) continue;
+            if (IsClaimedByOtherJailor(cid) || ReachGivenUp(cid, pos)) continue;
             if (d2 < bestD2) { best = cid; bestD2 = d2; }
         }
         return best;
@@ -935,7 +935,10 @@ public sealed partial class FiefdomSystem
                     }
                     else if (world.Tick > round.WalkLimit)
                     {
+                        if (round.CageId is { } failedCage) NoteCageFailure(world.Tick, failedCage, cold.Name);
                         FinishJailorRound(world, id, slot);
+                        // Set the captive down: nothing else would take them out of the jailor's arms.
+                        if (world.GiveOrder(c, TaskType.PutDownObject, point: table.Next[slot].Position).Verdict != OrderVerdict.Run) _carry?.LetGo(world, slot);
                     }
                     return;
                 }
@@ -955,6 +958,7 @@ public sealed partial class FiefdomSystem
                 }
                 else if (world.Tick > round.WalkLimit)
                 {
+                    NoteReachFailure(world.Tick, round.Target, table.Next[ts].Position, cold.Name, targetCold.Name);
                     FinishJailorRound(world, id, slot);
                 }
                 break;

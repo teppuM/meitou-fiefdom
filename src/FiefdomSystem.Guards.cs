@@ -438,6 +438,28 @@ public sealed partial class FiefdomSystem
     readonly Dictionary<ulong, int> _patrolStep = [];
 
     /// <summary>
+    /// Guards walking a leg Fiefdom's own patrol gave them (the on-shift loop, or an off-shift walk back to the guardhouse), by lasting id (not
+    /// saved). That walk is an order the game counts as held, so without this a patrolling guard looked busy to every chore that looks for a
+    /// free guard (caging, body clearing, first aid, fetching a kit, going to bed hurt) and was only ever free in the moment between two legs.
+    /// Each entry is the leg's goal; the leg only counts while the guard's current order is still a move to that point, so any order that
+    /// replaced it (the player's, another mod's, a hunt, a muster, a chore) counts as busy without every such place having to clear the entry.
+    /// Taken off when the leg ends, or when a chore, a fight or a muster takes the guard.
+    /// </summary>
+    readonly Dictionary<ulong, Vector3> _patrolWalks = [];
+
+    /// <summary>
+    /// Whether a character holds an order other than a Fiefdom patrol leg: a player's or another mod's order, or another Fiefdom errand. Chores
+    /// looking for a free guard skip these.
+    /// </summary>
+    bool HoldsOtherOrder(World world, int slot, ulong id)
+    {
+        if (!PlayerOrders.Holds(world, slot)) return false;
+        if (!_patrolWalks.TryGetValue(id, out var leg)) return true;
+        return world.Characters.Cold(slot)?.OrderQueue.Front is not { IsMove: true } front
+            || Vector2.DistanceSquared(new(front.Point.X, front.Point.Z), new(leg.X, leg.Z)) > 25f;
+    }
+
+    /// <summary>
     /// Appoints or clears a town's guard captain. Any living player-faction character standing in the town may be appointed.
     /// </summary>
     void AppointGuardCaptain(World world, PlayerTown town, TownState state, CharacterId character, double now)
@@ -519,8 +541,12 @@ public sealed partial class FiefdomSystem
                     if (!table.TryResolveNext(m, out int slot) || !table.Next[slot].Alive) continue;
                     if (table.Cold(slot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, LastingId.IsNone: false } cold) continue;
                     ulong id = cold.LastingId.Value;
-                    if (cold.InCombat || _treating.ContainsKey(id) || _kitTrips.ContainsKey(id) || _bedHealing.ContainsKey(id) || _corpseJobs.ContainsKey(id) || _captiveJobs.ContainsKey(id) || _hunts.ContainsKey(m)) continue;
-                    if (_pay.TryGetValue(id, out var pay) && pay.Unpaid > 0) continue;
+                    if (cold.InCombat || _treating.ContainsKey(id) || _kitTrips.ContainsKey(id) || _bedHealing.ContainsKey(id) || _corpseJobs.ContainsKey(id) || _captiveJobs.ContainsKey(id) || _hunts.ContainsKey(m)
+                        || (_pay.TryGetValue(id, out var pay) && pay.Unpaid > 0))
+                    {
+                        _patrolWalks.Remove(id);
+                        continue;
+                    }
 
                     bool onShift = hours switch
                     {
@@ -531,6 +557,7 @@ public sealed partial class FiefdomSystem
                     };
 
                     byte task = table.Next[slot].Task;
+                    if (!PlayerOrders.Holds(world, slot)) _patrolWalks.Remove(id);   // the last leg has ended
                     if (!onShift)
                     {
                         if (task == (byte)CharacterTask.Sleep || PlayerOrders.Holds(world, slot)) continue;
@@ -541,7 +568,7 @@ public sealed partial class FiefdomSystem
                         else if (Vector2.Distance(new(table.Next[slot].Position.X, table.Next[slot].Position.Z),
                                      new(house.Site.Position.X, house.Site.Position.Z)) > 80)
                         {
-                            world.GiveOrder(m, TaskType.MoveCusOrdered, point: house.Site.Position);
+                            if (world.GiveOrder(m, TaskType.MoveCusOrdered, point: house.Site.Position).Verdict == OrderVerdict.Run) _patrolWalks[id] = house.Site.Position;
                         }
                         continue;
                     }
@@ -557,7 +584,7 @@ public sealed partial class FiefdomSystem
                         ? (prev + 1) % waypoints.Count
                         : (int)(id % (ulong)waypoints.Count);
                     _patrolStep[id] = step;
-                    world.GiveOrder(m, TaskType.MoveCusOrdered, point: waypoints[step].Pos);
+                    if (world.GiveOrder(m, TaskType.MoveCusOrdered, point: waypoints[step].Pos).Verdict == OrderVerdict.Run) _patrolWalks[id] = waypoints[step].Pos;
                 }
             }
         }
@@ -627,6 +654,14 @@ public sealed partial class FiefdomSystem
                 _corpseJobs.Remove(guardId);
                 continue;
             }
+            if (_hunts.ContainsKey(gc) || (_residents.TryGetValue(guardId, out var hauler) && _mustered.ContainsKey(hauler.Town)))
+            {
+                // Taken by the captain's muster or a hunt: end the job now rather than let its walk run out and count against the body.
+                if (cold.Carrying == job.Corpse && world.GiveOrder(gc, TaskType.PutDownObject, point: table.Next[slot].Position).Verdict != OrderVerdict.Run)
+                    _carry?.LetGo(world, slot);
+                _corpseJobs.Remove(guardId);
+                continue;
+            }
 
             if (!table.TryResolveNext(job.Corpse, out int bslot) || !table.Next[bslot].Alive
                 || table.Cold(bslot) is not { Medical.Dead: true })
@@ -646,10 +681,17 @@ public sealed partial class FiefdomSystem
                     world.GiveOrder(gc, TaskType.MoveCusOrdered, point: dest);
                     continue;
                 }
+                if (table.Cold(bslot) is { CarriedBy.IsNone: false })
+                {
+                    // Someone else picked the body up first.
+                    _corpseJobs.Remove(guardId);
+                    continue;
+                }
                 if (world.Tick > job.WalkLimit)
                 {
                     if (PlayerOrders.Holds(world, slot)) world.Commands.Enqueue(new StopCommand([gc]) { Tick = world.Tick + 1 });
                     _corpseRetry[job.Corpse] = world.Tick + 900;
+                    NoteReachFailure(world.Tick, job.Corpse, table.Next[bslot].Position, cold.Name, job.CorpseName);
                     _corpseJobs.Remove(guardId);
                 }
                 continue;
@@ -700,6 +742,7 @@ public sealed partial class FiefdomSystem
                 var put = world.GiveOrder(gc, TaskType.PutDownObject, point: pos);
                 if (put.Verdict != OrderVerdict.Run) _carry?.LetGo(world, slot);
                 _corpseRetry[job.Corpse] = world.Tick + 900;
+                NoteCorpseCarryFailure(world.Tick, job.Corpse, pos, cold.Name, job.CorpseName);
                 _corpseJobs.Remove(guardId);
             }
         }
@@ -757,7 +800,7 @@ public sealed partial class FiefdomSystem
             foreach (var f in world.Fixtures.All)
             {
                 if (f.Kind != FixtureKind.Cage || f.Owner != world.Player.Faction || f.Occupant.IsNone) continue;
-                if (claimed.Contains(f.Occupant) || _corpseRetry.ContainsKey(f.Occupant)) continue;
+                if (claimed.Contains(f.Occupant) || _corpseRetry.ContainsKey(f.Occupant) || ReachGivenUp(f.Occupant, f.Position) || CorpseCarryGivenUp(f.Occupant, f.Position)) continue;
                 if (world.Buildings.Find(f.Id) is not { Complete: true } csite || TownOf(world, csite) != town.Number) continue;
                 if (!table.TryResolveNext(f.Occupant, out int s) || !table.Next[s].Alive) continue;
                 if (table.Cold(s) is not { Medical.Dead: true, Race.Carriable: true } body || !body.CarriedBy.IsNone) continue;
@@ -771,8 +814,8 @@ public sealed partial class FiefdomSystem
                 if (!table.Next[s].Alive || table.Cold(s) is not { IsPlayer: false, Medical.Dead: true, IsImprisoned: false } body) continue;
                 if (!body.CarriedBy.IsNone || !CarrySystem.CanBeLifted(body)) continue;
                 var cid = table.IdOf(s);
-                if (claimed.Contains(cid) || _corpseRetry.ContainsKey(cid)) continue;
                 var pos = table.Next[s].Position;
+                if (claimed.Contains(cid) || _corpseRetry.ContainsKey(cid) || ReachGivenUp(cid, pos) || CorpseCarryGivenUp(cid, pos)) continue;
                 if (Vector2.DistanceSquared(new(pos.X, pos.Z), centre) > r2) continue;
                 corpses.Add((cid, pos, body.Name, null));
                 claimed.Add(cid);
@@ -792,7 +835,7 @@ public sealed partial class FiefdomSystem
                 if (c.IsNone || _hunts.ContainsKey(c) || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) continue;
                 if (table.Cold(slot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold) continue;
                 if (cold.InCombat || !cold.Carrying.IsNone || table.Next[slot].Task == (byte)CharacterTask.Sleep) continue;
-                if (PlayerOrders.Holds(world, slot)) continue;
+                if (HoldsOtherOrder(world, slot, id)) continue;
                 var at = table.Next[slot].Position;
                 if (!InTown(at, town)) continue;
                 workers.Add((id, c, at));
