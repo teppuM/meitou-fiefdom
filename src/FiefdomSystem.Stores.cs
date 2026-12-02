@@ -288,6 +288,11 @@ public sealed partial class FiefdomSystem : IStorageFilter, IStoragePriority, ID
                 towns[squad.Id] = FindTown(world, townKey) is { } animalTown ? animalTown.Number : TownStores.NoTown;
                 continue;
             }
+            if (TownOfRoadTag(tag) is { } roadTown)
+            {
+                towns[squad.Id] = FindTown(world, roadTown) is { } caravanTown ? caravanTown.Number : TownStores.NoTown;
+                continue;
+            }
             if (SiteOfTag(tag) is not { } id) continue;
 
             towns[squad.Id] = world.Buildings.Find(id) is { } site && TownOf(world, site) is > 0 and var town ? town : TownStores.NoTown;

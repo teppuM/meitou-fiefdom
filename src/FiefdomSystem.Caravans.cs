@@ -32,6 +32,18 @@ public sealed class Caravan
     public bool Approved { get; set; }
     public List<ulong> Members { get; } = [];
     public SortedSet<ulong> Pinned { get; } = [];
+
+    /// <summary>
+    /// The leader died: the guards stay together and wait for a new trader. When a leader is only taken off the line, this stays false and
+    /// the caravan's guards not placed by hand go back to the pool once it is home.
+    /// </summary>
+    public bool WaitsForLeader { get; set; }
+
+    /// <summary>
+    /// The caravan's own person last seen leading its road squad, so the news says once when a guard takes over, whoever moved them to the
+    /// front (Fiefdom, or the game itself when a leader dies). Saved from format 25.
+    /// </summary>
+    public ulong RoadLead { get; set; }
 }
 
 public sealed partial class FiefdomSystem
@@ -131,6 +143,7 @@ public sealed partial class FiefdomSystem
         }
         seat.Leader = id;
         seat.Approved = false;
+        seat.WaitsForLeader = false;
         string name = _residents.TryGetValue(id, out var r) ? r.Name : "A trader";
         if (tell) TownOf(key).Tell(world.GameHours, $"{name} leads Caravan {seat.Number}; it waits until you send it out (Work tab, Caravan traders)");
         Log($"{key}: {name} leads caravan {seat.Number}");
@@ -369,6 +382,15 @@ public sealed partial class FiefdomSystem
             if (c.Leader != 0 && !_traders.ContainsKey(c.Leader)) { c.Leader = 0; c.Approved = false; _dirty = true; }
             int gone = c.Members.RemoveAll(m => !_caravanGuards.ContainsKey(m));
             if (gone > 0) { c.Pinned.RemoveWhere(m => !_caravanGuards.ContainsKey(m)); _dirty = true; }
+            // A trader taken off the line leaves their caravan to be dissolved once it is home: the guards not placed by hand go back to
+            // the pool, and those placed by hand keep the number for the next trader. A caravan whose trader died keeps everyone.
+            if (c.Leader == 0 && !c.WaitsForLeader && c.Members.Count > c.Pinned.Count
+                && FindTown(world, c.Town) is { } ctown && !CaravanAway(world, c, ctown))
+            {
+                c.Members.RemoveAll(m => !c.Pinned.Contains(m));
+                Log($"{ctown.Name}: Caravan {c.Number} has no trader; its guards go back to the pool");
+                _dirty = true;
+            }
             if (c.Leader == 0 && c.Members.Count == 0) { _caravans.RemoveAt(i); _dirty = true; }
         }
         _benchedGuards.RemoveWhere(id => !_caravanGuards.ContainsKey(id));
@@ -415,6 +437,8 @@ public sealed partial class FiefdomSystem
             w.Write(c.Number);
             w.Write(c.Leader);
             w.Write(c.Approved);
+            w.Write(c.WaitsForLeader);
+            w.Write(c.RoadLead);
             w.Write(c.Members.Count);
             foreach (ulong m in c.Members)
             {
@@ -427,13 +451,16 @@ public sealed partial class FiefdomSystem
         w.Write(_caravansFromOldSave);
     }
 
-    void ReadCaravans(BinaryReader r)
+    void ReadCaravans(BinaryReader r, int version)
     {
         for (int n = r.ReadInt32(); n > 0; n--)
         {
             var c = new Caravan { Town = r.ReadString(), Number = r.ReadInt32() };
             c.Leader = r.ReadUInt64();
             c.Approved = r.ReadBoolean();
+            // Before format 24, every caravan without a trader was one waiting for a new trader.
+            c.WaitsForLeader = version >= 24 ? r.ReadBoolean() : c.Leader == 0;
+            if (version >= 25) c.RoadLead = r.ReadUInt64();
             for (int m = r.ReadInt32(); m > 0; m--)
             {
                 ulong id = r.ReadUInt64();
@@ -455,6 +482,8 @@ public sealed partial class FiefdomSystem
             hasher.Add(c.Number);
             hasher.Add(c.Leader);
             hasher.Add(c.Approved ? 1 : 0);
+            hasher.Add(c.WaitsForLeader ? 1 : 0);
+            hasher.Add(c.RoadLead);
             foreach (ulong m in c.Members)
             {
                 hasher.Add(m);

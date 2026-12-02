@@ -1610,6 +1610,7 @@ public sealed partial class FiefdomSystem
                 ? $"{kc.Name} of faction {death.KillerFaction}" : death.KillerFaction >= 0 ? $"faction {death.KillerFaction}" : "no one";
             Log($"{r.Name} died: {death.Cause}, killed by {killer}");
             NotifyLentMemberDied(world, cold.SquadId, id, r.Town);
+            if (CaravanLedBy(id) is { } led) led.WaitsForLeader = true;
             var state = TownOf(r.Town);
             state.Tell(now, $"{r.Name} died");
             if (death.KillerFaction >= 0 && death.KillerFaction != world.Player.Faction) state.Killings.Add(now);

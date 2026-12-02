@@ -331,14 +331,14 @@ public sealed partial class FiefdomSystem
     /// game moves only between squads the player leads, so an independent squad at either end is led for that one move and independent again
     /// at once (only its independence changes; its AI, home and minds stay). True when the character is in <paramref name="to"/> after.
     /// </summary>
-    bool MoveTo(World world, CharacterId c, Squad to)
+    bool MoveTo(World world, CharacterId c, Squad to, int index = -1)
     {
         var table = world.Characters;
         if (_player is null || _ai is null || !table.TryResolveNext(c, out int slot) || table.Cold(slot) is not { } cold) return false;
         if (world.Squads.Find(cold.SquadId) is not { } from) return false;
         var flipped = new[] { from, to }.Where(s => s.Independent).Distinct().ToList();
         if (flipped.Count > 0) _ai.Inputs(world, [.. flipped.Select(s => (SimCommand)new SetSquadAutonomy(s.Id, true, Independent: false, Owner: ModId) { Tick = world.Tick })]);
-        _player.Inputs(world, [new MoveToSquadCommand(c, to.Id) { Tick = world.Tick }]);
+        _player.Inputs(world, [new MoveToSquadCommand(c, to.Id, index) { Tick = world.Tick }]);
         if (flipped.Count > 0) _ai.Inputs(world, [.. flipped.Select(s => (SimCommand)new SetSquadAutonomy(s.Id, true, Independent: true, Owner: ModId) { Tick = world.Tick })]);
         return table.TryResolveNext(c, out slot) && table.Cold(slot)?.SquadId == to.Id;
     }

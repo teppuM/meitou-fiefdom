@@ -612,7 +612,9 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void StepTraders(World world)
     {
-        if (world.Tick % 30 != 0 || (_traders.Count == 0 && _caravanGuards.Count == 0 && _caravans.Count == 0)) return;
+        if (world.Tick % 30 != 0) return;
+        StepRoadSquads(world);
+        if (_traders.Count == 0 && _caravanGuards.Count == 0 && _caravans.Count == 0) return;
         StepCaravans(world);
 
         var table = world.Characters;
