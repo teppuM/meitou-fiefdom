@@ -519,7 +519,7 @@ public sealed partial class FiefdomSystem
                     if (!table.TryResolveNext(m, out int slot) || !table.Next[slot].Alive) continue;
                     if (table.Cold(slot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, LastingId.IsNone: false } cold) continue;
                     ulong id = cold.LastingId.Value;
-                    if (cold.InCombat || _treating.ContainsKey(id) || _kitTrips.ContainsKey(id) || _bedHealing.ContainsKey(id) || _corpseJobs.ContainsKey(id) || _hunts.ContainsKey(m)) continue;
+                    if (cold.InCombat || _treating.ContainsKey(id) || _kitTrips.ContainsKey(id) || _bedHealing.ContainsKey(id) || _corpseJobs.ContainsKey(id) || _captiveJobs.ContainsKey(id) || _hunts.ContainsKey(m)) continue;
                     if (_pay.TryGetValue(id, out var pay) && pay.Unpaid > 0) continue;
 
                     bool onShift = hours switch
@@ -785,7 +785,7 @@ public sealed partial class FiefdomSystem
             {
                 if (resident.Town != state.Key) continue;
                 if (!IsGuard(id) && !_jailors.ContainsKey(id)) continue;
-                if (_corpseJobs.ContainsKey(id) || _treating.ContainsKey(id) || _kitTrips.ContainsKey(id)
+                if (_corpseJobs.ContainsKey(id) || _captiveJobs.ContainsKey(id) || _treating.ContainsKey(id) || _kitTrips.ContainsKey(id)
                     || _bedHealing.ContainsKey(id) || _jailorRounds.ContainsKey(id)) continue;
                 if (_pay.TryGetValue(id, out var pay) && pay.Unpaid > 0) continue;
                 var c = world.LastingIds.Find(new LastingId(id));

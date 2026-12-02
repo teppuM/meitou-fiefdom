@@ -728,7 +728,7 @@ public sealed partial class FiefdomSystem
         foreach (var site in world.Buildings.All)
         {
             if (!site.Complete || site.Owner != world.Player.Faction || TownOf(world, site) != town) continue;
-            if (world.Fixtures.Find(site.Id) is { Kind: FixtureKind.Cage } cage && FixtureRegistry.IsFree(table, cage))
+            if (world.Fixtures.Find(site.Id) is { Kind: FixtureKind.Cage } cage && FixtureRegistry.IsFree(table, cage) && !CageClaimedByGuard(site.Id))
                 return cage;
         }
         return null;
@@ -853,7 +853,7 @@ public sealed partial class FiefdomSystem
     {
         foreach (var r in _jailorRounds.Values)
             if (r.Target == target) return true;
-        return false;
+        return CaptiveClaimed(target);
     }
 
     static bool HasFoodItem(Inventory inv)

@@ -58,6 +58,7 @@ A code mod for [MeitouClient](https://meitou.kenshi.wiki) that turns one of your
 ### Jailors and town slavery
 
 - Build prisoner cages in town and assign **Jailors** on the Work tab (one per four cages). Jailors cage downed hostiles and escaped slaves and feed hungry prisoners and slaves from town stock.
+- Once a fight at a town with cages is over (ten quiet seconds), its free guards carry every living enemy left knocked out in town or just outside it (up to the walls and gates) into the empty cages, each guard taking the nearest one, with a news line for each. Enemies are the factions hostile to you, races the town attacks on sight, escaped slaves, and anyone seen fighting your people near the town in the last ten minutes, so raiders whose faction is not formally hostile are caged too. No jailor is needed for this.
 - Switch **Enslave caged prisoners** on in the **Policies** tab to have jailors strip worn gear into town stock, shave heads, equip locked shackles, dress prisoners in any configured slave uniform, let them out by day to work open town machines for free, and lock them back into cages at night.
 - Enslaved workers stay out of your faction and are not attacked by your guards while obedient. If no conscious jailor is on duty while slaves are outside their cages, they will try to escape after a short time unwatched. Free any slave from the **Residents** tab or by right-clicking them (**Free slave**).
 

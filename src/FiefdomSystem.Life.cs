@@ -141,6 +141,7 @@ public sealed partial class FiefdomSystem
                 // Prisoners, the carried and anyone held in a fixture are no threat. An enemy outside the town counts only for its first minute
                 // there; one that comes inside the town or fights inside it always counts.
                 if (captain && cold.Medical is { Incapacitated: false } && !cold.IsImprisoned && cold.CarriedBy.IsNone
+                    && !(cold.SlaveState == 1 && cold.SlaveOwner == playerFaction)
                     && cold.InSomething != Meitou.Simulation.Locks.HeldState.Imprisoned)
                 {
                     if (cold.InCombat && d2 <= r2) hostiles.Add((i, at, cold.Faction));

@@ -157,6 +157,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     readonly ProductionSystem? _production;
     readonly TradeSystem? _trade;
     readonly Meitou.Simulation.Carrying.CarrySystem? _carry;
+    readonly Meitou.Simulation.Combat.CombatSystem? _combat;
 
     /// <summary>
     /// A system for one world.
@@ -172,6 +173,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _production = context.Find<ProductionSystem>();
         _trade = context.Find<TradeSystem>();
         _carry = context.Find<Meitou.Simulation.Carrying.CarrySystem>();
+        _combat = context.Find<Meitou.Simulation.Combat.CombatSystem>();
         JobOffers.Bind(_player);
     }
 
@@ -405,6 +407,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     public void SlowWorld(World world)
     {
         bool settle = world.Tick % SettlerEvery == 0;
+        if (_captiveJobs.Count > 0) CatchCaptivePickups(world);
         if (settle)
         {
             KeyOldTowns(world);
@@ -413,6 +416,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             StepJailors(world);
             StepSlaves(world);
             StepCorpseDisposal(world);
+            StepCaptives(world);
             StepTraders(world);
             StepAnimals(world);
         }
@@ -481,6 +485,10 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _rounds.Clear();
         _cosmeticWalking.Clear();
         _jailorRounds.Clear();
+        _captiveJobs.Clear();
+        _captiveRetry.Clear();
+        _foughtTown.Clear();
+        _lastFight.Clear();
         _slaveUnwatchedSince.Clear();
         _traderCooldown.Clear();
         _caravanReturnWalk.Clear();
@@ -725,6 +733,10 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _cosmeticWalking.Clear();
         _jailors.Clear();
         _jailorRounds.Clear();
+        _captiveJobs.Clear();
+        _captiveRetry.Clear();
+        _foughtTown.Clear();
+        _lastFight.Clear();
         _slaves.Clear();
         _slaveUnwatchedSince.Clear();
         _townSlaveIds = [];
