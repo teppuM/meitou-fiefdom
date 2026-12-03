@@ -459,11 +459,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
                 HandInJobUniform(world, cold, res.Town, oldKey);
         }
         if (_holders.Remove(id)) DropGiven(world, id);
-        if (_runners.ContainsKey(id)) StopRunner(world, id);
-        if (_jailors.ContainsKey(id)) StopJailor(world, id);
-        if (_traders.ContainsKey(id)) StopTrader(world, id);
-        if (_caravanGuards.ContainsKey(id)) StopCaravanGuard(world, id);
-        if (_handlers.ContainsKey(id)) StopHandler(world, id);
+        StopRoles(world, id);
     }
 
     #endregion

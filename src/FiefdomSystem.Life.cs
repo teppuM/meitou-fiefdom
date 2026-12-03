@@ -366,7 +366,12 @@ public sealed partial class FiefdomSystem
 
             string line = _pay.GetValueOrDefault(id)?.Unpaid > 0 ? "My wages are late."
                 : medical.Hunger < Hungry ? "I could do with a meal."
-                : Pick(IsGuard(id) ? GuardGreetings : _holders.ContainsKey(id) || _runners.ContainsKey(id) ? WorkerGreetings : Greetings, id, day);
+                : Pick(RoleOf(id) switch
+                {
+                    TownRole.Guard => GuardGreetings,
+                    TownRole.Post or TownRole.Porter or TownRole.Jailor or TownRole.Trader or TownRole.CaravanGuard or TownRole.BeastHandler => WorkerGreetings,
+                    TownRole.None => Greetings,
+                }, id, day);
             world.Bark(c, line);
             Log($"{r.Name} greeted your people: \"{line}\"");
             _greeted[id] = day;

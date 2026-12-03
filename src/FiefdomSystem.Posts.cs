@@ -426,7 +426,13 @@ public sealed partial class FiefdomSystem
     TownRole RoleOf(ulong id) =>
         _holders.ContainsKey(id) ? TownRole.Post
         : IsGuard(id) ? TownRole.Guard
-        : _runners.ContainsKey(id) ? TownRole.Porter
+        : OtherRoleOf(id);
+
+    /// <summary>
+    /// The role without a post or guard's bed of its own that resident <paramref name="id"/> holds, or none.
+    /// </summary>
+    TownRole OtherRoleOf(ulong id) =>
+        _runners.ContainsKey(id) ? TownRole.Porter
         : _jailors.ContainsKey(id) ? TownRole.Jailor
         : _traders.ContainsKey(id) ? TownRole.Trader
         : _caravanGuards.ContainsKey(id) ? TownRole.CaravanGuard
@@ -448,6 +454,28 @@ public sealed partial class FiefdomSystem
     };
 
     /// <summary>
+    /// Stops whatever role without a post of its own resident <paramref name="id"/> holds (porter, jailor, trader, caravan guard, beast handler),
+    /// one after another should an old save have left two; a post and a guard's bed are left to their own callers.
+    /// </summary>
+    void StopRoles(World world, ulong id)
+    {
+        for (int guard = 0; guard < 8; guard++)
+        {
+            Action<World, ulong>? stop = OtherRoleOf(id) switch
+            {
+                TownRole.Porter => StopRunner,
+                TownRole.Jailor => StopJailor,
+                TownRole.Trader => StopTrader,
+                TownRole.CaravanGuard => StopCaravanGuard,
+                TownRole.BeastHandler => StopHandler,
+                TownRole.None or TownRole.Post or TownRole.Guard => null,
+            };
+            if (stop is null) return;
+            stop(world, id);
+        }
+    }
+
+    /// <summary>
     /// Whether a resident has work: any role.
     /// </summary>
     bool HasRole(ulong id) => RoleOf(id) != TownRole.None;
@@ -466,11 +494,7 @@ public sealed partial class FiefdomSystem
             case AddWorker add:
                 ulong id = add.Character.IsNone ? IdleResidents(world, key).FirstOrDefault() : ResidentLasting(world, add.Character);
                 if (id == 0 || _residents[id].Town != key || IsGuard(id)) return true;
-                if (_runners.ContainsKey(id)) StopRunner(world, id);
-                if (_jailors.ContainsKey(id)) StopJailor(world, id);
-                if (_traders.ContainsKey(id)) StopTrader(world, id);
-                if (_caravanGuards.ContainsKey(id)) StopCaravanGuard(world, id);
-                if (_handlers.ContainsKey(id)) StopHandler(world, id);
+                StopRoles(world, id);
                 string? oldJobKey = JobUniformKeyOf(world, id);
                 _holders.Remove(id, out var before);
                 if (!AddToLine(world, town, key, add.Line, id) && before is not null) _holders[id] = before;
