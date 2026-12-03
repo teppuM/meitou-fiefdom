@@ -65,7 +65,8 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     const string OldTag = "town";
 
     /// <summary>
-    /// The save data's format number (1..20: prior formats; 21: per-job and slave uniforms; 22: town animals and beast handlers).
+    /// The save data's format number. Each format adds to the one before and older ones still load; FEATURES.md "How it is built" lists what
+    /// each adds.
     /// </summary>
     const int SaveVersion = 28;
 

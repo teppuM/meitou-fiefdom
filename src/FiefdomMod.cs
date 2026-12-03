@@ -50,7 +50,7 @@ public sealed class FiefdomMod : IMod
         AddRow(context, "Fiefdom: plan a shop counter in homes (testing)", CounterNow, hasField: true);
         AddRow(context, "Fiefdom: put food in town stock (testing)", FoodNow, hasField: true);
         AddRow(context, "Fiefdom: plan two beds in each guardhouse (testing)", GuardBedsNow);
-        AddRow(context, "Fiefdom: bring visitors now (testing)", VisitorsNow);
+        AddRow(context, "Fiefdom: bring visitors now (testing)", VisitorsNow, hasField: true);
         AddRow(context, "Fiefdom: put first aid kits in town stock (testing)", KitsNow, hasField: true);
         AddRow(context, "Fiefdom: log what townspeople are doing", MindsNow);
         AddRow(context, "Fiefdom: set relations with a faction (testing)", RelationNow, hasField: true);
@@ -79,6 +79,20 @@ public sealed class FiefdomMod : IMod
         AddRow(context, "Fiefdom: add a patrol leader (testing)", context => AddToLineNow(context, PostKind.PatrolLeader));
         AddRow(context, "Fiefdom: add a road guard (testing)", context => AddToLineNow(context, PostKind.RoadGuard));
         AddRow(context, "Fiefdom: add a jailor (testing)", context => AddToLineNow(context, PostKind.Jailor));
+        AddRow(context, "Fiefdom: add a guard to the first guardhouse, by name (testing)", context =>
+        {
+            string name = context.Field.Trim();
+            foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+            {
+                if (town.Lines.FirstOrDefault(l => l.Kind == PostKind.Guard) is not { } line) continue;
+                var guards = new HashSet<CharacterId>(town.Lines.Where(l => l.Kind == PostKind.Guard).SelectMany(l => l.Holders).Select(h => h.Id));
+                var who = town.People.FirstOrDefault(p => !guards.Contains(p.Id) && p.Name.Contains(name, StringComparison.OrdinalIgnoreCase));
+                if (who is null) return "No such townsperson.";
+                context.Enqueue(new AddWorker(town.Number, line.Key, who.Id) { Tick = context.Tick });
+                return $"{town.Name}: adding {who.Name} to {line.Name}.";
+            }
+            return "No Fiefdom town.";
+        }, hasField: true);
         AddRow(context, "Fiefdom: set every road patrol's road, nearest town first (testing)", SetPatrolRoadsNow, hasField: true);
         AddRow(context, "Fiefdom: arrange road patrols evenly (testing)", context =>
         {
@@ -121,6 +135,7 @@ public sealed class FiefdomMod : IMod
         AddRow(context, "Fiefdom: make a townsperson steward, by name or the first idle (testing)", StewardByNameNow, hasField: true);
         AddRow(context, "Fiefdom: log the steward and the prisoners (testing)", LogStewardNow);
         AddRow(context, "Fiefdom: sentence a prisoner: none, keep, enslave or free, and its number (testing)", SentenceNow, hasField: true);
+        AddRow(context, "Fiefdom: send the selected character to an inn bed (testing)", InnBedNow, hasField: true);
         context.Log($"{FiefdomSystem.RuleRecords.Count} buildings can take rules, {FiefdomSystem.StorageRecords.Count} are storage; {settlers}");
     }
 
@@ -283,11 +298,23 @@ public sealed class FiefdomMod : IMod
     }
 
     /// <summary>
-    /// The F10 row for testing: every Fiefdom town's next visitors are due now.
+    /// The F10 row for testing: every Fiefdom town's next visitors are due now, as a group of at least the field's number of people when given.
     /// </summary>
+    static string InnBedNow(DebugCommandContext context)
+    {
+        // The field may name any character by id ("slot.generation", as the channel's c:slot.gen), townspeople included.
+        var parts = context.Field.Trim().Split('.');
+        CharacterId who = parts.Length == 2 && int.TryParse(parts[0], out int slot) && int.TryParse(parts[1], out int gen) ? new CharacterId(slot, gen)
+            : context.Selected.Count > 0 ? context.Selected[0] : CharacterId.None;
+        if (who.IsNone) return "Select one of your characters first, or give a character id (slot.generation).";
+        foreach (int town in FiefdomSystem.View.Towns) context.Enqueue(new TakeInnBed(town, who) { Tick = context.Tick });
+        return "Sending the selected character to a free inn bed.";
+    }
+
     static string VisitorsNow(DebugCommandContext context)
     {
-        foreach (int town in FiefdomSystem.View.Towns) context.Enqueue(new BringVisitors(town) { Tick = context.Tick });
+        int min = int.TryParse(context.Field.Trim(), out int n) ? n : 0;
+        foreach (int town in FiefdomSystem.View.Towns) context.Enqueue(new BringVisitors(town, min) { Tick = context.Tick });
         return "Visitors are due now in every town open to the public.";
     }
 

@@ -95,9 +95,15 @@ public sealed record PlanGuardBeds(int Town) : SettlerCommand;
 public sealed record PlanGuardFurniture(int Town, string Record, Vector3 Offset) : SettlerCommand;
 
 /// <summary>
-/// For testing: the town's next visitors are due now (they come once the town is open to the public).
+/// For testing: the town's next visitors are due now (they come once the town is open to the public), drawn from groups of at least
+/// <paramref name="MinSize"/> people when it is above 0.
 /// </summary>
-public sealed record BringVisitors(int Town) : SettlerCommand;
+public sealed record BringVisitors(int Town, int MinSize = 0) : SettlerCommand;
+
+/// <summary>
+/// For testing: sends <paramref name="Character"/> to the first free bed of the town's inns, so the inn is full when visitors come.
+/// </summary>
+public sealed record TakeInnBed(int Town, CharacterId Character) : SettlerCommand;
 
 /// <summary>
 /// For bug reports: logs what every resident and guard is doing (squad role, goal, task), once. Changes nothing in the game.
@@ -194,6 +200,11 @@ public sealed partial class FiefdomSystem
     /// The towns whose next group or visitors a testing row asked for now (by key, not saved): that group is made close by.
     /// </summary>
     readonly HashSet<string> _hurry = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The towns whose next visitors a testing row asked to come as a group of at least this many (by key, not saved; used once).
+    /// </summary>
+    readonly Dictionary<string, int> _hurryMinSize = new(StringComparer.Ordinal);
 
     /// <summary>
     /// The mod's random purpose (set when the mod starts).
@@ -296,6 +307,7 @@ public sealed partial class FiefdomSystem
             PlanGuardBeds c => c.Town,
             PlanGuardFurniture c => c.Town,
             BringVisitors c => c.Town,
+            TakeInnBed c => c.Town,
             LogMinds c => c.Town,
             TakePosts c => c.Town,
             PlanFurniture c => c.Town,
@@ -363,11 +375,21 @@ public sealed partial class FiefdomSystem
             case LogMinds:
                 LogTownspeople(world);
                 break;
-            case BringVisitors:
+            case BringVisitors bring:
                 ReplaceTravelling(world, state, visiting: true);
                 state.NextVisit = world.GameHours;
                 _hurry.Add(state.Key);
+                if (bring.MinSize > 0) _hurryMinSize[state.Key] = bring.MinSize;
+                else _hurryMinSize.Remove(state.Key);
                 Log($"{town.Name}: visitors due now (testing){(town.Public ? "" : "; the town is not open to the public")}");
+                break;
+            case TakeInnBed take:
+                if (OpenInns(world, town) is [var (inn, free), ..])
+                {
+                    world.GiveOrder(take.Character, TaskType.UseBed, site: free[0].Id);
+                    Log($"{town.Name}: sent {(world.Characters.TryResolveNext(take.Character, out int bedSlot) ? world.Characters.Cold(bedSlot)?.Name : "?")} to bed {free[0].Id} at {inn.Name} (testing)");
+                }
+                else Log($"{town.Name}: no inn with a free bed (testing)");
                 break;
             case PlanGuardBeds when _construction is not null:
                 var beds = new List<Meitou.Simulation.Construction.PlannedBuilding>();
@@ -1234,6 +1256,7 @@ public sealed partial class FiefdomSystem
     bool Bring(World world, PlayerTown town, TownState state, int beds, int room = int.MaxValue, bool visiting = false)
     {
         var candidates = Candidates(world, town, state, beds, room, visiting);
+        if (visiting && _hurryMinSize.Remove(state.Key, out int minSize)) candidates.RemoveAll(c => c.Template.MinSize < minSize);
         if (candidates.Count == 0)
         {
             Log($"{town.Name}: no group in {RegionOf(town)?.Name ?? "this region"} may come now");

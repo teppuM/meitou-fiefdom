@@ -94,6 +94,11 @@ public sealed partial class FiefdomSystem
     readonly Dictionary<string, double> _lastMusterNews = new(StringComparer.Ordinal);
 
     /// <summary>
+    /// When each town last logged that its captain could muster nobody (game hours; log only, not saved).
+    /// </summary>
+    readonly Dictionary<string, double> _lastMusterNone = new(StringComparer.Ordinal);
+
+    /// <summary>
     /// Sets a town's attack-on-sight rule for a race.
     /// </summary>
     void Apply(World world, PlayerTown town, TownState state, SetAttackOnSight command)
@@ -139,12 +144,13 @@ public sealed partial class FiefdomSystem
                     if (d2 <= r2 && world.Squads.Find(cold.SquadId) is { Independent: false } squad && !squad.ModTags.ContainsKey(ModId)) mine.Add(at);
                     continue;
                 }
-                if (cold.Race?.StringId is { } outsiderRace && d2 <= r2) outsiders.Add((i, outsiderRace, d2));
-                // Prisoners, the carried and anyone held in a fixture are no threat. An enemy outside the town counts only for its first minute
-                // there; one that comes inside the town or fights inside it always counts.
-                if (watch && cold.Medical is { Incapacitated: false } && !cold.IsImprisoned && cold.CarriedBy.IsNone
-                    && !(cold.SlaveState == 1 && cold.SlaveOwner == playerFaction)
-                    && cold.InSomething != Meitou.Simulation.Locks.HeldState.Imprisoned)
+                // Prisoners, the carried, anyone held in a fixture and the player's own slaves are no threat, and the guards never go after them
+                // on sight either. An enemy outside the town counts only for its first minute there; one that comes inside the town or fights
+                // inside it always counts.
+                bool held = cold.IsImprisoned || !cold.CarriedBy.IsNone || (cold.SlaveState == 1 && cold.SlaveOwner == playerFaction)
+                    || cold.InSomething == Meitou.Simulation.Locks.HeldState.Imprisoned;
+                if (!held && cold.Race?.StringId is { } outsiderRace && d2 <= r2) outsiders.Add((i, outsiderRace, d2));
+                if (watch && cold.Medical is { Incapacitated: false } && !held)
                 {
                     if (cold.InCombat && d2 <= r2) hostiles.Add((i, at, cold.Faction));
                     else if (AggroSystem.IsEnemy(_aggro!.Relations, playerFaction, cold.Faction))
@@ -270,20 +276,39 @@ public sealed partial class FiefdomSystem
 
         var charTable = world.Characters;
         var mustered = new List<CharacterId>();
+        List<string>? left = null;
         foreach (var house in Guardhouses(world, town))
         {
             foreach (var squad in house.Squads)
                 foreach (var m in squad.Members)
                 {
                     if (!charTable.TryResolveNext(m, out int s) || !charTable.Next[s].Alive) continue;
-                    if (charTable.Cold(s) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold) continue;
-                    if (cold.InCombat || charTable.Next[s].Task == (byte)CharacterTask.Treat) continue;
+                    if (charTable.Cold(s) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold)
+                    {
+                        if (charTable.Cold(s) is { } other)
+                            (left ??= []).Add($"{other.Name} ({(other.Medical is { Dead: false, Incapacitated: false } ? "not yours" : "down")})");
+                        continue;
+                    }
+                    if (cold.InCombat || charTable.Next[s].Task == (byte)CharacterTask.Treat)
+                    {
+                        (left ??= []).Add($"{cold.Name} ({(cold.InCombat ? "fighting" : "bandaging")})");
+                        continue;
+                    }
                     if (!cold.LastingId.IsNone) _patrolWalks.Remove(cold.LastingId.Value);   // the rally walk is not a patrol leg
                     world.GiveOrder(m, TaskType.MoveCusOrdered, point: rally);
                     mustered.Add(m);
                 }
         }
-        if (mustered.Count == 0) return;
+        if (mustered.Count == 0)
+        {
+            // Nobody could come: say who and why, once a game hour while it lasts (this runs every two seconds with no muster recorded).
+            if (left is not null && (!_lastMusterNone.TryGetValue(state.Key, out double lastNone) || world.GameHours - lastNone >= 1.0))
+            {
+                _lastMusterNone[state.Key] = world.GameHours;
+                Log($"{town.Name}: Guard Captain {captain.Name} could muster nobody against {hostiles.Count} hostile(s); left to it: {string.Join(", ", left)}");
+            }
+            return;
+        }
 
         _mustered[state.Key] = new Muster { Guards = mustered, Rally = rally, LastSeen = world.Tick };
         world.Bark(captain.Id, gate is not null ? "To arms! Muster at the gates!" : "To arms! Defend the town!");
@@ -294,7 +319,8 @@ public sealed partial class FiefdomSystem
             state.Tell(world.GameHours, $"Guard Captain {captain.Name} mustered {mustered.Count} guard{(mustered.Count == 1 ? "" : "s")} to {where}");
             _dirty = true;
         }
-        Log($"{town.Name}: Guard Captain {captain.Name} mustered {mustered.Count} guard(s) toward {(gate is not null ? gate.Name : "perimeter")} against {hostiles.Count} hostile(s)");
+        Log($"{town.Name}: Guard Captain {captain.Name} mustered {mustered.Count} guard(s) toward {(gate is not null ? gate.Name : "perimeter")} against {hostiles.Count} hostile(s)"
+            + (left is null ? "" : $"; left to it: {string.Join(", ", left)}"));
     }
 
     /// <summary>

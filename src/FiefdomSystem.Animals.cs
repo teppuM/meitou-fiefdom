@@ -564,9 +564,14 @@ public sealed partial class FiefdomSystem
                 _lastBill[key] = (bill.Paid, bill.Unpaid + 1);
                 if (pay.Unpaid >= 3 && CanLeaveOrEvict(world, id))
                 {
+                    TownOf(key).Tell(world.GameHours, $"{r.Name} left the town: unpaid three days running");
                     StopHandler(world, id);
                     _pay.Remove(id);
                     Evict(world, c);
+                }
+                else
+                {
+                    TownOf(key).Tell(world.GameHours, $"{r.Name} went unpaid and stopped working");
                 }
             }
         }
@@ -1143,7 +1148,12 @@ public sealed partial class FiefdomSystem
                 _handlerRounds.Remove(id);
                 continue;
             }
-            if (_pay.GetValueOrDefault(id)?.Unpaid > 0) continue;
+            if (_pay.GetValueOrDefault(id)?.Unpaid > 0)
+            {
+                // Unpaid: stop now, mid-round too, rather than stand frozen in the job until paid.
+                if (_handlerRounds.ContainsKey(id)) EndHandlerRound(world, id, slot, cold);
+                continue;
+            }
             if (cold.InCombat || cold.Medical.Incapacitated) continue;
             if (FindTown(world, key) is not { } town) continue;
 
