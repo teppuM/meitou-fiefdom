@@ -646,6 +646,18 @@ sealed class FiefdomUi : IUiExtension
             case "caravan-arrange" when town is not null:
                 Send(new ArrangeCaravans(town.Number) { Tick = 0 });
                 break;
+            case "patrol-road" when town is not null && ActiveLine(town) is { } pline && Pick(pline.Holders, Number(value)) is { Group: > 0 } pleader:
+                Send(new SetPatrolRoad(town.Number, pleader.Group, NextPatrolRoad(town, pline.Patrols.FirstOrDefault(pt => pt.Number == pleader.Group)?.Road ?? "")) { Tick = 0 });
+                break;
+            case "patrol-cycle" when town is not null && ActiveLine(town) is { } rline && Pick(rline.Holders, Number(value)) is { } rguard:
+                Send(new SetRoadGuardPatrol(town.Number, rguard.Id, NextPatrol(rline.Patrols, rguard.Group)) { Tick = 0 });
+                break;
+            case "patrol-arrange" when town is not null:
+                Send(new ArrangePatrols(town.Number) { Tick = 0 });
+                break;
+            case "patrol-defend" when town is not null && ActiveLine(town) is { } dline:
+                Send(new SetPatrolsDefend(town.Number, !dline.PatrolsDefend) { Tick = 0 });
+                break;
             case "trader-dest" when town is not null:
                 string nextDest = NextTradeDestination(town);
                 Send(new SetTraderDestination(town.Number, nextDest) { Tick = 0 });
@@ -687,11 +699,49 @@ sealed class FiefdomUi : IUiExtension
     /// </summary>
     static int NextCaravan(IReadOnlyList<CaravanLine> caravans, int current)
     {
-        if (caravans.Count == 0) return 0;
-        if (current == 0) return caravans[0].Number;
+        // The caravans at home after the current one in number order, then none (0), then round again; those out are skipped, as a move into
+        // one is refused.
+        int start = 0;
         for (int i = 0; i < caravans.Count; i++)
-            if (caravans[i].Number == current) return i + 1 < caravans.Count ? caravans[i + 1].Number : 0;
-        return caravans[0].Number;
+            if (caravans[i].Number == current) start = i + 1;
+        for (int i = start; i < caravans.Count; i++)
+            if (!caravans[i].Away) return caravans[i].Number;
+        if (current != 0) return 0;
+        for (int i = 0; i < caravans.Count; i++)
+            if (!caravans[i].Away) return caravans[i].Number;
+        // Every caravan is out: name the first, so the move is refused with the reason rather than keeping the guard out of every caravan.
+        return caravans.Count > 0 ? caravans[0].Number : 0;
+    }
+
+    /// <summary>
+    /// The Road patrol after <paramref name="current"/> in number order, then none (0), then the first again.
+    /// </summary>
+    static int NextPatrol(IReadOnlyList<PatrolLine> patrols, int current)
+    {
+        // The patrols at home after the current one in number order, then none (0), then round again; those out are skipped, as a move into one
+        // is refused.
+        int start = 0;
+        for (int i = 0; i < patrols.Count; i++)
+            if (patrols[i].Number == current) start = i + 1;
+        for (int i = start; i < patrols.Count; i++)
+            if (!patrols[i].Away) return patrols[i].Number;
+        if (current != 0) return 0;
+        for (int i = 0; i < patrols.Count; i++)
+            if (!patrols[i].Away) return patrols[i].Number;
+        // Every patrol is out: name the first, so the move is refused with the reason rather than keeping the guard out of every patrol.
+        return patrols.Count > 0 ? patrols[0].Number : 0;
+    }
+
+    /// <summary>
+    /// The town after <paramref name="current"/> among the towns a patrol may walk to (nearest first), then no road, then the nearest again.
+    /// </summary>
+    static string NextPatrolRoad(TownView town, string current)
+    {
+        if (town.TradeTowns.Count == 0) return "";
+        if (current.Length == 0) return town.TradeTowns[0].Id;
+        for (int i = 0; i < town.TradeTowns.Count; i++)
+            if (town.TradeTowns[i].Id == current) return i + 1 < town.TradeTowns.Count ? town.TradeTowns[i + 1].Id : "";
+        return "";
     }
 
     static string NextTradeDestination(TownView town)
@@ -776,7 +826,7 @@ sealed class FiefdomUi : IUiExtension
     static int WorkCategoryOf(WorkLine line) => line.Kind switch
     {
         PostKind.Counter => 2,
-        PostKind.Guard or PostKind.Turret => 3,
+        PostKind.Guard or PostKind.Turret or PostKind.PatrolLeader or PostKind.RoadGuard => 3,
         PostKind.Runner or PostKind.Jailor or PostKind.Trader or PostKind.CaravanGuard or PostKind.BeastHandler => 4,
         PostKind.AnimalRole or PostKind.AnimalOffer => 5,
         _ => 1,
@@ -970,7 +1020,7 @@ sealed class FiefdomUi : IUiExtension
         var visLines = WrapText(visNote, maxVisChars).ToList();
         float summaryH = 128f + Math.Max(1, visLines.Count) * 18f;
         var summary = MakeCard(keys, "ov-summary", "TOWN SUMMARY", town.Region, 0f, y, colW, summaryH);
-        int totalPlaces = town.Lines.Sum(l => l.Kind == PostKind.CaravanGuard ? l.Holders.Count : l.Capacity);
+        int totalPlaces = town.Lines.Sum(l => l.Kind is PostKind.CaravanGuard or PostKind.RoadGuard ? l.Holders.Count : l.Capacity);
         int filledPlaces = town.Lines.Sum(l => l.Holders.Count);
         float sy = 28f;
         sy = AddKvRow(summary, keys, "ov-s-bld", sy, 0, "Buildings", $"{counts.Buildings} ({counts.Homes} homes, {counts.Storehouses} storehouses)");
@@ -1178,7 +1228,7 @@ sealed class FiefdomUi : IUiExtension
         {
             var line = town.Lines[i];
             if (s_workCat > 0 && WorkCategoryOf(line) != s_workCat) continue;
-            if (s_workFilter == 1 && line.Kind != PostKind.CaravanGuard && line.Holders.Count >= line.Capacity) continue;
+            if (s_workFilter == 1 && line.Kind is not (PostKind.CaravanGuard or PostKind.RoadGuard) && line.Holders.Count >= line.Capacity) continue;
             if (s_workFilter == 2 && line.Holders.Count == 0) continue;
             if (q.Length > 0
                 && !line.Name.Contains(q, StringComparison.OrdinalIgnoreCase)
@@ -1301,7 +1351,7 @@ sealed class FiefdomUi : IUiExtension
                 });
 
                 // Shift / Duty cell (keeps work-hours-{i} ID for test harness)
-                bool fixedHours = line.Kind is PostKind.Runner or PostKind.Jailor or PostKind.Trader or PostKind.CaravanGuard or PostKind.BeastHandler or PostKind.AnimalRole or PostKind.AnimalOffer;
+                bool fixedHours = line.Kind is PostKind.Runner or PostKind.Jailor or PostKind.Trader or PostKind.CaravanGuard or PostKind.BeastHandler or PostKind.AnimalRole or PostKind.AnimalOffer or PostKind.RoadGuard;
                 if (line.Kind == PostKind.Guard)
                 {
                     row.Children.Add(new UiNode(keys.Node($"work-hours-{i}"), UiNodeKind.Button)
@@ -1314,7 +1364,7 @@ sealed class FiefdomUi : IUiExtension
                 {
                     row.Children.Add(new UiNode(keys.Node($"work-hours-{i}"), UiNodeKind.Label)
                     {
-                        Placement = P(74f, 22f, Right: 92f, Top: 3f), Style = keys.Note, Text = "All day",
+                        Placement = P(74f, 22f, Right: 92f, Top: 3f), Style = keys.Note, Text = line.Kind == PostKind.RoadGuard ? "As patrol" : "All day",
                     });
                 }
                 else
@@ -1333,7 +1383,7 @@ sealed class FiefdomUi : IUiExtension
                     Enabled = line.Holders.Count > 0,
                 });
 
-                bool unlimited = line.Kind == PostKind.CaravanGuard;
+                bool unlimited = line.Kind is PostKind.CaravanGuard or PostKind.RoadGuard;
                 string countHex = line.Holders.Count == 0 ? HexDim : (!unlimited && line.Holders.Count >= line.Capacity ? HexGood : HexGold);
                 string countText = unlimited ? $"{countHex}{line.Holders.Count}" : $"{countHex}{line.Holders.Count}/{line.Capacity}";
                 row.Children.Add(new UiNode(keys.Node($"work-n-{i}"), UiNodeKind.Label)
@@ -1375,7 +1425,7 @@ sealed class FiefdomUi : IUiExtension
 
     static void BuildWorkInspector(UiNode into, Keys keys, TownView town, WorkLine line)
     {
-        bool unlimited = line.Kind == PostKind.CaravanGuard;
+        bool unlimited = line.Kind is PostKind.CaravanGuard or PostKind.RoadGuard;
         bool isAnimal = line.Kind is PostKind.AnimalRole or PostKind.AnimalOffer;
         bool isGuard = line.Kind == PostKind.Guard;
 
@@ -1487,6 +1537,39 @@ sealed class FiefdomUi : IUiExtension
         {
             into.Children.Add(MakeShiftRow(keys, line.Hours));
         }
+        else if (line.Kind == PostKind.PatrolLeader)
+        {
+            into.Children.Add(MakeShiftRow(keys, line.Hours));
+            var defendRow = new UiNode(keys.Node("insp-patrol-defend")) { Placement = P(UiLength.Fill, 24f), Pickable = false };
+            defendRow.Children.Add(new UiNode(keys.Node("insp-patrol-defend-lbl"), UiNodeKind.Label)
+            {
+                Placement = P(new UiLength(-72f, 1f), 22f, 0f, 1f), Style = keys.Text, Text = "Come home to defend the town in a raid",
+            });
+            defendRow.Children.Add(new UiNode(keys.Node("people-patrol-defend"), UiNodeKind.Button)
+            {
+                Placement = P(66f, 22f, Right: 0f, Top: 1f), Style = line.PatrolsDefend ? keys.SmallChosen : keys.Small,
+                Text = line.PatrolsDefend ? "On" : "Off", Action = keys.Do, Argument = "patrol-defend",
+            });
+            into.Children.Add(defendRow);
+            int noteLine = 0;
+            foreach (string part in WrapText($"Each leader takes a Road patrol along the road to the town you pick (click a leader's road to change it) and fights what it meets ({FiefdomSettings.Current.PatrolWagePerDay}c/day). A short road is walked back and forth all shift; a long one once a shift, resting at the far end.", InspectorNoteChars))
+                into.Children.Add(new UiNode(keys.Node(noteLine++ == 0 ? "people-patrol-note" : $"people-patrol-note-{noteLine}"), UiNodeKind.Label)
+                {
+                    Placement = P(UiLength.Fill, 18f), Style = keys.Note, Text = part,
+                });
+            foreach (var pt in line.Patrols)
+            {
+                string leader = pt.Leader.Length > 0 ? pt.Leader : "no leader";
+                string guards = pt.Guards == 1 ? "1 road guard" : $"{pt.Guards} road guards";
+                string road = pt.RoadName.Length > 0 ? $"road to {pt.RoadName}" : "no road";
+                int part = 0;
+                foreach (string piece in WrapText($"Road patrol {pt.Number}: {leader}, {guards}, {road} · {pt.Stage}", InspectorNoteChars))
+                    into.Children.Add(new UiNode(keys.Node(part++ == 0 ? $"insp-patrol-{pt.Number}" : $"insp-patrol-{pt.Number}-{part}"), UiNodeKind.Label)
+                    {
+                        Placement = P(UiLength.Fill, 18f), Style = keys.Text, Text = Esc(piece),
+                    });
+            }
+        }
         else
         {
             string roleNote = line.Kind switch
@@ -1495,6 +1578,7 @@ sealed class FiefdomUi : IUiExtension
                 PostKind.CaravanGuard => $"Each walks with their own caravan and rescues its downed ({FiefdomSettings.Current.WagePerShift * 2}c/day). Click a guard's caravan to move them (* = set by hand).",
                 PostKind.BeastHandler => $"Feeds and trains town animals up to skill {FiefdomSettings.Current.BeastTrainingCap} ({FiefdomSettings.Current.WagePerShift * 2}c/day).",
                 PostKind.Runner => $"Brings food to hungry townspeople and tidies ground items ({FiefdomSettings.Current.WagePerShift * 2}c/day).",
+                PostKind.RoadGuard => $"Each walks the road with their own Road patrol, keeping its hours, and carries its downed home ({FiefdomSettings.Current.PatrolWagePerDay}c/day). Click a guard's patrol to move them (* = set by hand).",
                 _ when line.Key.StartsWith(FiefdomSystem.PackAnimalLine, StringComparison.Ordinal) => "Pack animals wearing a backpack haul extra goods for their own caravan's trader. Click an animal's caravan to move it (* = set by hand).",
                 _ when line.Key.StartsWith(FiefdomSystem.GuardAnimalLine, StringComparison.Ordinal) => "Guard animals patrol and muster with your town guards.",
                 _ when line.Key.StartsWith(FiefdomSystem.CaravanAnimalLine, StringComparison.Ordinal) => "Caravan guard animals walk and fight alongside their own caravan's trader. Click an animal's caravan to move it (* = set by hand).",
@@ -1522,6 +1606,22 @@ sealed class FiefdomUi : IUiExtension
                 });
                 into.Children.Add(arrangeRow);
             }
+            if (line.Kind == PostKind.RoadGuard)
+            {
+                var arrangeRow = new UiNode(keys.Node("insp-patrol-arrange")) { Placement = P(UiLength.Fill, 24f), Pickable = false };
+                string summary = line.Patrols.Count == 0 ? "No road patrols yet: assign a patrol leader."
+                    : string.Join("  ", line.Patrols.Select(pt => $"{pt.Number}: {(pt.Leader.Length > 0 ? pt.Leader : "no leader")} ({pt.Guards})"));
+                arrangeRow.Children.Add(new UiNode(keys.Node("insp-patrol-summary"), UiNodeKind.Label)
+                {
+                    Placement = P(new UiLength(-150f, 1f), 22f, 0f, 1f), Style = keys.Note, Text = Esc(summary),
+                });
+                arrangeRow.Children.Add(new UiNode(keys.Node("people-patrol-arrange"), UiNodeKind.Button)
+                {
+                    Placement = P(140f, 22f, Right: 2f, Top: 1f), Style = keys.Small,
+                    Text = "Arrange evenly", Action = keys.Do, Argument = "patrol-arrange",
+                });
+                into.Children.Add(arrangeRow);
+            }
         }
 
         // Assigned holders section
@@ -1543,7 +1643,7 @@ sealed class FiefdomUi : IUiExtension
             {
                 var h = line.Holders[j];
                 bool canSwap = !isGuard && !isAnimal && line.Hours == Hours.TwoShifts;
-                bool caravanBtn = line.Kind is PostKind.Trader or PostKind.CaravanGuard || IsCaravanAnimalLine(line);
+                bool caravanBtn = line.Kind is PostKind.Trader or PostKind.CaravanGuard or PostKind.PatrolLeader or PostKind.RoadGuard || IsCaravanAnimalLine(line);
                 string status = h.Unpaid ? $" {HexBad}(unpaid)" : h.Eating ? $" {HexDim}(eating)" : "";
                 string shiftStr = isAnimal ? "" : $" {HexDim}· {Names.Of(h.Shift)}";
                 var wrow = new UiNode(keys.Node($"insp-wrow-{j}"))
@@ -1554,19 +1654,35 @@ sealed class FiefdomUi : IUiExtension
                 wrow.Children.Add(new UiNode(keys.Node($"people-name-{j}"), UiNodeKind.Label)
                 {
                     Placement = P(new UiLength(-btnsW - 8f, 1f), 22f, 6f, 1f), Style = keys.Text,
-                    Text = $"{HexBright}{Esc(h.Name)}{shiftStr}{status}",
+                    // A trader's or patrol leader's group is shown beside their name here only, so the job title preview keeps the bare name.
+                    Text = $"{HexBright}{Esc(h.Name)}{line.Kind switch
+                    {
+                        PostKind.Trader when h.Group > 0 => $" (Caravan {h.Group})",
+                        PostKind.PatrolLeader when h.Group > 0 => $" (Road patrol {h.Group})",
+                        _ => "",
+                    }}{shiftStr}{status}",
                 });
                 if (caravanBtn)
                 {
-                    string caravanText = line.Kind == PostKind.Trader
-                        ? (h.Approved ? "Hold" : "Send out")
-                        : (h.Group == 0 ? "No caravan" : $"Caravan {h.Group}") + (h.Pinned ? "*" : "");
+                    string caravanText = line.Kind switch
+                    {
+                        PostKind.Trader => h.Approved ? "Hold" : "Send out",
+                        PostKind.PatrolLeader => line.Patrols.FirstOrDefault(pt => pt.Number == h.Group) is { RoadName.Length: > 0 } led ? led.RoadName : "No road",
+                        PostKind.RoadGuard => (h.Group == 0 ? "No patrol" : $"Patrol {h.Group}") + (h.Pinned ? "*" : ""),
+                        _ => (h.Group == 0 ? "No caravan" : $"Caravan {h.Group}") + (h.Pinned ? "*" : ""),
+                    };
                     wrow.Children.Add(new UiNode(keys.Node($"people-caravan-{j}"), UiNodeKind.Button)
                     {
                         Placement = P(88f, 20f, Right: 70f, Top: 2f),
                         Style = line.Kind == PostKind.Trader && !h.Approved ? keys.SmallChosen : keys.Small,
                         Text = caravanText, Action = keys.Do,
-                        Argument = line.Kind == PostKind.Trader ? $"caravan-approve:{j}" : IsCaravanAnimalLine(line) ? $"animal-caravan-cycle:{j}" : $"caravan-cycle:{j}",
+                        Argument = line.Kind switch
+                        {
+                            PostKind.Trader => $"caravan-approve:{j}",
+                            PostKind.PatrolLeader => $"patrol-road:{j}",
+                            PostKind.RoadGuard => $"patrol-cycle:{j}",
+                            _ => IsCaravanAnimalLine(line) ? $"animal-caravan-cycle:{j}" : $"caravan-cycle:{j}",
+                        },
                     });
                 }
                 if (canSwap)

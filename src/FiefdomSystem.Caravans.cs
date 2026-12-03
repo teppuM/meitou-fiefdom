@@ -33,29 +33,51 @@ public sealed record SetAnimalCaravan(int Town, CharacterId Animal, int Number) 
 public enum CaravanPool : byte { Guards, PackAnimals, GuardAnimals }
 
 /// <summary>
-/// One of a town's caravans: its number, the trader leading it (0 while it waits for one), whether the player has sent it out, and the caravan
-/// guards that walk with it, with those placed by hand (pinned). Saved from format 23; its animals from format 26.
+/// A town group: a leader and the members drawn from its pool, numbered within the town, with those placed by hand (pinned). A caravan and a Road
+/// patrol are both one; at home it is a roster, on the road a squad of the game of its own.
 /// </summary>
-public sealed class Caravan
+public abstract class TownGroup
 {
     public required string Town { get; init; }
     public required int Number { get; init; }
     public ulong Leader { get; set; }
-    public bool Approved { get; set; }
     public List<ulong> Members { get; } = [];
     public SortedSet<ulong> Pinned { get; } = [];
 
     /// <summary>
-    /// The leader died: the guards stay together and wait for a new trader. When a leader is only taken off the line, this stays false and
-    /// the caravan's guards not placed by hand go back to the pool once it is home.
+    /// The leader died: the members stay together and wait for a new leader. When a leader is only taken off the line, this stays false and
+    /// the members not placed by hand go back to the pool once the group is home.
     /// </summary>
     public bool WaitsForLeader { get; set; }
 
     /// <summary>
-    /// The caravan's own person last seen leading its road squad, so the news says once when a guard takes over, whoever moved them to the
-    /// front (Fiefdom, or the game itself when a leader dies). Saved from format 25.
+    /// The group's own person last seen leading its road squad, so the news says once when a member takes over, whoever moved them to the
+    /// front (Fiefdom, or the game itself when a leader dies).
     /// </summary>
     public ulong RoadLead { get; set; }
+
+    /// <summary>
+    /// The group's name in the news and on the Work tab ("Caravan 2", "Road patrol 1").
+    /// </summary>
+    public abstract string Label { get; }
+
+    /// <summary>
+    /// What its leader is called in the news ("trader", "patrol leader").
+    /// </summary>
+    public abstract string LeaderWord { get; }
+}
+
+/// <summary>
+/// One of a town's caravans: its number, the trader leading it (0 while it waits for one), whether the player has sent it out, and the caravan
+/// guards that walk with it, with those placed by hand (pinned). Saved from format 23; its road lead from format 25, its animals from format 26.
+/// </summary>
+public sealed class Caravan : TownGroup
+{
+    public bool Approved { get; set; }
+
+    public override string Label => $"Caravan {Number}";
+
+    public override string LeaderWord => "trader";
 
     /// <summary>
     /// The town animals that go with it (pack animals and caravan guard animals), and those of them placed by hand. Saved from format 26.

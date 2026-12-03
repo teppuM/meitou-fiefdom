@@ -123,6 +123,8 @@ public sealed partial class FiefdomSystem
             // of the player's faction fighting inside it. Raiders often come of factions that are not hostile at all (the Black Dragon Ninjas
             // and the Holy Nation Outlaws stand at 0): they pick the fight through their own packages, so the fight is what shows them.
             bool captain = _aggro is not null && state.Captain != 0 && CaptainHere(world, town, state) is not null;
+            // Road patrols out on their roads come home when the town is raided, captain or none, so the town watches for threats then too.
+            bool watch = captain || (_aggro is not null && PatrolsOut(state.Key));
             int playerFaction = world.Player.Faction;
             for (int i = 0; i < table.Next.Length; i++)
             {
@@ -140,7 +142,7 @@ public sealed partial class FiefdomSystem
                 if (cold.Race?.StringId is { } outsiderRace && d2 <= r2) outsiders.Add((i, outsiderRace, d2));
                 // Prisoners, the carried and anyone held in a fixture are no threat. An enemy outside the town counts only for its first minute
                 // there; one that comes inside the town or fights inside it always counts.
-                if (captain && cold.Medical is { Incapacitated: false } && !cold.IsImprisoned && cold.CarriedBy.IsNone
+                if (watch && cold.Medical is { Incapacitated: false } && !cold.IsImprisoned && cold.CarriedBy.IsNone
                     && !(cold.SlaveState == 1 && cold.SlaveOwner == playerFaction)
                     && cold.InSomething != Meitou.Simulation.Locks.HeldState.Imprisoned)
                 {
@@ -161,6 +163,7 @@ public sealed partial class FiefdomSystem
             foreach (var race in state.Seen.Where(p => world.GameHours - p.Value > SeenFor && !state.AttackOnSight.Contains(p.Key)).Select(p => p.Key).ToList())
                 state.Seen.Remove(race);
 
+            if (hostiles.Count > 0) _threatSeen[state.Key] = world.Tick;
             StepCaptainMuster(world, town, state, hostiles);
             if (_hunts.Count > 0) CallOffHunts(world, town);
             if (state.AttackOnSight.Count > 0 && outsiders.Count > 0) Enforce(world, town, state, outsiders);
@@ -368,7 +371,7 @@ public sealed partial class FiefdomSystem
                 : medical.Hunger < Hungry ? "I could do with a meal."
                 : Pick(RoleOf(id) switch
                 {
-                    TownRole.Guard => GuardGreetings,
+                    TownRole.Guard or TownRole.PatrolLeader or TownRole.RoadGuard => GuardGreetings,
                     TownRole.Post or TownRole.Porter or TownRole.Jailor or TownRole.Trader or TownRole.CaravanGuard or TownRole.BeastHandler => WorkerGreetings,
                     TownRole.None => Greetings,
                 }, id, day);

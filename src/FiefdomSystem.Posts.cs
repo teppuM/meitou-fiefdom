@@ -65,6 +65,12 @@ public enum PostKind : byte
 
     /// <summary>An animal-only job offered on a town building by another code mod.</summary>
     AnimalOffer,
+
+    /// <summary>A Patrol leader (leads a Road patrol along the road to a town the player picks).</summary>
+    PatrolLeader,
+
+    /// <summary>A Road guard (walks with a Road patrol and fights what it meets on the road).</summary>
+    RoadGuard,
 }
 
 /// <summary>
@@ -260,6 +266,7 @@ public sealed partial class FiefdomSystem
         PayTraders(world);
         PayHandlers(world);
         PayCaravanGuards(world);
+        PayRoadPatrols(world);
         PayGuards(world);
         foreach (var id in _pay.Keys.Where(k => !HasRole(k)).ToList()) _pay.Remove(id);
         foreach (var (town, (paid, unpaid)) in _lastBill) Log($"wages for {town}: {paid} cats paid, {unpaid} unpaid, player has {world.Player.Money}");
@@ -418,7 +425,7 @@ public sealed partial class FiefdomSystem
     /// whether someone is idle) switches over it, and the compiler refuses a switch that leaves a role out, so a new role is added here and then
     /// wherever the build points.
     /// </summary>
-    enum TownRole : byte { None, Post, Guard, Porter, Jailor, Trader, CaravanGuard, BeastHandler }
+    enum TownRole : byte { None, Post, Guard, Porter, Jailor, Trader, CaravanGuard, BeastHandler, PatrolLeader, RoadGuard }
 
     /// <summary>
     /// The role resident <paramref name="id"/> holds (assigning one role clears the others, so there is at most one).
@@ -437,6 +444,8 @@ public sealed partial class FiefdomSystem
         : _traders.ContainsKey(id) ? TownRole.Trader
         : _caravanGuards.ContainsKey(id) ? TownRole.CaravanGuard
         : _handlers.ContainsKey(id) ? TownRole.BeastHandler
+        : _patrolLeaders.ContainsKey(id) ? TownRole.PatrolLeader
+        : _roadGuards.ContainsKey(id) ? TownRole.RoadGuard
         : TownRole.None;
 
     /// <summary>
@@ -450,6 +459,8 @@ public sealed partial class FiefdomSystem
         TownRole.Trader => TraderTitleKey,
         TownRole.CaravanGuard => CaravanGuardTitleKey,
         TownRole.BeastHandler => HandlerTitleKey,
+        TownRole.PatrolLeader => PatrolLeaderTitleKey,
+        TownRole.RoadGuard => RoadGuardTitleKey,
         TownRole.None or TownRole.Post or TownRole.Guard => null,
     };
 
@@ -468,6 +479,8 @@ public sealed partial class FiefdomSystem
                 TownRole.Trader => StopTrader,
                 TownRole.CaravanGuard => StopCaravanGuard,
                 TownRole.BeastHandler => StopHandler,
+                TownRole.PatrolLeader => StopPatrolLeader,
+                TownRole.RoadGuard => StopRoadGuard,
                 TownRole.None or TownRole.Post or TownRole.Guard => null,
             };
             if (stop is null) return;
@@ -515,8 +528,11 @@ public sealed partial class FiefdomSystem
                 }
                 return true;
             case SetLineHours set:
-                if (set.Hours == Hours.DayAndNight) _lineHours.Remove(key + "#" + set.Line);
+                // Road patrols keep day hours unless set, so their line keeps every choice, day and night included.
+                if (set.Hours == Hours.DayAndNight && !set.Line.StartsWith(PatrolLeaderLine, StringComparison.Ordinal)) _lineHours.Remove(key + "#" + set.Line);
                 else _lineHours[key + "#" + set.Line] = set.Hours;
+                if (set.Line.StartsWith(PatrolLeaderLine, StringComparison.Ordinal))
+                    TownOf(key).Tell(world.GameHours, $"Road patrols now keep {set.Hours switch { Hours.Day => "day hours", Hours.Night => "night hours", Hours.TwoShifts => "two shifts, day and night", _ => "day and night" }}");
                 var workers = _holders.Where(h => h.Value.Town == key && LineOf(world, h.Value) == set.Line)
                     .Select(h => (Id: h.Key, JobKey: JobUniformKeyOf(world, h.Key))).ToList();
                 foreach (var (w, _) in workers) _holders.Remove(w);

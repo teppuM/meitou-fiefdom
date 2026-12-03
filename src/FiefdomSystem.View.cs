@@ -213,6 +213,16 @@ public sealed record WorkLine(string Key, string Name, string Where, PostKind Ki
     /// For the caravan traders, caravan guards, pack animals and caravan guard animals lines: the town's caravans in number order.
     /// </summary>
     public IReadOnlyList<CaravanLine> Caravans { get; init; } = [];
+
+    /// <summary>
+    /// For the Patrol leaders and Road guards lines: the town's Road patrols in number order.
+    /// </summary>
+    public IReadOnlyList<PatrolLine> Patrols { get; init; } = [];
+
+    /// <summary>
+    /// For the Patrol leaders line: whether the town's Road patrols come home to defend it in a raid (the town's policy).
+    /// </summary>
+    public bool PatrolsDefend { get; init; }
 }
 
 /// <summary>
@@ -244,7 +254,25 @@ public sealed record HolderLine(CharacterId Id, string Name, Shift Shift, bool E
 /// <summary>
 /// One of a town's caravans for the Work tab: its number, its trader's name (empty while it waits for one) and how many guards it has.
 /// </summary>
-public sealed record CaravanLine(int Number, string Leader, int Guards, bool Approved, string Stage, int PackAnimals = 0, int GuardAnimals = 0);
+public sealed record CaravanLine(int Number, string Leader, int Guards, bool Approved, string Stage, int PackAnimals = 0, int GuardAnimals = 0)
+{
+    /// <summary>
+    /// Whether the caravan is out (loading for a run, on one, or any of its people outside the town), so nobody can be moved into or out of it.
+    /// </summary>
+    public bool Away { get; init; }
+}
+
+/// <summary>
+/// One of a town's Road patrols for the Work tab: its number, its leader's name (empty while it waits for one), how many Road guards it has, the
+/// site id and name of the town at the far end of its road (empty: none picked), and where it stands.
+/// </summary>
+public sealed record PatrolLine(int Number, string Leader, int Guards, string Road, string RoadName, string Stage)
+{
+    /// <summary>
+    /// Whether the patrol is out (on duty, or any of its people outside the town), so nobody can be moved into or out of it.
+    /// </summary>
+    public bool Away { get; init; }
+}
 
 /// <summary>
 /// One post: the furniture's building id, its name (with the building it stands in), its kind, how many may work it on each shift, its holders,
@@ -589,7 +617,10 @@ public sealed partial class FiefdomSystem
             if (cv.Town == state.Key)
                 caravanLines.Add(new CaravanLine(cv.Number, cv.Leader != 0 && _residents.TryGetValue(cv.Leader, out var lr) ? lr.Name : "",
                     cv.Members.Count, cv.Approved, cv.Leader != 0 ? TripStage(cv.Leader) : "",
-                    CountInPool(cv.Animals, cv.Town, CaravanPool.PackAnimals), CountInPool(cv.Animals, cv.Town, CaravanPool.GuardAnimals)));
+                    CountInPool(cv.Animals, cv.Town, CaravanPool.PackAnimals), CountInPool(cv.Animals, cv.Town, CaravanPool.GuardAnimals))
+                {
+                    Away = CaravanAway(world, cv, town),
+                });
         var traders = new List<HolderLine>();
         foreach (var (id, key) in _traders)
         {
@@ -597,8 +628,7 @@ public sealed partial class FiefdomSystem
             if (key == state.Key && !c.IsNone && _residents.TryGetValue(id, out var r))
             {
                 var led = CaravanLedBy(id);
-                string label = led is null ? r.Name : $"{r.Name} (Caravan {led.Number})";
-                traders.Add(new HolderLine(c, label, Shift.Always, false, _pay.GetValueOrDefault(id)?.Unpaid > 0)
+                traders.Add(new HolderLine(c, r.Name, Shift.Always, false, _pay.GetValueOrDefault(id)?.Unpaid > 0)
                 {
                     Group = led?.Number ?? 0,
                     Approved = led?.Approved ?? false,
@@ -635,6 +665,63 @@ public sealed partial class FiefdomSystem
             TitleKey = CaravanGuardTitleKey,
             UniformKey = CaravanGuardTitleKey,
             Uniform = UniformNames(state.JobUniforms.GetValueOrDefault(CaravanGuardTitleKey)),
+        });
+        var patrolLines = new List<PatrolLine>();
+        foreach (var pt in _patrols)
+            if (pt.Town == state.Key)
+            {
+                string roadName = RoadEnd(pt)?.Name ?? "";
+                patrolLines.Add(new PatrolLine(pt.Number, pt.Leader != 0 && _residents.TryGetValue(pt.Leader, out var pr) ? pr.Name : "",
+                    pt.Members.Count, pt.Road, roadName, PatrolStageText(pt, roadName))
+                {
+                    Away = PatrolAway(world, pt, town),
+                });
+            }
+        var patrolLeaders = new List<HolderLine>();
+        foreach (var (id, key) in _patrolLeaders)
+        {
+            var c = world.LastingIds.Find(new LastingId(id));
+            if (key == state.Key && !c.IsNone && _residents.TryGetValue(id, out var r))
+            {
+                var led = PatrolLedBy(id);
+                patrolLeaders.Add(new HolderLine(c, r.Name, Shift.Always, false,
+                    _pay.GetValueOrDefault(id)?.Unpaid > 0)
+                {
+                    Group = led?.Number ?? 0,
+                    GroupSize = led?.Members.Count ?? 0,
+                });
+            }
+        }
+        lines.Add(new WorkLine(PatrolLeaderLine + state.Key, "Patrol leaders", "road patrols", PostKind.PatrolLeader, PatrolLeaderPlaces(state.Key),
+            PatrolHours(state.Key), patrolLeaders, [], Goods.None)
+        {
+            Patrols = patrolLines,
+            PatrolsDefend = PatrolsDefend(state.Key),
+            TitleKey = PatrolLeaderTitleKey,
+            UniformKey = PatrolLeaderTitleKey,
+            Uniform = UniformNames(state.JobUniforms.GetValueOrDefault(PatrolLeaderTitleKey)),
+        });
+        var roadGuards = new List<HolderLine>();
+        foreach (var (id, key) in _roadGuards)
+        {
+            var c = world.LastingIds.Find(new LastingId(id));
+            if (key == state.Key && !c.IsNone && _residents.TryGetValue(id, out var r))
+            {
+                var of = PatrolOfGuard(id);
+                roadGuards.Add(new HolderLine(c, r.Name, Shift.Always, false, _pay.GetValueOrDefault(id)?.Unpaid > 0)
+                {
+                    Group = of?.Number ?? 0,
+                    Pinned = of?.Pinned.Contains(id) ?? _benchedRoadGuards.Contains(id),
+                });
+            }
+        }
+        lines.Add(new WorkLine(RoadGuardLine + state.Key, "Road guards", "walking the roads", PostKind.RoadGuard,
+            int.MaxValue, PatrolHours(state.Key), roadGuards, [], Goods.None)
+        {
+            Patrols = patrolLines,
+            TitleKey = RoadGuardTitleKey,
+            UniformKey = RoadGuardTitleKey,
+            Uniform = UniformNames(state.JobUniforms.GetValueOrDefault(RoadGuardTitleKey)),
         });
         int handlerPlaces = HandlerPlaces(state);
         if (handlerPlaces > 0 || _handlers.Values.Contains(state.Key))
@@ -812,6 +899,8 @@ public sealed partial class FiefdomSystem
                 TownRole.Trader => _traderTrips.TryGetValue(id, out var tr) ? $"trader ({tr.Stage.ToString().ToLowerInvariant()} {tr.DestinationName})" : "town trader",
                 TownRole.CaravanGuard => "caravan guard",
                 TownRole.BeastHandler => "beast handler, day and night",
+                TownRole.PatrolLeader => PatrolLedBy(id) is { } led ? $"patrol leader, Road patrol {led.Number} ({PatrolStageText(led, RoadEnd(led)?.Name ?? "")})" : "patrol leader",
+                TownRole.RoadGuard => PatrolOfGuard(id) is { } walks ? $"road guard, Road patrol {walks.Number}" : "road guard, in no patrol",
                 TownRole.Guard => $"guard, {((_rules.GetValueOrDefault(r.Home) & BuildingRule.GateDuty) != 0 ? "gates" : "patrol")}, {NameOfSite(world, r.Home)}",
                 TownRole.None => "",
             };

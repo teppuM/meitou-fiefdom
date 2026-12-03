@@ -32,6 +32,7 @@ public sealed class FiefdomMod : IMod
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.KitRow, "Fetching a first aid kit");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.VisitorSitRow, "Sitting in town");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.TraderRow, "Caravan trader");
+        context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.PatrolRow, "Leading a road patrol");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.JailorRow, "Jailor");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.SlaveCageRow, "Returning to cage");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.StandPostRow, "Working at post");
@@ -74,6 +75,40 @@ public sealed class FiefdomMod : IMod
         AddRow(context, "Fiefdom: spawn test pack bull in squad (testing)", SpawnTestAnimalNow);
         AddRow(context, "Fiefdom: add a caravan trader (testing)", context => AddToLineNow(context, PostKind.Trader));
         AddRow(context, "Fiefdom: add a caravan guard (testing)", context => AddToLineNow(context, PostKind.CaravanGuard));
+        AddRow(context, "Fiefdom: add a patrol leader (testing)", context => AddToLineNow(context, PostKind.PatrolLeader));
+        AddRow(context, "Fiefdom: add a road guard (testing)", context => AddToLineNow(context, PostKind.RoadGuard));
+        AddRow(context, "Fiefdom: set every road patrol's road, nearest town first (testing)", SetPatrolRoadsNow, hasField: true);
+        AddRow(context, "Fiefdom: arrange road patrols evenly (testing)", context =>
+        {
+            foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+            {
+                context.Enqueue(new ArrangePatrols(town.Number) { Tick = context.Tick });
+                return $"{town.Name}: arranging road patrols evenly.";
+            }
+            return "No Fiefdom town.";
+        });
+        AddRow(context, "Fiefdom: log the road patrols (testing)", LogPatrolsNow);
+        AddRow(context, "Fiefdom: set road patrol hours: day, night, both or two (testing)", context =>
+        {
+            var hours = context.Field.Trim() switch { "night" => Hours.Night, "both" => Hours.DayAndNight, "two" => Hours.TwoShifts, _ => Hours.Day };
+            foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+                if (town.Lines.FirstOrDefault(l => l.Kind == PostKind.PatrolLeader) is { } line)
+                {
+                    context.Enqueue(new SetLineHours(town.Number, line.Key, hours) { Tick = context.Tick });
+                    return $"{town.Name}: road patrols keep {hours}.";
+                }
+            return "No Fiefdom town.";
+        }, hasField: true);
+        AddRow(context, "Fiefdom: toggle road patrols defending the town (testing)", context =>
+        {
+            foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+                if (town.Lines.FirstOrDefault(l => l.Kind == PostKind.PatrolLeader) is { } line)
+                {
+                    context.Enqueue(new SetPatrolsDefend(town.Number, !line.PatrolsDefend) { Tick = context.Tick });
+                    return $"{town.Name}: road patrols {(line.PatrolsDefend ? "stay out" : "defend the town")} in a raid.";
+                }
+            return "No Fiefdom town.";
+        });
         AddRow(context, "Fiefdom: send out every caravan (testing)", SendCaravansNow);
         AddRow(context, "Fiefdom: arrange caravans evenly (testing)", ArrangeCaravansNow);
         AddRow(context, "Fiefdom: log the caravans (testing)", LogCaravansNow);
@@ -373,7 +408,7 @@ public sealed class FiefdomMod : IMod
                 }
                 // Nobody idle: take a resident who is not already a trader, a caravan guard or a guard.
                 var taken = new HashSet<CharacterId>(town.Lines
-                    .Where(l => l.Kind is PostKind.Trader or PostKind.CaravanGuard or PostKind.Guard)
+                    .Where(l => l.Kind is PostKind.Trader or PostKind.CaravanGuard or PostKind.Guard or PostKind.PatrolLeader or PostKind.RoadGuard)
                     .SelectMany(l => l.Holders).Select(h => h.Id));
                 if (town.People.FirstOrDefault(p => !taken.Contains(p.Id)) is { } person)
                 {
@@ -382,6 +417,42 @@ public sealed class FiefdomMod : IMod
                 }
                 return $"{town.Name}: nobody free for {line.Name}.";
             }
+        return "No Fiefdom town.";
+    }
+
+    /// <summary>
+    /// Sets every Road patrol of the first town to walk to one town: the field's number among the towns it may walk to (0, or no number, the
+    /// nearest), or "none" to take every road away.
+    /// </summary>
+    static string SetPatrolRoadsNow(DebugCommandContext context)
+    {
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+            if (town.Lines.FirstOrDefault(l => l.Kind == PostKind.PatrolLeader) is { } line)
+            {
+                string field = context.Field.Trim();
+                string road = field == "none" || town.TradeTowns.Count == 0 ? ""
+                    : town.TradeTowns[Math.Clamp(int.TryParse(field, out int n) ? n : 0, 0, town.TradeTowns.Count - 1)].Id;
+                foreach (var pt in line.Patrols) context.Enqueue(new SetPatrolRoad(town.Number, pt.Number, road) { Tick = context.Tick });
+                string name = road.Length == 0 ? "no road" : town.TradeTowns.First(t => t.Id == road).Name;
+                return $"{town.Name}: {line.Patrols.Count} road patrols set to {name}.";
+            }
+        return "No Fiefdom town.";
+    }
+
+    static string LogPatrolsNow(DebugCommandContext context)
+    {
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+        {
+            var leaders = town.Lines.FirstOrDefault(l => l.Kind == PostKind.PatrolLeader);
+            var guards = town.Lines.FirstOrDefault(l => l.Kind == PostKind.RoadGuard);
+            string Names(IEnumerable<HolderLine> holders) => string.Join(", ", holders.Select(h => h.Name + (h.Pinned ? "*" : "")));
+            string text = $"{town.Name} road patrols ({(leaders?.PatrolsDefend ?? true ? "defend" : "stay out")}, {leaders?.Hours}): " + string.Join("; ", (leaders?.Patrols ?? []).Select(pt =>
+                $"{pt.Number} {(pt.Leader.Length > 0 ? pt.Leader : "no leader")} to {(pt.RoadName.Length > 0 ? pt.RoadName : "nowhere")} ({pt.Stage}) [" +
+                Names((guards?.Holders ?? []).Where(h => h.Group == pt.Number)) + "]"))
+                + "; none [" + Names((guards?.Holders ?? []).Where(h => h.Group == 0)) + "]";
+            FiefdomSystem.Log(text);
+            return text;
+        }
         return "No Fiefdom town.";
     }
 

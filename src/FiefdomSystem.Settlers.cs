@@ -264,7 +264,7 @@ public sealed partial class FiefdomSystem
                 Apply(world, surplus);
                 break;
             default:
-                if (ApplyGuard(world, command) || ApplyRunners(world, command) || ApplyJailors(world, command) || ApplyTraders(world, command) || ApplyCaravans(world, command) || HandleAnimalCommand(world, command) || ApplyPost(world, command) || ApplyLine(world, command)) break;
+                if (ApplyGuard(world, command) || ApplyRunners(world, command) || ApplyJailors(world, command) || ApplyTraders(world, command) || ApplyCaravans(world, command) || ApplyPatrols(world, command) || HandleAnimalCommand(world, command) || ApplyPost(world, command) || ApplyLine(world, command)) break;
                 if (TownCommandTarget(world, command) is not { } target) return;
                 ApplyToTown(world, target.Town, target.State, command, now);
                 break;
@@ -1611,6 +1611,7 @@ public sealed partial class FiefdomSystem
             Log($"{r.Name} died: {death.Cause}, killed by {killer}");
             NotifyLentMemberDied(world, cold.SquadId, id, r.Town);
             if (CaravanLedBy(id) is { } led) led.WaitsForLeader = true;
+            if (PatrolLedBy(id) is { } patrol) patrol.WaitsForLeader = true;
             var state = TownOf(r.Town);
             state.Tell(now, $"{r.Name} died");
             if (death.KillerFaction >= 0 && death.KillerFaction != world.Player.Faction) state.Killings.Add(now);

@@ -111,6 +111,8 @@ public sealed partial class FiefdomSystem
         TownRole.Trader => "town trader",
         TownRole.CaravanGuard => "caravan guard",
         TownRole.BeastHandler => "beast handler",
+        TownRole.PatrolLeader => "patrol leader",
+        TownRole.RoadGuard => "road guard",
         TownRole.Post => IsMerchant(world, _holders[id]) ? "shopkeeper" : $"worker ({NameOfPost(world, _holders[id])})",
         TownRole.None => "resident",
     };

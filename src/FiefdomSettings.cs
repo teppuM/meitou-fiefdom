@@ -32,6 +32,12 @@ public sealed class FiefdomSettings
     public int GuardWagePerDay { get; set; } = 100;
 
     /// <summary>
+    /// What a Patrol leader or Road guard earns a game day, from the player's money at each day change.
+    /// </summary>
+    [Setting("Road patrol wage (cats a day)", Hint = "Paid from your money at each day change to every Patrol leader and Road guard. Three days unpaid and they leave.", Min = 0, Max = 400, Step = 10)]
+    public int PatrolWagePerDay { get; set; } = 100;
+
+    /// <summary>
     /// Base game hours between settler groups at a full pull of 100 (default 72, three game days), before pace and a random spread.
     /// </summary>
     [Setting("Settlers: base hours between groups", Hint = "Base game hours between settler groups at full pull (100), before Slow/Normal/Fast pace and a random spread (plus or minus 25%). Default 72 (3 game days).", Min = 12, Max = 240, Step = 6)]

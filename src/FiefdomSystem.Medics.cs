@@ -446,7 +446,7 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void StepCaravanFirstAid(World world)
     {
-        if (_traders.Count == 0 && _caravanGuards.Count == 0) return;
+        if (_traders.Count == 0 && _caravanGuards.Count == 0 && _patrolLeaders.Count == 0 && _roadGuards.Count == 0) return;
 
         var table = world.Characters;
         var medics = new List<(ulong Id, string Town, CharacterId C, Vector3 At, string Name)>();
@@ -476,6 +476,8 @@ public sealed partial class FiefdomSystem
 
         foreach (var (id, key) in _caravanGuards) Inspect(id, key);
         foreach (var (id, key) in _traders) Inspect(id, key);
+        foreach (var (id, key) in _roadGuards) Inspect(id, key);
+        foreach (var (id, key) in _patrolLeaders) Inspect(id, key);
         foreach (var (aid, rec) in _animals)
         {
             if (rec.Role is not (AnimalRole.Pack or AnimalRole.CaravanGuard)) continue;

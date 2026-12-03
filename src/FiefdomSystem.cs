@@ -67,7 +67,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     /// <summary>
     /// The save data's format number (1..20: prior formats; 21: per-job and slave uniforms; 22: town animals and beast handlers).
     /// </summary>
-    const int SaveVersion = 26;
+    const int SaveVersion = 27;
 
     /// <summary>
     /// How often, in ticks, the view is rebuilt when nothing the system knows of has changed.
@@ -418,6 +418,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             StepCorpseDisposal(world);
             StepCaptives(world);
             StepTraders(world);
+            StepPatrols(world);
             StepAnimals(world);
         }
 
@@ -703,6 +704,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         }
         WriteCaravans(w);
         WriteRoads(w);
+        WritePatrols(w);
     }
 
     /// <summary>
@@ -761,6 +763,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _benchedGuards.Clear();
         _benchedAnimals.Clear();
         _roadHomeless.Clear();
+        ClearPatrols();
         _caravansFromOldSave = false;
         _caravanAnimalsFromOldSave = false;
         _traderTrips.Clear();
@@ -896,6 +899,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             _caravanAnimalsFromOldSave = true;
         }
         if (version >= 24) ReadRoads(r);
+        if (version >= 27) ReadPatrols(r);
         _dirty = true;
     }
 
@@ -1079,6 +1083,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             foreach (string rec in records) hasher.Add(Rng.StableHash(rec) + 980);
         }
         HashCaravans(ref hasher);
+        HashPatrols(ref hasher);
         HashRoads(ref hasher);
     }
 

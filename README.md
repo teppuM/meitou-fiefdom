@@ -74,6 +74,7 @@ A code mod for [MeitouClient](https://meitou.kenshi.wiki) that turns one of your
 - Free awake guards and jailors clear dead bodies out of town cages and off the ground inside town, incinerating them in a town Corpse Furnace when one exists or carrying them outside the town perimeter when none exists.
 - Guards walking their patrol count as free for caging, clearing bodies, bandaging, fetching kits and going to bed when hurt. A knocked-out enemy or dead body nobody can reach (on a ledge no path leads to, for example) is left alone after two failed tries, and a cage nobody can get to is left unused the same way; both are tried again after an hour of play, or as soon as the body is moved.
 - Guards earn a daily wage, and leave after three unpaid days.
+- **Road patrols**: assign **Patrol leaders** on the Work tab (one, plus one for every ten residents) and as many **Road guards** as you like. Each leader leads a **Road patrol** of their own (Road patrol 1, Road patrol 2 and so on); click the leader's road button to pick the town it walks to. On its shift (set on the Patrol leaders line) the patrol walks the road there and back as one group, its leader in front and its guards in formation, and fights what it meets. A short road is walked back and forth all shift; a long one once a shift, the patrol resting in a bar at the far end until its next shift. Road guards are shared out the way caravan guards are: click a guard's patrol button to move them (a star marks a guard set by hand), press **Arrange evenly**, or let the steward keep them arranged. When the leader goes down a guard takes over and another carries the leader home, and a patrol with half its people down, or whose far town turns hostile, turns home. When the town is raided, its patrols out on the road run home to help defend it; switch **Come home to defend the town in a raid** off on the Patrol leaders line to keep them on their road. Patrol leaders and Road guards earn a daily wage and leave after three unpaid days.
 - Guards keep to their duty whatever your AI tab says: they don't sit on residents' chairs, go to bed in residents' beds when hurt, or haul what they carry into the town's storage (with the MeitouClient nightly of 2026-11-24 or later).
 
 ### Town life
@@ -98,6 +99,7 @@ On the Settings screen's Mods page:
 | Residents' outside income, cats a day | 35 | 0 to 200 |
 | Wage per shift worked, cats | 30 | 0 to 200 |
 | Guard's wage, cats a day | 100 | 0 to 400 |
+| Road patrol wage, cats a day | 100 | 0 to 400 |
 | Hours between visitor groups (0 for no visitors) | 24 | 0 to 96 |
 | Days starving before a resident leaves | 1 | 0.25 to 5 |
 | Food kept back for meals, per resident | 2 | 0 to 20 |
