@@ -232,6 +232,7 @@ public sealed partial class FiefdomSystem
         HandlerTitleKey => "beast handler",
         PatrolLeaderTitleKey => "patrol leader",
         RoadGuardTitleKey => "road guard",
+        StewardTitleKey => "steward",
         _ when jobKey.StartsWith("record:", StringComparison.Ordinal) =>
             _data.Db.Find(jobKey["record:".Length..].Split(':')[0])?.Name is { Length: > 0 } name ? name.ToLowerInvariant() : "job",
         _ when jobKey.StartsWith("custom:", StringComparison.Ordinal) =>

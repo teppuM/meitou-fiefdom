@@ -139,7 +139,14 @@ public sealed record TownView(
     int AnimalCap,
     IReadOnlyList<AnimalLine> Animals,
     IReadOnlyList<AnimalLine> FreeAnimals,
-    string VisitorDrawNote);
+    string VisitorDrawNote,
+    IReadOnlyList<PrisonerLine> Prisoners);
+
+/// <summary>
+/// One prisoner in the town's cages: who they are, whether their faction is the player's enemy, and their sentence (none: the steward decides)
+/// and who gave it.
+/// </summary>
+public sealed record PrisonerLine(CharacterId Id, string Name, string Faction, bool Enemy, Sentence Sentence, bool ByPlayer);
 
 /// <summary>
 /// One settled town animal for the Residents tab and animal role pickers.
@@ -417,7 +424,7 @@ public sealed partial class FiefdomSystem
         var races = raceIds.Select(id => new RaceChoice(id, SettlerData.RaceName(id), SettlerData.GroupOf(id), state.BlockedRaces.Contains(id)))
             .OrderBy(r => r.Group, StringComparer.Ordinal).ThenBy(r => r.Name, StringComparer.Ordinal).ToList();
 
-        string steward = "none", note = "Right-click one of your characters in town and choose Make town steward.";
+        string steward = "none", note = "Right-click one of the town's people and choose Make town steward.";
         var stewardId = CharacterId.None;
         if (state.Steward != 0)
         {
@@ -428,7 +435,8 @@ public sealed partial class FiefdomSystem
                 bool here = StewardHere(world, town, state) is not null;
                 stewardId = c;
                 steward = $"{cold.Name} ({Steward.NameOf(personality)})";
-                note = here ? Steward.Describe(personality) : "Away from town or down: groups wait for your answer until they are back.";
+                note = here ? $"{Steward.Describe(personality)} {Steward.DescribePrisoners(personality)}"
+                    : "Away from town, down or unpaid: groups wait for your answer and prisoners for a sentence until they are back.";
             }
             else
             {
@@ -470,7 +478,7 @@ public sealed partial class FiefdomSystem
             state.Uniform.Count == 0 ? "" : UniformNames(state), ComputeBudget(world, state), state.EnslavePrisoners,
             state.TraderDestination, state.TraderGoods, tradeTowns, SlaveLines(world, state),
             UniformNames(state.JobUniforms.GetValueOrDefault(SlaveUniformKey)),
-            state.AnimalCap, animalLines, freeAnimals, VisitorDrawSummary(world, town));
+            state.AnimalCap, animalLines, freeAnimals, VisitorDrawSummary(world, town), PrisonerLines(world, town, state));
     }
 
     /// <summary>
@@ -503,8 +511,10 @@ public sealed partial class FiefdomSystem
             + _jailors.Count(p => p.Value == state.Key)
             + _traders.Count(p => p.Value == state.Key)
             + _caravanGuards.Count(p => p.Value == state.Key)
-            + _handlers.Count(p => p.Value == state.Key);
-        long roleWages = (long)roleCount * defaultShiftWage * 2;
+            + _handlers.Count(p => p.Value == state.Key)
+            + (state.Steward != 0 && _residents.TryGetValue(state.Steward, out var sr) && sr.Town == state.Key ? 1 : 0);
+        int patrolCount = _patrolLeaders.Count(p => p.Value == state.Key) + _roadGuards.Count(p => p.Value == state.Key);
+        long roleWages = (long)roleCount * defaultShiftWage * 2 + (long)patrolCount * FiefdomSettings.Current.PatrolWagePerDay;
 
         var yesterday = YesterdayTakingsOf(state.Key);
         var today = TodayTakingsOf(state.Key);
@@ -901,6 +911,7 @@ public sealed partial class FiefdomSystem
                 TownRole.BeastHandler => "beast handler, day and night",
                 TownRole.PatrolLeader => PatrolLedBy(id) is { } led ? $"patrol leader, Road patrol {led.Number} ({PatrolStageText(led, RoadEnd(led)?.Name ?? "")})" : "patrol leader",
                 TownRole.RoadGuard => PatrolOfGuard(id) is { } walks ? $"road guard, Road patrol {walks.Number}" : "road guard, in no patrol",
+                TownRole.Steward => StewardDutyText(id),
                 TownRole.Guard => $"guard, {((_rules.GetValueOrDefault(r.Home) & BuildingRule.GateDuty) != 0 ? "gates" : "patrol")}, {NameOfSite(world, r.Home)}",
                 TownRole.None => "",
             };

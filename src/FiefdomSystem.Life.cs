@@ -372,7 +372,7 @@ public sealed partial class FiefdomSystem
                 : Pick(RoleOf(id) switch
                 {
                     TownRole.Guard or TownRole.PatrolLeader or TownRole.RoadGuard => GuardGreetings,
-                    TownRole.Post or TownRole.Porter or TownRole.Jailor or TownRole.Trader or TownRole.CaravanGuard or TownRole.BeastHandler => WorkerGreetings,
+                    TownRole.Post or TownRole.Porter or TownRole.Jailor or TownRole.Trader or TownRole.CaravanGuard or TownRole.BeastHandler or TownRole.Steward => WorkerGreetings,
                     TownRole.None => Greetings,
                 }, id, day);
             world.Bark(c, line);

@@ -263,6 +263,7 @@ public sealed partial class FiefdomSystem
         }
         PayRunners(world);
         PayJailors(world);
+        PayStewards(world);
         PayTraders(world);
         PayHandlers(world);
         PayCaravanGuards(world);
@@ -425,7 +426,7 @@ public sealed partial class FiefdomSystem
     /// whether someone is idle) switches over it, and the compiler refuses a switch that leaves a role out, so a new role is added here and then
     /// wherever the build points.
     /// </summary>
-    enum TownRole : byte { None, Post, Guard, Porter, Jailor, Trader, CaravanGuard, BeastHandler, PatrolLeader, RoadGuard }
+    enum TownRole : byte { None, Post, Guard, Porter, Jailor, Trader, CaravanGuard, BeastHandler, PatrolLeader, RoadGuard, Steward }
 
     /// <summary>
     /// The role resident <paramref name="id"/> holds (assigning one role clears the others, so there is at most one).
@@ -446,6 +447,7 @@ public sealed partial class FiefdomSystem
         : _handlers.ContainsKey(id) ? TownRole.BeastHandler
         : _patrolLeaders.ContainsKey(id) ? TownRole.PatrolLeader
         : _roadGuards.ContainsKey(id) ? TownRole.RoadGuard
+        : IsSteward(id) ? TownRole.Steward
         : TownRole.None;
 
     /// <summary>
@@ -461,6 +463,7 @@ public sealed partial class FiefdomSystem
         TownRole.BeastHandler => HandlerTitleKey,
         TownRole.PatrolLeader => PatrolLeaderTitleKey,
         TownRole.RoadGuard => RoadGuardTitleKey,
+        TownRole.Steward => StewardTitleKey,
         TownRole.None or TownRole.Post or TownRole.Guard => null,
     };
 
@@ -481,6 +484,7 @@ public sealed partial class FiefdomSystem
                 TownRole.BeastHandler => StopHandler,
                 TownRole.PatrolLeader => StopPatrolLeader,
                 TownRole.RoadGuard => StopRoadGuard,
+                TownRole.Steward => StopSteward,
                 TownRole.None or TownRole.Post or TownRole.Guard => null,
             };
             if (stop is null) return;

@@ -146,10 +146,11 @@ public sealed partial class FiefdomSystem
             case SetEnslavePolicy policy:
                 if (world.Buildings.FindTown(policy.Town) is not { } pt || !IsFiefdom(world, pt) || KeyOf(pt) is not { } pkey) return true;
                 var st = TownOf(pkey);
+                if (st.EnslavePrisoners != policy.On) ForgetStewardSentences(world, pt.Number);
                 st.EnslavePrisoners = policy.On;
                 st.Tell(world.GameHours, policy.On
-                    ? "town policy: jailors now enslave caged prisoners and put them to work by day"
-                    : "town policy: jailors no longer enslave prisoners or send them out to work");
+                    ? "town policy: slavery allowed; jailors enslave prisoners sentenced to it and put slaves to work by day"
+                    : "town policy: no slavery; jailors enslave no one and send no slaves out to work");
                 Log($"{pt.Name}: enslave prisoners policy {(policy.On ? "ON" : "OFF")}");
                 _dirty = true;
                 return true;
@@ -771,8 +772,8 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Finds a caged non-player prisoner in <paramref name="town"/> who is not yet enslaved under the player's faction (or not yet tracked in
-    /// <see cref="_slaves"/>).
+    /// Finds a caged non-player prisoner in <paramref name="town"/> sentenced to slavery (by the player or the steward) who is not yet enslaved
+    /// under the player's faction (or not yet tracked in <see cref="_slaves"/>).
     /// </summary>
     (CharacterId Prisoner, string CageId)? FindPrisonerToEnslave(World world, int town)
     {
@@ -785,7 +786,7 @@ public sealed partial class FiefdomSystem
                 continue;
             bool alreadyTracked = cold.SlaveState == 1 && cold.SlaveOwner == world.Player.Faction
                 && !cold.LastingId.IsNone && _slaves.ContainsKey(cold.LastingId.Value);
-            if (alreadyTracked) continue;
+            if (alreadyTracked || !SentencedToSlavery(cold)) continue;
 
             var cid = table.IdOf(s);
             if (IsClaimedByOtherJailor(cid)) continue;
@@ -964,7 +965,7 @@ public sealed partial class FiefdomSystem
                 break;
 
             case JailorTask.EnslavePrisoner:
-                if (!state.EnslavePrisoners || !targetCold.IsImprisoned || round.CageId is null
+                if (!state.EnslavePrisoners || !targetCold.IsImprisoned || !SentencedToSlavery(targetCold) || round.CageId is null
                     || world.Buildings.Find(round.CageId) is not { Complete: true } cageSite)
                 {
                     FinishJailorRound(world, id, slot);

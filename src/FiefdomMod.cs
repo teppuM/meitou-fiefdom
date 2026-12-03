@@ -33,6 +33,7 @@ public sealed class FiefdomMod : IMod
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.VisitorSitRow, "Sitting in town");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.TraderRow, "Caravan trader");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.PatrolRow, "Leading a road patrol");
+        context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.StewardRow, "Stewarding the town");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.JailorRow, "Jailor");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.SlaveCageRow, "Returning to cage");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.StandPostRow, "Working at post");
@@ -77,6 +78,7 @@ public sealed class FiefdomMod : IMod
         AddRow(context, "Fiefdom: add a caravan guard (testing)", context => AddToLineNow(context, PostKind.CaravanGuard));
         AddRow(context, "Fiefdom: add a patrol leader (testing)", context => AddToLineNow(context, PostKind.PatrolLeader));
         AddRow(context, "Fiefdom: add a road guard (testing)", context => AddToLineNow(context, PostKind.RoadGuard));
+        AddRow(context, "Fiefdom: add a jailor (testing)", context => AddToLineNow(context, PostKind.Jailor));
         AddRow(context, "Fiefdom: set every road patrol's road, nearest town first (testing)", SetPatrolRoadsNow, hasField: true);
         AddRow(context, "Fiefdom: arrange road patrols evenly (testing)", context =>
         {
@@ -116,6 +118,9 @@ public sealed class FiefdomMod : IMod
         AddRow(context, "Fiefdom: add a caravan guard animal (testing)", context => AddAnimalNow(context, FiefdomSystem.CaravanAnimalLine));
         AddRow(context, "Fiefdom: move the first caravan animal to the next caravan (testing)", CycleAnimalNow);
         AddRow(context, "Fiefdom: let the town keep ten animals (testing)", AnimalCapNow);
+        AddRow(context, "Fiefdom: make a townsperson steward, by name or the first idle (testing)", StewardByNameNow, hasField: true);
+        AddRow(context, "Fiefdom: log the steward and the prisoners (testing)", LogStewardNow);
+        AddRow(context, "Fiefdom: sentence a prisoner: none, keep, enslave or free, and its number (testing)", SentenceNow, hasField: true);
         context.Log($"{FiefdomSystem.RuleRecords.Count} buildings can take rules, {FiefdomSystem.StorageRecords.Count} are storage; {settlers}");
     }
 
@@ -410,6 +415,7 @@ public sealed class FiefdomMod : IMod
                 var taken = new HashSet<CharacterId>(town.Lines
                     .Where(l => l.Kind is PostKind.Trader or PostKind.CaravanGuard or PostKind.Guard or PostKind.PatrolLeader or PostKind.RoadGuard)
                     .SelectMany(l => l.Holders).Select(h => h.Id));
+                taken.Add(town.StewardId);
                 if (town.People.FirstOrDefault(p => !taken.Contains(p.Id)) is { } person)
                 {
                     context.Enqueue(new AddWorker(town.Number, line.Key, person.Id) { Tick = context.Tick });
@@ -437,6 +443,67 @@ public sealed class FiefdomMod : IMod
                 return $"{town.Name}: {line.Patrols.Count} road patrols set to {name}.";
             }
         return "No Fiefdom town.";
+    }
+
+    /// <summary>
+    /// The F10 row for testing: makes the townsperson whose name holds the field (any case) the steward of their town; with the field empty, the
+    /// first townsperson with no post.
+    /// </summary>
+    static string StewardByNameNow(DebugCommandContext context)
+    {
+        string name = context.Field.Trim();
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+        {
+            var who = name.Length == 0 ? town.People.FirstOrDefault(p => p.Post.Length == 0)
+                : town.People.FirstOrDefault(p => p.Name.Contains(name, StringComparison.OrdinalIgnoreCase));
+            if (who is null) continue;
+            context.Enqueue(new AppointSteward(town.Number, who.Id) { Tick = context.Tick });
+            return $"{town.Name}: {who.Name} appointed steward.";
+        }
+        return "No such townsperson.";
+    }
+
+    /// <summary>
+    /// The F10 row for testing: logs each town's steward, what they are doing, and the prisoners with their sentences.
+    /// </summary>
+    static string LogStewardNow(DebugCommandContext context)
+    {
+        var parts = new List<string>();
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+        {
+            string doing = town.People.FirstOrDefault(p => p.Id == town.StewardId)?.Post ?? "";
+            string prisoners = string.Join("; ", town.Prisoners.Select((p, i) =>
+                $"{i} {p.Name} ({p.Faction}{(p.Enemy ? ", enemy" : "")}) {p.Sentence}{(p.ByPlayer ? " by player" : p.Sentence != Sentence.None ? " by steward" : "")}"));
+            parts.Add($"{town.Name} steward {town.Steward} [{doing}]; prisoners: {(prisoners.Length > 0 ? prisoners : "none")}; news: "
+                + string.Join(" / ", town.News.TakeLast(3)));
+        }
+        string text = parts.Count > 0 ? string.Join(" | ", parts) : "No Fiefdom town.";
+        FiefdomSystem.Log(text);
+        return text;
+    }
+
+    /// <summary>
+    /// The F10 row for testing: sentences prisoner number N of the first town's Prisoners list (field: "keep 0", "enslave 1", "free 0", "none 0").
+    /// </summary>
+    static string SentenceNow(DebugCommandContext context)
+    {
+        var words = context.Field.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var sentence = words.Length == 0 ? Sentence.None : words[0].ToLowerInvariant() switch
+        {
+            "keep" => Sentence.Keep,
+            "enslave" => Sentence.Enslave,
+            "free" => Sentence.Free,
+            _ => Sentence.None,
+        };
+        int n = words.Length > 1 && int.TryParse(words[1], out int v) ? v : 0;
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+        {
+            if (n < 0 || n >= town.Prisoners.Count) continue;
+            var who = town.Prisoners[n];
+            context.Enqueue(new SetSentence(town.Number, who.Id, sentence) { Tick = context.Tick });
+            return $"{town.Name}: {who.Name} sentenced: {sentence}.";
+        }
+        return "No such prisoner.";
     }
 
     static string LogPatrolsNow(DebugCommandContext context)

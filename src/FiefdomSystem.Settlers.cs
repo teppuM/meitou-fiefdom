@@ -264,7 +264,7 @@ public sealed partial class FiefdomSystem
                 Apply(world, surplus);
                 break;
             default:
-                if (ApplyGuard(world, command) || ApplyRunners(world, command) || ApplyJailors(world, command) || ApplyTraders(world, command) || ApplyCaravans(world, command) || ApplyPatrols(world, command) || HandleAnimalCommand(world, command) || ApplyPost(world, command) || ApplyLine(world, command)) break;
+                if (ApplyGuard(world, command) || ApplyRunners(world, command) || ApplyJailors(world, command) || ApplySteward(world, command) || ApplyTraders(world, command) || ApplyCaravans(world, command) || ApplyPatrols(world, command) || HandleAnimalCommand(world, command) || ApplyPost(world, command) || ApplyLine(world, command)) break;
                 if (TownCommandTarget(world, command) is not { } target) return;
                 ApplyToTown(world, target.Town, target.State, command, now);
                 break;
@@ -414,29 +414,42 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Makes a living character of the player's standing in the town its steward (no longer steward of any other town), or leaves the town without
-    /// one.
+    /// Makes one of the town's own people its steward (leaving any other job they held), or leaves the town without one. Guards, characters in
+    /// the player's squads, lent people and the people of other towns are refused.
     /// </summary>
     void Appoint(World world, PlayerTown town, TownState state, CharacterId character, double now)
     {
         if (character.IsNone)
         {
-            if (state.Steward != 0) state.Tell(now, $"{NameOfLasting(world, state.Steward)} is no longer steward");
-            state.Steward = 0;
+            if (state.Steward != 0) StopSteward(world, state.Steward);
             return;
         }
 
         var table = world.Characters;
         if (!table.TryResolveNext(character, out int slot) || !table.Next[slot].Alive || table.Cold(slot) is not { IsPlayer: true, DiedTick: < 0 } cold)
+        {
+            Log($"{town.Name}: steward refused: {character} is not a living character of the player's");
             return;
+        }
         if (SquadRegistry.IsAnimal(cold)) return;
-        var at = table.Next[slot].Position;
-        if (Vector2.Distance(new Vector2(at.X, at.Z), Centre(town)) > town.Radius) return;
-
         ulong id = world.LastingIds.GetOrGive(character).Value;
-        foreach (var other in _towns.Values)
-            if (other.Steward == id) other.Steward = 0;
+        Log($"{town.Name}: appointing {cold.Name} ({id}) steward: resident of {(_residents.TryGetValue(id, out var lr) ? lr.Town : "nowhere")}, guard {IsGuard(id)}, lent {IsLentSquad(cold.SquadId)}");
+        if (!_residents.TryGetValue(id, out var r) || r.Town != state.Key || IsLentSquad(cold.SquadId))
+        {
+            state.Tell(now, $"{cold.Name} cannot be steward: the steward must be one of the town's own people");
+            return;
+        }
+        if (IsGuard(id))
+        {
+            state.Tell(now, $"{cold.Name} cannot be steward while a guard: take them off guard duty first");
+            return;
+        }
+        if (state.Steward == id) return;
+
+        if (state.Steward != 0) StopSteward(world, state.Steward);
+        ClearOtherRoles(world, id);
         state.Steward = id;
+        _stewardDuty.Remove(id);
         int personality = PersonalityOf(world, slot, cold);
         state.Tell(now, $"{cold.Name} is now steward ({Steward.NameOf(personality)})");
     }
@@ -854,12 +867,18 @@ public sealed partial class FiefdomSystem
             else Admit(world, town, state, group, p, squad, members, "taken in by you", 0, null);
             return;
         }
-        if (StewardHere(world, town, state) is not { } steward) return;
+        if (StewardHere(world, town, state) is not { } steward || !StewardMet(world, steward, group, squad)) return;
 
         var cold = world.Characters.Cold(steward)!;
         int personality = PersonalityOf(world, steward, cold);
         var verdict = Steward.Judge(personality, applicants, Rng.Hash(world.Seed, (ulong)group.Serial, RollPurpose, 0x57E7));
         world.Bark(world.Characters.IdOf(steward), verdict.Says);
+        if (LeaderSlot(world, squad) is { } met)
+        {
+            var sp = world.Characters.Next[steward].Position;
+            var lp = world.Characters.Next[met].Position;
+            Log($"group {group.Serial}: judged by steward {cold.Name} from {Vector2.Distance(new Vector2(sp.X, sp.Z), new Vector2(lp.X, lp.Z)):0} away, {world.GameHours - group.ArrivedAt:0.00} h after it arrived");
+        }
         if (verdict.Admit) Admit(world, town, state, group, p, squad, members, $"{verdict.Reason}, said {cold.Name}", verdict.Bribe, steward);
         else
         {
@@ -1427,11 +1446,11 @@ public sealed partial class FiefdomSystem
     int ResidentsOf(string key) => _residents.Values.Count(r => r.Town == key);
 
     /// <summary>
-    /// The steward's slot when they are alive, awake, still the player's and within the town; else null.
+    /// The steward's slot when they are alive, awake, paid, still the player's and within the town; else null.
     /// </summary>
-    static int? StewardHere(World world, PlayerTown town, TownState state)
+    int? StewardHere(World world, PlayerTown town, TownState state)
     {
-        if (state.Steward == 0) return null;
+        if (state.Steward == 0 || _pay.GetValueOrDefault(state.Steward)?.Unpaid > 0) return null;
 
         var table = world.Characters;
         var id = world.LastingIds.Find(new LastingId(state.Steward));

@@ -577,6 +577,7 @@ public sealed partial class FiefdomSystem : IChooserOwner
         chooser.Jobs((TaskType)KitRow, new KitJob(this));
         chooser.Jobs((TaskType)TraderRow, new TraderJob(this));
         chooser.Jobs((TaskType)PatrolRow, new PatrolJob(this));
+        chooser.Jobs((TaskType)StewardRow, new StewardJob(this));
         chooser.Jobs((TaskType)JailorRow, new JailorJob(this));
         chooser.Jobs((TaskType)SlaveCageRow, new SlaveCageJob(this));
         chooser.Jobs((TaskType)BeastHandlerRow, new HandlerJob(this));

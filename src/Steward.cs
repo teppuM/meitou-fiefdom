@@ -39,6 +39,29 @@ public sealed record Applicants(int Size, int FreeBeds, int Room, IReadOnlyList<
 public sealed record Verdict(bool Admit, string Reason, string Says, long Bribe = 0);
 
 /// <summary>
+/// What happens to a prisoner in one of the town's cages. Saved as a byte: never renumber.
+/// </summary>
+public enum Sentence : byte
+{
+    /// <summary>No sentence yet: the steward decides (with no steward, the prisoner stays caged).</summary>
+    None = 0,
+
+    /// <summary>Kept in the cage.</summary>
+    Keep = 1,
+
+    /// <summary>Enslaved by the town's jailors and put to work, while the town's slavery policy is on.</summary>
+    Enslave = 2,
+
+    /// <summary>Let out of the cage and let go.</summary>
+    Free = 3,
+}
+
+/// <summary>
+/// A steward's sentence on a prisoner: the sentence, what the steward says aloud, and any bribe taken from the prisoner's people.
+/// </summary>
+public sealed record Ruling(Sentence Sentence, string Says, long Bribe = 0);
+
+/// <summary>
 /// How a steward judges a group, coloured by the steward's personality (the character's dialogue personality tag). Beds and the cap bind every
 /// steward. Within them, an honourable, normal or brave steward keeps the player's rules exactly; the others bend them in their own way:
 /// <list type="bullet">
@@ -134,6 +157,56 @@ public static class Steward
         return broken is null
             ? new Verdict(true, "they meet your rules", "Welcome. Find yourselves a bed.")
             : new Verdict(false, broken, "Sorry. Town rules.");
+    }
+
+    /// <summary>
+    /// The most a traitorous steward takes to let a prisoner go.
+    /// </summary>
+    public const long PrisonerBribe = 500;
+
+    /// <summary>
+    /// What a personality does with prisoners, for the window.
+    /// </summary>
+    public static string DescribePrisoners(int personality) => personality switch
+    {
+        Honourable => "Never enslaves anyone; keeps enemies caged and lets the rest go.",
+        Kind => "Never enslaves anyone; keeps enemies caged and lets the rest go.",
+        Cruel => "Enslaves every prisoner while slavery is on, and never lets anyone go.",
+        Smart => "Puts every prisoner to work while slavery is on; else keeps enemies and lets the rest go.",
+        Fearful => "Keeps every prisoner locked up.",
+        Traitorous => "Lets prisoners go for a bribe from their people; otherwise as a plain steward.",
+        Dumb or Maniacal => "Sentences prisoners, but gets it wrong now and then.",
+        _ => "Enslaves enemies while slavery is on, else keeps them caged; lets the rest go.",
+    };
+
+    /// <summary>
+    /// The steward's sentence on a prisoner who has none from the player. <paramref name="enemy"/>: the prisoner's faction is at war with the
+    /// player's. <paramref name="slavery"/>: the town's slavery policy is on. <paramref name="purse"/>: what the prisoner's own people carry, for a
+    /// traitorous steward's bribe. <paramref name="roll"/>: the prisoner's own random draw, for a dumb or maniacal steward's mistakes.
+    /// </summary>
+    public static Ruling Sentence(int personality, bool enemy, bool slavery, long purse, ulong roll)
+    {
+        switch (personality)
+        {
+            case Honourable or Kind:
+                return enemy ? new Ruling(Fiefdom.Sentence.Keep, "You'll stay put until you've learned better.")
+                    : new Ruling(Fiefdom.Sentence.Free, "Go on. Don't make me regret this.");
+            case Cruel:
+                return slavery ? new Ruling(Fiefdom.Sentence.Enslave, "You'll work for your keep now.")
+                    : new Ruling(Fiefdom.Sentence.Keep, "Nobody leaves my cages.");
+            case Smart when slavery:
+                return new Ruling(Fiefdom.Sentence.Enslave, "Idle hands are wasted hands.");
+            case Fearful:
+                return new Ruling(Fiefdom.Sentence.Keep, "That door stays locked.");
+            case Traitorous when purse >= 100:
+                return new Ruling(Fiefdom.Sentence.Free, "Your friends paid. You were never here.", Math.Min(purse, PrisonerBribe));
+            case Dumb or Maniacal when Rng.Int(roll, MistakeOdds) == 0:
+                return Rng.Int(roll >> 8, 2) == 0 ? new Ruling(Fiefdom.Sentence.Free, "Off you go. Wait, should I...?")
+                    : new Ruling(Fiefdom.Sentence.Keep, "Stay in there. For now. I think.");
+        }
+
+        if (!enemy) return new Ruling(Fiefdom.Sentence.Free, "You can go.");
+        return slavery ? new Ruling(Fiefdom.Sentence.Enslave, "You'll work off what you did.") : new Ruling(Fiefdom.Sentence.Keep, "You stay in there.");
     }
 
     /// <summary>

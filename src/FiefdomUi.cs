@@ -91,7 +91,8 @@ sealed class FiefdomUi : IUiExtension
     static bool s_picking;
 
     /// <summary>
-    /// Residents tab state: sub-tab (0 People, 1 Homes, 2 Animals, 3 Slaves), search query, and status filter (0 All, 1 Working, 2 Idle).
+    /// Residents tab state: sub-tab (0 People, 1 Homes, 2 Animals, 3 Slaves, 4 Prisoners), search query, and status filter (0 All, 1 Working,
+    /// 2 Idle).
     /// </summary>
     static int s_resSubTab;
     static string s_resSearch = "";
@@ -406,7 +407,7 @@ sealed class FiefdomUi : IUiExtension
             bool steward = view.Details.TryGetValue(town, out var detail) && detail.StewardId == id;
             if (steward)
                 rows.Add(new UiMenuVerb("Stop being steward", () => Send(new AppointSteward(town, CharacterId.None) { Tick = 0 })));
-            else if (!target.Animal)
+            else if (!target.Animal && view.Residents.TryGetValue(id, out int livesIn) && livesIn == town)
                 rows.Add(new UiMenuVerb("Make town steward", () => Send(new AppointSteward(town, id) { Tick = 0 })));
             bool captain = detail is not null && detail.CaptainId == id;
             if (captain)
@@ -555,7 +556,7 @@ sealed class FiefdomUi : IUiExtension
                 else if (value == "policy") s_policySearch = "";
                 break;
             case "res-sub":
-                s_resSubTab = Math.Clamp(Number(value), 0, 3);
+                s_resSubTab = Math.Clamp(Number(value), 0, 4);
                 break;
             case "res-filter":
                 s_resFilter = Math.Clamp(Number(value), 0, 2);
@@ -631,8 +632,14 @@ sealed class FiefdomUi : IUiExtension
             case "clear-uniform" when town is not null && value.Length > 0:
                 Send(new SetJobUniform(town.Number, value, CharacterId.None, Clear: true) { Tick = 0 });
                 break;
-            case "free-slave" when town is not null && Pick(town.Slaves, Number(value)) is { } freedSlave:
+            case "free-slave" when town is not null && town.Slaves.FirstOrDefault(s => IdText(s.Id) == value) is { } freedSlave:
                 Send(new FreeTownSlave(town.Number, freedSlave.Id) { Tick = 0 });
+                break;
+            case "sentence" when town is not null && town.Prisoners.FirstOrDefault(p => IdText(p.Id) == value) is { } sentenced:
+                Send(new SetSentence(town.Number, sentenced.Id, NextSentence(sentenced)) { Tick = 0 });
+                break;
+            case "let-go" when town is not null && town.Prisoners.FirstOrDefault(p => IdText(p.Id) == value) is { } freed:
+                Send(new SetSentence(town.Number, freed.Id, Sentence.Free) { Tick = 0 });
                 break;
             case "caravan-approve" when town is not null && ActiveLine(town) is { } tline && Pick(tline.Holders, Number(value)) is { Group: > 0 } leader:
                 Send(new SetCaravanApproved(town.Number, leader.Group, !leader.Approved) { Tick = 0 });
@@ -807,12 +814,39 @@ sealed class FiefdomUi : IUiExtension
     /// <summary>
     /// A whole number from an argument (0 when it is not one).
     /// </summary>
+    /// <summary>
+    /// A character's id as a button's argument, so a list that changes before the click acts on no one rather than on whoever took the row.
+    /// </summary>
+    static string IdText(CharacterId id) => string.Create(CultureInfo.InvariantCulture, $"{id.Slot}.{id.Generation}");
+
     static int Number(string text) => int.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int n) ? n : 0;
 
     /// <summary>
     /// The item at <paramref name="index"/>, or null.
     /// </summary>
     static T? Pick<T>(IReadOnlyList<T> list, int index) where T : class => index >= 0 && index < list.Count ? list[index] : null;
+
+    /// <summary>
+    /// The player's next sentence for a prisoner: the steward decides, then keep caged, then enslave, then round again.
+    /// </summary>
+    static Sentence NextSentence(PrisonerLine prisoner) =>
+        !prisoner.ByPlayer ? Sentence.Keep : prisoner.Sentence == Sentence.Keep ? Sentence.Enslave : Sentence.None;
+
+    /// <summary>
+    /// A prisoner's sentence as the Prisoners list shows it.
+    /// </summary>
+    static string SentenceText(PrisonerLine prisoner, TownView town)
+    {
+        string by = prisoner.ByPlayer ? "by you" : "by the steward";
+        return prisoner.Sentence switch
+        {
+            Sentence.Keep => $"kept caged ({by})",
+            Sentence.Enslave when !town.EnslavePrisoners => $"to be enslaved ({by}); slavery is off in Policies",
+            Sentence.Enslave => $"to be enslaved ({by})",
+            _ when town.StewardId.IsNone => "no sentence: stays caged until you or a steward give one",
+            _ => "awaiting the steward's sentence",
+        };
+    }
 
     /// <summary>
     /// The selected work line in <paramref name="town"/>, or null when none is selected or it no longer exists.
@@ -1858,6 +1892,8 @@ sealed class FiefdomUi : IUiExtension
     {
         bool showSlaves = town.Slaves.Count > 0 || town.EnslavePrisoners;
         if (!showSlaves && s_resSubTab == 3) s_resSubTab = 0;
+        bool showPrisoners = town.Prisoners.Count > 0;
+        if (!showPrisoners && s_resSubTab == 4) s_resSubTab = 0;
 
         // Top sub-tabs + People search/filter
         float x = 0f;
@@ -1868,6 +1904,7 @@ sealed class FiefdomUi : IUiExtension
             ("res-sub-1", $"Homes ({town.Homes.Count})", 1, true),
             ("res-sub-2", $"Animals ({town.Animals.Count}/{town.AnimalCap})", 2, true),
             ("res-sub-3", $"Slaves ({town.Slaves.Count})", 3, showSlaves),
+            ("res-sub-4", $"Prisoners ({town.Prisoners.Count})", 4, showPrisoners),
         ];
         foreach (var s in subs)
         {
@@ -1938,6 +1975,11 @@ sealed class FiefdomUi : IUiExtension
         {
             rhead.Children.Add(new UiNode(keys.Node("res-ch-1"), UiNodeKind.Label) { Placement = P(new UiLength(0f, 0.44f), 20f, 8f, 1f), Style = keys.CardTitle, Text = "ANIMAL" });
             rhead.Children.Add(new UiNode(keys.Node("res-ch-2"), UiNodeKind.Label) { Placement = P(new UiLength(-104f, 0.56f), 20f, new UiLength(8f, 0.44f), 1f), Style = keys.CardTitle, Text = "ROLE" });
+        }
+        else if (s_resSubTab == 4)
+        {
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-1"), UiNodeKind.Label) { Placement = P(new UiLength(-206f, 1f), 20f, 8f, 1f), Style = keys.CardTitle, Text = "PRISONER & SENTENCE" });
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-2"), UiNodeKind.Label) { Placement = P(196f, 20f, Right: 8f, Top: 1f), Style = keys.RightText, Text = $"{HexDim}SENTENCE" });
         }
         else
         {
@@ -2071,6 +2113,34 @@ sealed class FiefdomUi : IUiExtension
                 }
             }
         }
+        else if (s_resSubTab == 4)
+        {
+            for (int i = 0; i < town.Prisoners.Count; i++)
+            {
+                var pr = town.Prisoners[i];
+                var row = new UiNode(keys.Node($"res-prisoner-row-{i}"))
+                {
+                    Placement = P(UiLength.Fill, 26f), Style = i % 2 == 0 ? keys.RowEven : keys.RowOdd,
+                };
+                string faction = pr.Faction.Length == 0 ? "" : $" {HexDim}· {HexInk}{Esc(pr.Faction)}{(pr.Enemy ? " (enemy)" : "")}";
+                row.Children.Add(new UiNode(keys.Node($"res-prisoner-{i}"), UiNodeKind.Label)
+                {
+                    Placement = P(new UiLength(-206f, 1f), 24f, 8f, 1f), Style = keys.Text,
+                    Text = $"{HexBright}{Esc(pr.Name)}{faction} {HexDim}· {HexInk}{Esc(SentenceText(pr, town))}",
+                });
+                row.Children.Add(new UiNode(keys.Node($"res-sentence-{i}"), UiNodeKind.Button)
+                {
+                    Placement = P(126f, 20f, Right: 70f, Top: 3f), Style = pr.ByPlayer ? keys.SmallChosen : keys.Small,
+                    Text = !pr.ByPlayer ? "Steward decides" : pr.Sentence == Sentence.Enslave ? "Enslave" : "Keep caged",
+                    Action = keys.Do, Argument = $"sentence:{IdText(pr.Id)}",
+                });
+                row.Children.Add(new UiNode(keys.Node($"res-let-go-{i}"), UiNodeKind.Button)
+                {
+                    Placement = P(62f, 20f, Right: 4f, Top: 3f), Style = keys.Small, Text = "Let go", Action = keys.Do, Argument = $"let-go:{IdText(pr.Id)}",
+                });
+                scroll.Children.Add(row);
+            }
+        }
         else
         {
             if (town.Slaves.Count == 0)
@@ -2096,7 +2166,7 @@ sealed class FiefdomUi : IUiExtension
                     });
                     row.Children.Add(new UiNode(keys.Node($"res-free-slave-{i}"), UiNodeKind.Button)
                     {
-                        Placement = P(68f, 20f, Right: 4f, Top: 3f), Style = keys.Small, Text = "Free", Action = keys.Do, Argument = $"free-slave:{i}",
+                        Placement = P(68f, 20f, Right: 4f, Top: 3f), Style = keys.Small, Text = "Free", Action = keys.Do, Argument = $"free-slave:{IdText(s.Id)}",
                     });
                     scroll.Children.Add(row);
                 }
@@ -2218,10 +2288,15 @@ sealed class FiefdomUi : IUiExtension
             });
         }
         lscroll.Children.Add(rStew);
-        lscroll.Children.Add(new UiNode(keys.Node("set-steward-note"), UiNodeKind.Label)
+        int si = 0, maxNoteChars = Math.Max(28, (int)((leftW - 36f) / 6.8f));
+        foreach (string chunk in WrapText(town.StewardNote, maxNoteChars))
         {
-            Placement = P(UiLength.Fill, 20f), Style = keys.Note, Text = $"  {Esc(town.StewardNote)}",
-        });
+            lscroll.Children.Add(new UiNode(keys.Node(si == 0 ? "set-steward-note" : $"set-steward-note-{si}"), UiNodeKind.Label)
+            {
+                Placement = P(UiLength.Fill, 17f), Style = keys.Note, Text = $"  {Esc(chunk)}",
+            });
+            si++;
+        }
 
         string stewardSample = town.Steward is "none" or "away" ? "Bob"
             : town.Steward.IndexOf(" (", StringComparison.Ordinal) is int paren and > 0 ? town.Steward[..paren] : town.Steward;
@@ -2293,7 +2368,7 @@ sealed class FiefdomUi : IUiExtension
         r1.Children.Add(new UiNode(keys.Node("pol-ens-lbl"), UiNodeKind.Label)
         {
             Placement = P(new UiLength(-78f, 1f), 24f, 8f, 1f), Style = keys.Text,
-            Text = $"{HexBright}Enslave caged prisoners  {HexDim}· Jailors shackle prisoners to work open machines by day",
+            Text = $"{HexBright}Allow slavery  {HexDim}· Jailors enslave prisoners sentenced to it (Residents, Prisoners) and put slaves to work by day",
         });
         r1.Children.Add(new UiNode(keys.Node("policy-enslave"), UiNodeKind.Button)
         {
