@@ -602,14 +602,14 @@ public sealed partial class FiefdomSystem
     /// Counts player-packed and existing manifest trade goods currently carried by alive, in-town Pack animals of <paramref name="town"/>,
     /// without double-counting manifest items that also match <see cref="TownState.TraderGoods"/>.
     /// </summary>
-    int CountInTownPackAnimalCargo(World world, PlayerTown town, TownState state)
+    int CountInTownPackAnimalCargo(World world, PlayerTown town, TownState state, ulong trader)
     {
         int total = 0;
         var table = world.Characters;
         Goods bagAllowed = state.TraderGoods & ~(Goods.Weapons | Goods.Armour);
         foreach (var (aid, rec) in _animals)
         {
-            if (rec.Town != state.Key || rec.Role != AnimalRole.Pack) continue;
+            if (rec.Town != state.Key || rec.Role != AnimalRole.Pack || !PackOfTrader(aid, trader)) continue;
             var ac = world.LastingIds.Find(new LastingId(aid));
             if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive) continue;
             if (!InTown(table.Next[aslot].Position, town)) continue;
@@ -677,12 +677,12 @@ public sealed partial class FiefdomSystem
     /// Finds the next eligible in-town Pack animal (conscious, not fighting, not imprisoned, not carried, wearing a backpack, below 40 manifest
     /// units, and not in <paramref name="done"/>) that the trader should physically load from town stock.
     /// </summary>
-    (ulong Id, int RemainingCap, Vector3 Pos, string Name)? FindPackAnimalToLoad(World world, PlayerTown town, string townKey, HashSet<ulong> done)
+    (ulong Id, int RemainingCap, Vector3 Pos, string Name)? FindPackAnimalToLoad(World world, PlayerTown town, string townKey, HashSet<ulong> done, ulong trader)
     {
         var table = world.Characters;
         foreach (var (aid, rec) in _animals)
         {
-            if (rec.Town != townKey || rec.Role != AnimalRole.Pack || done.Contains(aid)) continue;
+            if (rec.Town != townKey || rec.Role != AnimalRole.Pack || done.Contains(aid) || !PackOfTrader(aid, trader)) continue;
             var ac = world.LastingIds.Find(new LastingId(aid));
             if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive) continue;
             var apos = table.Next[aslot].Position;
@@ -757,7 +757,7 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// Estimates the sell value of nearby (within 650u) Pack animals' manifest and player-packed backpack goods at a destination shop.
     /// </summary>
-    long EstimatePackAnimalCargoValueAtShop(World world, Meitou.Simulation.Trading.Market market, Meitou.Simulation.Trading.Trader terms, TownState state, Vector3 traderPos, int playerFaction)
+    long EstimatePackAnimalCargoValueAtShop(World world, Meitou.Simulation.Trading.Market market, Meitou.Simulation.Trading.Trader terms, TownState state, Vector3 traderPos, int playerFaction, ulong trader)
     {
         const float NearbySq = 650f * 650f;
         long total = 0;
@@ -765,7 +765,7 @@ public sealed partial class FiefdomSystem
         Goods bagAllowed = state.TraderGoods & ~(Goods.Weapons | Goods.Armour);
         foreach (var (aid, rec) in _animals)
         {
-            if (rec.Town != state.Key || rec.Role != AnimalRole.Pack) continue;
+            if (rec.Town != state.Key || rec.Role != AnimalRole.Pack || !PackOfTrader(aid, trader)) continue;
             var ac = world.LastingIds.Find(new LastingId(aid));
             if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive) continue;
             var apos = table.Next[aslot].Position;
@@ -818,7 +818,7 @@ public sealed partial class FiefdomSystem
     /// Finds the nearest conscious, non-fighting, nearby (within <paramref name="maxRange"/>) Pack animal of <paramref name="townKey"/> that still
     /// carries sellable manifest or player-packed backpack goods, excluding any animals already skipped in <paramref name="done"/>.
     /// </summary>
-    (ulong Id, Vector3 Pos, string Name)? FindNearbyPackAnimalWithCargo(World world, string townKey, Vector3 fromPos, Goods traderGoods, HashSet<ulong> done, float maxRange = 650f)
+    (ulong Id, Vector3 Pos, string Name)? FindNearbyPackAnimalWithCargo(World world, string townKey, ulong trader, Vector3 fromPos, Goods traderGoods, HashSet<ulong> done, float maxRange = 650f)
     {
         float nearbySq = maxRange * maxRange;
         var table = world.Characters;
@@ -827,7 +827,7 @@ public sealed partial class FiefdomSystem
 
         foreach (var (aid, rec) in _animals)
         {
-            if (rec.Town != townKey || rec.Role != AnimalRole.Pack || done.Contains(aid)) continue;
+            if (rec.Town != townKey || rec.Role != AnimalRole.Pack || done.Contains(aid) || !PackOfTrader(aid, trader)) continue;
             var ac = world.LastingIds.Find(new LastingId(aid));
             if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive) continue;
             var apos = table.Next[aslot].Position;
@@ -1033,7 +1033,7 @@ public sealed partial class FiefdomSystem
             }
             else if (rec.Role is AnimalRole.Pack or AnimalRole.CaravanGuard)
             {
-                CharacterId trader = FindActiveTraderInTown(world, rec.Town);
+                CharacterId trader = CaravanFollowTarget(world, id);
                 var wantTask = rec.Role == AnimalRole.CaravanGuard ? TaskType.Bodyguard : TaskType.StayCloseToTarget;
                 if (!trader.IsNone)
                 {
@@ -1126,30 +1126,6 @@ public sealed partial class FiefdomSystem
                 return rc;
         }
         return CharacterId.None;
-    }
-
-    CharacterId FindActiveTraderInTown(World world, string townKey)
-    {
-        CharacterId returningFallback = CharacterId.None;
-        foreach (var (tid, trip) in _traderTrips)
-        {
-            if (trip.Town != townKey) continue;
-            var tc = world.LastingIds.Find(new LastingId(tid));
-            if (tc.IsNone || !world.Characters.TryResolveNext(tc, out int ts) || !world.Characters.Next[ts].Alive
-                || world.Characters.Cold(ts) is not { Medical.Dead: false } tcold) continue;
-            // If a caravan guard is carrying this trader home, follow the rescuer instead of the carried trader.
-            CharacterId followId = tc;
-            if (!tcold.CarriedBy.IsNone && world.Characters.TryResolveNext(tcold.CarriedBy, out int cs)
-                && world.Characters.Next[cs].Alive
-                && world.Characters.Cold(cs) is { IsPlayer: true, Medical.Dead: false, LastingId.IsNone: false } carrierCold
-                && _caravanGuards.ContainsKey(carrierCold.LastingId.Value))
-            {
-                followId = tcold.CarriedBy;
-            }
-            if (trip.Stage != TraderStage.Returning) return followId;
-            if (returningFallback.IsNone) returningFallback = followId;
-        }
-        return returningFallback;
     }
 
     void StepHandlers(World world)

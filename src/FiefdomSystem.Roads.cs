@@ -88,6 +88,15 @@ public sealed partial class FiefdomSystem
                 if (Vector2.Distance(new Vector2(mpos.X, mpos.Z), new Vector2(leaderPos.X, leaderPos.Z)) > RoadJoinRange) continue;
                 if (MoveTo(world, mc, road)) Log($"{town.Name}: {mcold.Name} walks with Caravan {c.Number}");
             }
+            foreach (ulong a in c.Animals)
+            {
+                var ac = world.LastingIds.Find(new LastingId(a));
+                if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || table.Cold(aslot) is not { } acold) continue;
+                if (acold.SquadId == road.Id || !Standing(table, aslot, acold)) continue;
+                var apos = table.Next[aslot].Position;
+                if (Vector2.Distance(new Vector2(apos.X, apos.Z), new Vector2(leaderPos.X, leaderPos.Z)) > RoadJoinRange) continue;
+                if (MoveTo(world, ac, road)) Log($"{town.Name}: {acold.Name} walks with Caravan {c.Number}");
+            }
         }
 
         // Every road squad with anyone in it, its caravan on the road, at home or deleted.
@@ -101,7 +110,7 @@ public sealed partial class FiefdomSystem
             if (ParseRoadTag(road.ModTags[ModId]) is not { } at || FindTown(world, at.Town) is not { } town) continue;
             var caravan = FindCaravan(at.Town, at.Number);
             KeepRoadLeader(world, town, at.Town, at.Number, caravan, road);
-            if (caravan is null || !OnRoad(caravan)) SendRoadHome(world, town, at.Number, road);
+            if (caravan is null || !OnRoad(caravan)) SendRoadHome(world, town, at.Town, at.Number, road);
         }
     }
 
@@ -133,7 +142,7 @@ public sealed partial class FiefdomSystem
 
     /// <summary>
     /// The road squad's leader: its trader while in it and standing, else the first of the caravan's own guards in it standing (the interim
-    /// leader). Nobody else in the squad (someone taken off the line mid-run) ever leads. The news says once when a guard takes over, also when
+    /// leader). Nobody else in the squad (someone taken off the line mid-run, or an animal) ever leads. The news says once when a guard takes over, also when
     /// the game itself moved them to the front (it does when a leader dies, not when one is knocked out).
     /// </summary>
     void KeepRoadLeader(World world, PlayerTown town, string key, int number, Caravan? caravan, Squad road)
@@ -171,22 +180,36 @@ public sealed partial class FiefdomSystem
 
     /// <summary>
     /// A road squad whose caravan is home (or gone): each member inside the town goes back to Fiefdom's own squad of the home (or guardhouse)
-    /// they live in, taking an even share of the road purse; one whose home is gone moves into a home with a free bed (any home for a robot);
-    /// with none, they stay in the road squad and the news says so once. Members still outside walk home: caravan people by their own lines'
-    /// steps, anyone else (taken off the line mid-run) from here.
+    /// they live in, taking an even share of the road purse (animals take none and go back to the town's animal squad); one whose home is gone
+    /// moves into a home with a free bed (any home for a robot); with none, they stay in the road squad and the news says so once. Members
+    /// still outside walk home: caravan people and caravan animals by their own lines' steps, anyone else (taken off the line mid-run) from here.
     /// </summary>
-    void SendRoadHome(World world, PlayerTown town, int number, Squad road)
+    void SendRoadHome(World world, PlayerTown town, string key, int number, Squad road)
     {
         var table = world.Characters;
+        int people = 0;
+        foreach (var m in road.Members)
+            if (table.TryResolveNext(m, out int ps) && table.Cold(ps) is { LastingId.IsNone: false } pc && _residents.ContainsKey(pc.LastingId.Value)) people++;
         foreach (var m in road.Members.ToArray())
         {
             if (!table.TryResolveNext(m, out int slot) || table.Cold(slot) is not { LastingId.IsNone: false } cold || !table.Next[slot].Alive) continue;
             if (cold.Medical is { Dead: true }) continue;
             ulong id = cold.LastingId.Value;
             var pos = table.Next[slot].Position;
+            bool animal = _animals.TryGetValue(id, out var townAnimal);
             if (!InTown(pos, town))
             {
-                if (!_traders.ContainsKey(id) && !_caravanGuards.ContainsKey(id)) OrderStrandedCaravanMemberHome(world, town, id, m, slot, cold, pos);
+                if (!_traders.ContainsKey(id) && !_caravanGuards.ContainsKey(id) && !(animal && IsCaravanAnimal(townAnimal!)))
+                    OrderStrandedCaravanMemberHome(world, town, id, m, slot, cold, pos);
+                continue;
+            }
+            if (animal)
+            {
+                if (AnimalSquad(world, town, TownOf(key)) is { } herd && MoveTo(world, m, herd))
+                {
+                    Log($"{town.Name}: {townAnimal!.Name} home from Caravan {number}");
+                    _dirty = true;
+                }
                 continue;
             }
             if (!_residents.TryGetValue(id, out var r)) continue;
@@ -211,8 +234,9 @@ public sealed partial class FiefdomSystem
                 }
                 continue;
             }
-            long share = road.Members.Count > 0 ? road.Money / road.Members.Count : 0;
+            long share = people > 0 ? road.Money / people : 0;
             if (!MoveTo(world, m, home)) continue;
+            people--;
             road.Money -= share;
             home.Money += share;
             _roadHomeless.Remove(id);

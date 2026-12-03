@@ -39,42 +39,48 @@ public sealed class FiefdomMod : IMod
         context.AddSystem(FiefdomSystem.ModId, FiefdomSystem.Create, SystemAnchor.End);
         EngineHooks.RegisterSlaveInventoryAccess(context);
         context.AddUi(new FiefdomUi());
-        context.AddDebugCommand("Fiefdom: bring settlers now", BringNow);
-        context.AddDebugCommand("Fiefdom: plan beds in homes (testing)", PlanBedsNow, hasField: true);
-        context.AddDebugCommand("Fiefdom: make the selected character steward", StewardNow);
-        context.AddDebugCommand("Fiefdom: residents take open work posts (testing)", PostsNow);
-        context.AddDebugCommand("Fiefdom: plan a shop counter in homes (testing)", CounterNow, hasField: true);
-        context.AddDebugCommand("Fiefdom: put food in town stock (testing)", FoodNow, hasField: true);
-        context.AddDebugCommand("Fiefdom: plan two beds in each guardhouse (testing)", GuardBedsNow);
-        context.AddDebugCommand("Fiefdom: bring visitors now (testing)", VisitorsNow);
-        context.AddDebugCommand("Fiefdom: put first aid kits in town stock (testing)", KitsNow, hasField: true);
-        context.AddDebugCommand("Fiefdom: log what townspeople are doing", MindsNow);
-        context.AddDebugCommand("Fiefdom: set relations with a faction (testing)", RelationNow, hasField: true);
-        context.AddDebugCommand("Fiefdom: settle selected character in town (testing)", SettleNow);
-        context.AddDebugCommand("Fiefdom: reclaim first settled resident (testing)", ReclaimNow);
-        context.AddDebugCommand("Fiefdom: make the selected character guard captain (testing)", CaptainNow);
-        context.AddDebugCommand("Fiefdom: plan furniture in each guardhouse (testing)", GuardFurnitureNow, hasField: true);
-        context.AddDebugCommand("Fiefdom: put first aid kits in town shops (testing)", ShopKitsNow, hasField: true);
-        context.AddDebugCommand("Fiefdom: make the selected character's outfit the guard uniform (testing)", UniformNow);
-        context.AddDebugCommand("Fiefdom: set the game speed, up to 20 (testing)", SpeedNow, hasField: true);
-        context.AddDebugCommand("Fiefdom: put the guard uniform in town stock (testing)", c => StockUniform(c, StockUniformWhere.TownStock));
-        context.AddDebugCommand("Fiefdom: put the guard uniform in guardhouse armories (testing)", c => StockUniform(c, StockUniformWhere.Armories));
-        context.AddDebugCommand("Fiefdom: put the guard uniform in town shops (testing)", c => StockUniform(c, StockUniformWhere.Shops));
-        context.AddDebugCommand("Fiefdom: take the first guard off the guards (testing)", GuardOffNow);
-        context.AddDebugCommand("Fiefdom: set job title (testing)", SetTitleNow, hasField: true);
-        context.AddDebugCommand("Fiefdom: toggle cosmetic work post (testing)", CosmeticPostNow);
-        context.AddDebugCommand("Fiefdom: toggle enslave policy (testing)", EnslavePolicyNow);
-        context.AddDebugCommand("Fiefdom: open hire talk with first resident (testing)", HireTalkNow);
-        context.AddDebugCommand("Fiefdom: hire first resident (testing)", HireResidentNow);
-        context.AddDebugCommand("Fiefdom: manage inventory of first resident (testing)", ManageInventoryNow);
-        context.AddDebugCommand("Fiefdom: spawn caged prisoner (testing)", SpawnPrisonerNow);
-        context.AddDebugCommand("Fiefdom: free first town slave (testing)", FreeSlaveNow);
-        context.AddDebugCommand("Fiefdom: spawn test pack bull in squad (testing)", SpawnTestAnimalNow);
-        context.AddDebugCommand("Fiefdom: add a caravan trader (testing)", context => AddToLineNow(context, PostKind.Trader));
-        context.AddDebugCommand("Fiefdom: add a caravan guard (testing)", context => AddToLineNow(context, PostKind.CaravanGuard));
-        context.AddDebugCommand("Fiefdom: send out every caravan (testing)", SendCaravansNow);
-        context.AddDebugCommand("Fiefdom: arrange caravans evenly (testing)", ArrangeCaravansNow);
-        context.AddDebugCommand("Fiefdom: log the caravans (testing)", LogCaravansNow);
+        context.AddFrame(frame => FiefdomUi.UiScale = frame.UiScale);
+        AddConsoleRows(context);
+        AddRow(context, "Fiefdom: bring settlers now", BringNow);
+        AddRow(context, "Fiefdom: plan beds in homes (testing)", PlanBedsNow, hasField: true);
+        AddRow(context, "Fiefdom: make the selected character steward", StewardNow);
+        AddRow(context, "Fiefdom: residents take open work posts (testing)", PostsNow);
+        AddRow(context, "Fiefdom: plan a shop counter in homes (testing)", CounterNow, hasField: true);
+        AddRow(context, "Fiefdom: put food in town stock (testing)", FoodNow, hasField: true);
+        AddRow(context, "Fiefdom: plan two beds in each guardhouse (testing)", GuardBedsNow);
+        AddRow(context, "Fiefdom: bring visitors now (testing)", VisitorsNow);
+        AddRow(context, "Fiefdom: put first aid kits in town stock (testing)", KitsNow, hasField: true);
+        AddRow(context, "Fiefdom: log what townspeople are doing", MindsNow);
+        AddRow(context, "Fiefdom: set relations with a faction (testing)", RelationNow, hasField: true);
+        AddRow(context, "Fiefdom: settle selected character in town (testing)", SettleNow);
+        AddRow(context, "Fiefdom: reclaim first settled resident (testing)", ReclaimNow);
+        AddRow(context, "Fiefdom: make the selected character guard captain (testing)", CaptainNow);
+        AddRow(context, "Fiefdom: plan furniture in each guardhouse (testing)", GuardFurnitureNow, hasField: true);
+        AddRow(context, "Fiefdom: put first aid kits in town shops (testing)", ShopKitsNow, hasField: true);
+        AddRow(context, "Fiefdom: make the selected character's outfit the guard uniform (testing)", UniformNow);
+        AddRow(context, "Fiefdom: set the game speed, up to 20 (testing)", SpeedNow, hasField: true);
+        AddRow(context, "Fiefdom: put the guard uniform in town stock (testing)", c => StockUniform(c, StockUniformWhere.TownStock));
+        AddRow(context, "Fiefdom: put the guard uniform in guardhouse armories (testing)", c => StockUniform(c, StockUniformWhere.Armories));
+        AddRow(context, "Fiefdom: put the guard uniform in town shops (testing)", c => StockUniform(c, StockUniformWhere.Shops));
+        AddRow(context, "Fiefdom: take the first guard off the guards (testing)", GuardOffNow);
+        AddRow(context, "Fiefdom: set job title (testing)", SetTitleNow, hasField: true);
+        AddRow(context, "Fiefdom: toggle cosmetic work post (testing)", CosmeticPostNow);
+        AddRow(context, "Fiefdom: toggle enslave policy (testing)", EnslavePolicyNow);
+        AddRow(context, "Fiefdom: open hire talk with first resident (testing)", HireTalkNow);
+        AddRow(context, "Fiefdom: hire first resident (testing)", HireResidentNow);
+        AddRow(context, "Fiefdom: manage inventory of first resident (testing)", ManageInventoryNow);
+        AddRow(context, "Fiefdom: spawn caged prisoner (testing)", SpawnPrisonerNow);
+        AddRow(context, "Fiefdom: free first town slave (testing)", FreeSlaveNow);
+        AddRow(context, "Fiefdom: spawn test pack bull in squad (testing)", SpawnTestAnimalNow);
+        AddRow(context, "Fiefdom: add a caravan trader (testing)", context => AddToLineNow(context, PostKind.Trader));
+        AddRow(context, "Fiefdom: add a caravan guard (testing)", context => AddToLineNow(context, PostKind.CaravanGuard));
+        AddRow(context, "Fiefdom: send out every caravan (testing)", SendCaravansNow);
+        AddRow(context, "Fiefdom: arrange caravans evenly (testing)", ArrangeCaravansNow);
+        AddRow(context, "Fiefdom: log the caravans (testing)", LogCaravansNow);
+        AddRow(context, "Fiefdom: add a pack animal (testing)", context => AddAnimalNow(context, FiefdomSystem.PackAnimalLine));
+        AddRow(context, "Fiefdom: add a caravan guard animal (testing)", context => AddAnimalNow(context, FiefdomSystem.CaravanAnimalLine));
+        AddRow(context, "Fiefdom: move the first caravan animal to the next caravan (testing)", CycleAnimalNow);
+        AddRow(context, "Fiefdom: let the town keep ten animals (testing)", AnimalCapNow);
         context.Log($"{FiefdomSystem.RuleRecords.Count} buildings can take rules, {FiefdomSystem.StorageRecords.Count} are storage; {settlers}");
     }
 
@@ -406,15 +412,118 @@ public sealed class FiefdomMod : IMod
         {
             var traders = town.Lines.FirstOrDefault(l => l.Kind == PostKind.Trader);
             var guards = town.Lines.FirstOrDefault(l => l.Kind == PostKind.CaravanGuard);
+            var animals = town.Lines.Where(l => l.Key.StartsWith(FiefdomSystem.PackAnimalLine, StringComparison.Ordinal)
+                || l.Key.StartsWith(FiefdomSystem.CaravanAnimalLine, StringComparison.Ordinal)).SelectMany(l => l.Holders).ToList();
+            string Names(IEnumerable<HolderLine> holders) => string.Join(", ", holders.Select(h => h.Name + (h.Pinned ? "*" : "")));
             string text = $"{town.Name} caravans: " + string.Join("; ", (traders?.Caravans ?? []).Select(cv =>
                 $"{cv.Number} {(cv.Leader.Length > 0 ? cv.Leader : "no trader")} " +
                 $"{((traders?.Holders.FirstOrDefault(h => h.Group == cv.Number)?.Approved ?? false) ? "sent out" : "held")} [" +
-                string.Join(", ", (guards?.Holders ?? []).Where(h => h.Group == cv.Number).Select(h => h.Name + (h.Pinned ? "*" : ""))) + "]"))
-                + "; none [" + string.Join(", ", (guards?.Holders ?? []).Where(h => h.Group == 0).Select(h => h.Name + (h.Pinned ? "*" : ""))) + "]";
+                Names((guards?.Holders ?? []).Where(h => h.Group == cv.Number)) + "] {" + Names(animals.Where(h => h.Group == cv.Number)) + "}"))
+                + "; none [" + Names((guards?.Holders ?? []).Where(h => h.Group == 0)) + "] {" + Names(animals.Where(h => h.Group == 0)) + "}";
             FiefdomSystem.Log(text);
             return text;
         }
         return "No Fiefdom town.";
+    }
+
+    #region Testing rows from the console
+
+    /// <summary>
+    /// Fiefdom's F10 menu rows, kept so the console's <c>fiefdom</c> command can run them by name.
+    /// </summary>
+    static readonly List<(string Label, Func<DebugCommandContext, string> Run)> Rows = [];
+
+    /// <summary>
+    /// Adds an F10 menu row and keeps it for the console's <c>fiefdom</c> command.
+    /// </summary>
+    static void AddRow(ModContext context, string label, Func<DebugCommandContext, string> run, bool hasField = false)
+    {
+        context.AddDebugCommand(label, run, hasField);
+        Rows.Add((label, run));
+    }
+
+    /// <summary>
+    /// On a game with mod console commands (MeitouClient 0.25.0 and later), adds <c>fiefdom &lt;words&gt; [= &lt;field&gt;]</c>: it runs the one Fiefdom
+    /// F10 row whose name holds every word, with the text after "=" as the row's field, in one console line instead of a walk through the menu;
+    /// <c>fiefdom</c> alone lists the rows. Found by reflection, since Fiefdom still runs on 0.24.0, which has no console commands.
+    /// </summary>
+    static void AddConsoleRows(ModContext context)
+    {
+        var add = typeof(ModContext).GetMethod("AddConsoleCommand");
+        var contextType = typeof(DebugCommandContext).Assembly.GetType("Meitou.Modding.ConsoleCommandContext");
+        if (add is null || contextType is null) return;
+        var run = typeof(FiefdomMod).GetMethod(nameof(ConsoleRun), System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+            .MakeGenericMethod(contextType).Invoke(null, null);
+        add.Invoke(context, ["fiefdom", "fiefdom [words of a row's name] [= field]", "Runs one of Fiefdom's F10 menu rows by name; alone, lists them.", run]);
+    }
+
+    static Func<T, string> ConsoleRun<T>() where T : class => c => RunConsoleRow(c);
+
+    /// <summary>
+    /// Runs the row the console line names, handing it the same context the menu would: the field, the selection, the camera target, the tick
+    /// and the command queue.
+    /// </summary>
+    static string RunConsoleRow(object c)
+    {
+        var t = c.GetType();
+        T Get<T>(string name) => (T)t.GetProperty(name)!.GetValue(c)!;
+        string line = string.Join(' ', Get<IReadOnlyList<string>>("Arguments"));
+        int eq = line.IndexOf('=');
+        string field = eq >= 0 ? line[(eq + 1)..].Trim() : "";
+        var words = (eq >= 0 ? line[..eq] : line).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length == 0) return string.Join("\n", Rows.Select(r => r.Label));
+        var hits = Rows.Where(r => words.All(w => r.Label.Contains(w, StringComparison.OrdinalIgnoreCase))).ToList();
+        if (hits.Count > 1 && hits.Where(h => string.Equals(h.Label, "Fiefdom: " + string.Join(' ', words), StringComparison.OrdinalIgnoreCase)).ToList()
+            is { Count: 1 } exact) hits = exact;
+        if (hits.Count == 0) return $"No Fiefdom row holds \"{string.Join(' ', words)}\".";
+        if (hits.Count > 1) return "Several Fiefdom rows match: " + string.Join("; ", hits.Select(h => h.Label));
+        var context = new DebugCommandContext(field, Get<IReadOnlyList<CharacterId>>("Selected"), Get<System.Numerics.Vector3>("Target"),
+            Get<long>("Tick"), Get<Action<SimCommand>>("Enqueue"));
+        return hits[0].Run(context);
+    }
+
+    #endregion
+
+    static string AddAnimalNow(DebugCommandContext context, string linePrefix)
+    {
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+            if (town.Lines.FirstOrDefault(l => l.Key.StartsWith(linePrefix, StringComparison.Ordinal)) is { } line)
+            {
+                context.Enqueue(new AddWorker(town.Number, line.Key, CharacterId.None) { Tick = context.Tick });
+                return $"{town.Name}: adding a free town animal to {line.Name}.";
+            }
+        return "No Fiefdom town with animals.";
+    }
+
+    static string AnimalCapNow(DebugCommandContext context)
+    {
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+        {
+            context.Enqueue(new SetAnimalCap(town.Number, 10) { Tick = context.Tick });
+            return $"{town.Name}: may keep ten animals.";
+        }
+        return "No Fiefdom town.";
+    }
+
+    static string CycleAnimalNow(DebugCommandContext context)
+    {
+        foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+        {
+            var line = town.Lines.FirstOrDefault(l => (l.Key.StartsWith(FiefdomSystem.PackAnimalLine, StringComparison.Ordinal)
+                || l.Key.StartsWith(FiefdomSystem.CaravanAnimalLine, StringComparison.Ordinal)) && l.Holders.Count > 0);
+            if (line is null) continue;
+            var h = line.Holders[0];
+            int next = 0;
+            if (line.Caravans.Count > 0)
+            {
+                int at = -1;
+                for (int i = 0; i < line.Caravans.Count; i++) if (line.Caravans[i].Number == h.Group) at = i;
+                next = h.Group == 0 ? line.Caravans[0].Number : at + 1 < line.Caravans.Count ? line.Caravans[at + 1].Number : 0;
+            }
+            context.Enqueue(new SetAnimalCaravan(town.Number, h.Id, next) { Tick = context.Tick });
+            return $"{town.Name}: moving {h.Name} to {(next == 0 ? "no caravan" : $"Caravan {next}")}.";
+        }
+        return "No caravan animal.";
     }
 
     static string SpawnPrisonerNow(DebugCommandContext context)

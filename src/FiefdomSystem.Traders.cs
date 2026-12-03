@@ -580,7 +580,7 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Whether the trader (or any conscious pack animal for their town) still carries at least one unit of manifest or player-packed backpack cargo.
+    /// Whether the trader (or any conscious pack animal of their caravan) still carries at least one unit of manifest or player-packed backpack cargo.
     /// </summary>
     bool TraderStillCarriesCargo(World world, CharacterCold cold, TraderTrip trip, TownState state)
     {
@@ -588,7 +588,7 @@ public sealed partial class FiefdomSystem
         var table = world.Characters;
         foreach (var (aid, rec) in _animals)
         {
-            if (rec.Town != state.Key || rec.Role != AnimalRole.Pack) continue;
+            if (rec.Town != state.Key || rec.Role != AnimalRole.Pack || cold.LastingId.IsNone || !PackOfTrader(aid, cold.LastingId.Value)) continue;
             var ac = world.LastingIds.Find(new LastingId(aid));
             if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive) continue;
             if (table.Cold(aslot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, IsImprisoned: false, Inventory: { } ainv }) continue;
@@ -676,7 +676,7 @@ public sealed partial class FiefdomSystem
                         var state = TownOf(key);
                         bool hasStock = FindSurplusForTrader(world, town, state, state.TraderGoods) is not null;
                         bool hasBag = (cold.Inventory is { } tinv && CountBackpackTradeGoods(tinv, state.TraderGoods) > 0)
-                            || CountInTownPackAnimalCargo(world, town, state) > 0;
+                            || CountInTownPackAnimalCargo(world, town, state, id) > 0;
                         if (CaravanLedBy(id) is not { Approved: true })
                         {
                             // Held: the caravan waits at home until the player sends it out.
@@ -1039,7 +1039,7 @@ public sealed partial class FiefdomSystem
                 {
                     var ac = world.LastingIds.Find(new LastingId(trip.LoadAnimalId));
                     int aslot = -1;
-                    bool validAnimal = !ac.IsNone && table.TryResolveNext(ac, out aslot) && table.Next[aslot].Alive
+                    bool validAnimal = !ac.IsNone && PackOfTrader(trip.LoadAnimalId, id) && table.TryResolveNext(ac, out aslot) && table.Next[aslot].Alive
                         && InTown(table.Next[aslot].Position, town)
                         && table.Cold(aslot) is { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, InCombat: false, IsImprisoned: false, CarriedBy.IsNone: true } acold
                         && HasBackpack(acold);
@@ -1096,7 +1096,7 @@ public sealed partial class FiefdomSystem
                 }
 
                 // Phase 1B: pick up the next batch from town-stock boxes to physically carry to an in-town Pack animal.
-                if (!loadingTimedOut && FindPackAnimalToLoad(world, town, state.Key, trip.LoadedAnimals) is { } packTarget)
+                if (!loadingTimedOut && FindPackAnimalToLoad(world, town, state.Key, trip.LoadedAnimals, id) is { } packTarget)
                 {
                     if (FindSurplusForTrader(world, town, state, state.TraderGoods, trip.SkippedBoxes, trip.SkippedRecords) is { } animalBox)
                     {
@@ -1243,7 +1243,7 @@ public sealed partial class FiefdomSystem
                     }
                 }
 
-                int bagUnits = CountBackpackTradeGoods(inv, state.TraderGoods) + CountInTownPackAnimalCargo(world, town, state);
+                int bagUnits = CountBackpackTradeGoods(inv, state.TraderGoods) + CountInTownPackAnimalCargo(world, town, state, id);
                 int totalUnits = Math.Max(trip.CargoUnits, bagUnits);
                 if (totalUnits == 0)
                 {
@@ -1410,7 +1410,7 @@ public sealed partial class FiefdomSystem
                 // Step B: if the trader's own pack has no sellable goods right now, check for a nearby pack animal to relay from before leaving.
                 if (!TraderSelfCarriesCargo(cold, trip, state))
                 {
-                    if (trip.RelayTrips < 12 && FindNearbyPackAnimalWithCargo(world, state.Key, pos, state.TraderGoods, trip.RelayedAnimals) is { } nextAnimal)
+                    if (trip.RelayTrips < 12 && FindNearbyPackAnimalWithCargo(world, state.Key, id, pos, state.TraderGoods, trip.RelayedAnimals) is { } nextAnimal)
                     {
                         trip.PackCatchUpUntil = 0;
                         trip.RelayAnimalId = nextAnimal.Id;
@@ -1421,7 +1421,7 @@ public sealed partial class FiefdomSystem
                         return;
                     }
                     // If a slower pack animal with cargo is still catching up (within 2500u), pause briefly (up to 1.5 game hours) instead of leaving it behind.
-                    if (trip.RelayTrips < 12 && FindNearbyPackAnimalWithCargo(world, state.Key, pos, state.TraderGoods, trip.RelayedAnimals, 2500f) is not null)
+                    if (trip.RelayTrips < 12 && FindNearbyPackAnimalWithCargo(world, state.Key, id, pos, state.TraderGoods, trip.RelayedAnimals, 2500f) is not null)
                     {
                         if (trip.PackCatchUpUntil <= 0) trip.PackCatchUpUntil = world.GameHours + 1.5;
                         if (world.GameHours < trip.PackCatchUpUntil) return;
@@ -1716,7 +1716,7 @@ public sealed partial class FiefdomSystem
             if (!open) continue;
 
             long score = EstimateCargoValueAtShop(market, shop.Terms, cold, trip, state, playerFaction)
-                + EstimatePackAnimalCargoValueAtShop(world, market, shop.Terms, state, traderPos, playerFaction);
+                + EstimatePackAnimalCargoValueAtShop(world, market, shop.Terms, state, traderPos, playerFaction, cold.LastingId.Value);
             float d2 = Vector3.DistanceSquared(traderPos, shopPos);
             string shopName = !string.IsNullOrWhiteSpace(squad.Name) ? squad.Name : "shop";
             if (best is null || score > best.Value.Score
@@ -1927,7 +1927,7 @@ public sealed partial class FiefdomSystem
 
         // If a nearby pack animal still holds cargo (or a slower pack animal is catching up within 2500u), stay in Shopping to relay the next batch.
         var traderPos = world.Characters.Next[slot].Position;
-        if (trip.RelayTrips < 12 && FindNearbyPackAnimalWithCargo(world, state.Key, traderPos, state.TraderGoods, trip.RelayedAnimals) is { } relayAnimal)
+        if (trip.RelayTrips < 12 && FindNearbyPackAnimalWithCargo(world, state.Key, cold.LastingId.Value, traderPos, state.TraderGoods, trip.RelayedAnimals) is { } relayAnimal)
         {
             trip.Stage = TraderStage.Shopping;
             trip.PackCatchUpUntil = 0;
@@ -1941,7 +1941,7 @@ public sealed partial class FiefdomSystem
             _dirty = true;
             return;
         }
-        if (trip.RelayTrips < 12 && FindNearbyPackAnimalWithCargo(world, state.Key, traderPos, state.TraderGoods, trip.RelayedAnimals, 2500f) is not null)
+        if (trip.RelayTrips < 12 && FindNearbyPackAnimalWithCargo(world, state.Key, cold.LastingId.Value, traderPos, state.TraderGoods, trip.RelayedAnimals, 2500f) is not null)
         {
             trip.Stage = TraderStage.Shopping;
             trip.PackCatchUpUntil = world.GameHours + 1.5;

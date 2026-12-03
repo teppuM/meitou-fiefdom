@@ -21,8 +21,20 @@ public sealed record ArrangeCaravans(int Town) : SettlerCommand;
 public sealed record SetCaravanApproved(int Town, int Number, bool On) : SettlerCommand;
 
 /// <summary>
+/// Puts a town's pack animal or caravan guard animal into one of its caravans by hand (pinned there), or with <paramref name="Number"/> 0 keeps
+/// it out of every caravan (pinned to none).
+/// </summary>
+public sealed record SetAnimalCaravan(int Town, CharacterId Animal, int Number) : SettlerCommand;
+
+/// <summary>
+/// The three pools caravans are filled from: caravan guards, pack animals and caravan guard animals. Each is shared out over the caravans on
+/// its own, so every caravan gets its share of each.
+/// </summary>
+public enum CaravanPool : byte { Guards, PackAnimals, GuardAnimals }
+
+/// <summary>
 /// One of a town's caravans: its number, the trader leading it (0 while it waits for one), whether the player has sent it out, and the caravan
-/// guards that walk with it, with those placed by hand (pinned). Saved from format 23.
+/// guards that walk with it, with those placed by hand (pinned). Saved from format 23; its animals from format 26.
 /// </summary>
 public sealed class Caravan
 {
@@ -44,6 +56,17 @@ public sealed class Caravan
     /// front (Fiefdom, or the game itself when a leader dies). Saved from format 25.
     /// </summary>
     public ulong RoadLead { get; set; }
+
+    /// <summary>
+    /// The town animals that go with it (pack animals and caravan guard animals), and those of them placed by hand. Saved from format 26.
+    /// </summary>
+    public List<ulong> Animals { get; } = [];
+    public SortedSet<ulong> PinnedAnimals { get; } = [];
+
+    /// <summary>
+    /// No trader and nobody in it: nothing left to keep.
+    /// </summary>
+    public bool Empty => Leader == 0 && Members.Count == 0 && Animals.Count == 0;
 }
 
 public sealed partial class FiefdomSystem
@@ -65,6 +88,91 @@ public sealed partial class FiefdomSystem
     /// the guards once, so an existing setup keeps working.
     /// </summary>
     bool _caravansFromOldSave;
+
+    /// <summary>
+    /// Pack animals and caravan guard animals kept out of every caravan by hand (saved from format 26).
+    /// </summary>
+    readonly SortedSet<ulong> _benchedAnimals = [];
+
+    /// <summary>
+    /// Set when a save from before caravan animals loads: the first step puts each pack or guard animal following a trader on a run into that
+    /// trader's caravan, so nothing turns home mid-road, and shares out the rest.
+    /// </summary>
+    bool _caravanAnimalsFromOldSave;
+
+    Caravan? CaravanOfAnimal(ulong animal)
+    {
+        foreach (var c in _caravans) if (c.Animals.Contains(animal)) return c;
+        return null;
+    }
+
+    static List<ulong> ListOf(Caravan c, CaravanPool pool) => pool == CaravanPool.Guards ? c.Members : c.Animals;
+
+    static SortedSet<ulong> PinsOf(Caravan c, CaravanPool pool) => pool == CaravanPool.Guards ? c.Pinned : c.PinnedAnimals;
+
+    SortedSet<ulong> BenchOf(CaravanPool pool) => pool == CaravanPool.Guards ? _benchedGuards : _benchedAnimals;
+
+    Caravan? CaravanHolding(ulong id, CaravanPool pool) => pool == CaravanPool.Guards ? CaravanOfGuard(id) : CaravanOfAnimal(id);
+
+    /// <summary>
+    /// Whether <paramref name="id"/> belongs to <paramref name="pool"/> in town <paramref name="key"/>.
+    /// </summary>
+    bool InPool(ulong id, string key, CaravanPool pool) => pool == CaravanPool.Guards
+        ? _caravanGuards.TryGetValue(id, out string? k) && k == key
+        : _animals.TryGetValue(id, out var a) && a.Town == key
+            && a.Role == (pool == CaravanPool.PackAnimals ? AnimalRole.Pack : AnimalRole.CaravanGuard);
+
+    /// <summary>
+    /// Every member of <paramref name="pool"/> in town <paramref name="key"/>, in id order.
+    /// </summary>
+    List<ulong> PoolIds(string key, CaravanPool pool)
+    {
+        var ids = new List<ulong>();
+        if (pool == CaravanPool.Guards)
+        {
+            foreach (var (id, k) in _caravanGuards) if (k == key) ids.Add(id);
+        }
+        else
+            foreach (var (id, _) in _animals) if (InPool(id, key, pool)) ids.Add(id);
+        return ids;
+    }
+
+    int CountInPool(IEnumerable<ulong> ids, string key, CaravanPool pool)
+    {
+        int n = 0;
+        foreach (ulong id in ids) if (InPool(id, key, pool)) n++;
+        return n;
+    }
+
+    static readonly CaravanPool[] AllPools = [CaravanPool.Guards, CaravanPool.PackAnimals, CaravanPool.GuardAnimals];
+
+    /// <summary>
+    /// Whether a town animal's role makes it a caravan animal.
+    /// </summary>
+    static bool IsCaravanAnimal(TownAnimal a) => a.Role is AnimalRole.Pack or AnimalRole.CaravanGuard;
+
+    /// <summary>
+    /// The trader a caravan animal follows: its own caravan's trader while that trader is on a run (the caravan guard carrying them, when one
+    /// is), else nobody (the animal stays home, or walks home).
+    /// </summary>
+    CharacterId CaravanFollowTarget(World world, ulong animal)
+    {
+        if (CaravanOfAnimal(animal) is not { Leader: not 0 } caravan || !_traderTrips.ContainsKey(caravan.Leader)) return CharacterId.None;
+        var table = world.Characters;
+        var tc = world.LastingIds.Find(new LastingId(caravan.Leader));
+        if (tc.IsNone || !table.TryResolveNext(tc, out int ts) || !table.Next[ts].Alive || table.Cold(ts) is not { Medical.Dead: false } tcold)
+            return CharacterId.None;
+        if (!tcold.CarriedBy.IsNone && table.TryResolveNext(tcold.CarriedBy, out int cs) && table.Next[cs].Alive
+            && table.Cold(cs) is { IsPlayer: true, Medical.Dead: false, LastingId.IsNone: false } carrier
+            && _caravanGuards.ContainsKey(carrier.LastingId.Value))
+            return tcold.CarriedBy;
+        return tc;
+    }
+
+    /// <summary>
+    /// Whether a pack animal goes with <paramref name="trader"/>'s caravan, so that trader may load it and sell from it.
+    /// </summary>
+    bool PackOfTrader(ulong animal, ulong trader) => trader != 0 && CaravanOfAnimal(animal) is { } c && c.Leader == trader;
 
     Caravan? CaravanLedBy(ulong trader)
     {
@@ -107,18 +215,25 @@ public sealed partial class FiefdomSystem
     });
 
     /// <summary>
-    /// Whether a caravan is out on the road: its trader is on a trip past loading, or a member is outside the town. Caravans out are never
-    /// rearranged.
+    /// Whether a caravan is out: its trader is on a run (loading for it included, so nothing is moved in or out of a caravan mid-load), or
+    /// one of its people, or one of its animals able to walk, is outside the town (an animal knocked out, caged or carried out there does not
+    /// hold its caravan out, since nobody brings it home). Caravans out are never rearranged.
     /// </summary>
     bool CaravanAway(World world, Caravan caravan, PlayerTown town)
     {
-        if (_traderTrips.TryGetValue(caravan.Leader, out var trip) && trip.Stage != TraderStage.Loading) return true;
+        if (caravan.Leader != 0 && _traderTrips.ContainsKey(caravan.Leader)) return true;
         var table = world.Characters;
         foreach (ulong m in caravan.Members.Append(caravan.Leader))
         {
             if (m == 0) continue;
             var c = world.LastingIds.Find(new LastingId(m));
             if (!c.IsNone && table.TryResolveNext(c, out int slot) && table.Next[slot].Alive && !InTown(table.Next[slot].Position, town)) return true;
+        }
+        foreach (ulong a in caravan.Animals)
+        {
+            var c = world.LastingIds.Find(new LastingId(a));
+            if (!c.IsNone && table.TryResolveNext(c, out int slot) && table.Cold(slot) is { } cold && Standing(table, slot, cold)
+                && !InTown(table.Next[slot].Position, town)) return true;
         }
         return false;
     }
@@ -159,7 +274,7 @@ public sealed partial class FiefdomSystem
         if (CaravanLedBy(id) is not { } caravan) return;
         caravan.Leader = 0;
         caravan.Approved = false;
-        if (caravan.Members.Count == 0) _caravans.Remove(caravan);
+        if (caravan.Empty) _caravans.Remove(caravan);
         _dirty = true;
     }
 
@@ -173,7 +288,7 @@ public sealed partial class FiefdomSystem
         {
             caravan.Members.Remove(id);
             caravan.Pinned.Remove(id);
-            if (caravan.Leader == 0 && caravan.Members.Count == 0) _caravans.Remove(caravan);
+            if (caravan.Empty) _caravans.Remove(caravan);
         }
         _dirty = true;
     }
@@ -196,7 +311,7 @@ public sealed partial class FiefdomSystem
                 string name = _residents[id].Name;
                 if ((from is not null && CaravanAway(world, from, town)) || (to is not null && CaravanAway(world, to, town)))
                 {
-                    world.Post($"{name} cannot change caravans while a caravan they would leave or join is on the road.");
+                    world.Post($"{name} cannot change caravans while a caravan they would leave or join is loading or on the road.");
                     return true;
                 }
                 if (from is not null)
@@ -220,11 +335,47 @@ public sealed partial class FiefdomSystem
                 _dirty = true;
                 return true;
             }
+            case SetAnimalCaravan set:
+            {
+                if (world.Buildings.FindTown(set.Town) is not { } town || !IsFiefdom(world, town) || KeyOf(town) is not { } key) return true;
+                if (set.Animal.IsNone || !world.Characters.TryResolveNext(set.Animal, out int aslot)
+                    || world.Characters.Cold(aslot) is not { LastingId.IsNone: false } acold) return true;
+                ulong id = acold.LastingId.Value;
+                if (!_animals.TryGetValue(id, out var rec) || rec.Town != key || !IsCaravanAnimal(rec)) return true;
+                var from = CaravanOfAnimal(id);
+                var to = set.Number == 0 ? null : FindCaravan(key, set.Number);
+                if (set.Number != 0 && to is null) return true;
+                if ((from is not null && CaravanAway(world, from, town)) || (to is not null && CaravanAway(world, to, town)))
+                {
+                    world.Post($"{rec.Name} cannot change caravans while a caravan it would leave or join is loading or on the road.");
+                    return true;
+                }
+                if (from is not null)
+                {
+                    from.Animals.Remove(id);
+                    from.PinnedAnimals.Remove(id);
+                }
+                if (to is null)
+                {
+                    _benchedAnimals.Add(id);
+                    TownOf(key).Tell(world.GameHours, $"{rec.Name} is kept out of the caravans");
+                }
+                else
+                {
+                    _benchedAnimals.Remove(id);
+                    to.Animals.Add(id);
+                    to.PinnedAnimals.Add(id);
+                    TownOf(key).Tell(world.GameHours, $"{rec.Name} now goes with Caravan {to.Number}");
+                }
+                Log($"{town.Name}: animal {rec.Name} set by hand to {(to is null ? "no caravan" : $"caravan {to.Number}")}");
+                _dirty = true;
+                return true;
+            }
             case ArrangeCaravans arrange:
             {
                 if (world.Buildings.FindTown(arrange.Town) is not { } town || !IsFiefdom(world, town) || KeyOf(town) is not { } key) return true;
                 Arrange(world, town, key, unpin: true);
-                TownOf(key).Tell(world.GameHours, "caravan guards rearranged evenly over the caravans at home");
+                TownOf(key).Tell(world.GameHours, "caravan guards and animals rearranged evenly over the caravans at home");
                 return true;
             }
             case SetCaravanApproved approve:
@@ -246,10 +397,11 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Splits the town's caravan guards over its caravans at home that have a leader, as evenly as they divide (any remainder one each to the
-    /// lowest-numbered caravans). Guards placed by hand stay where they are and count toward their caravan's share; benched guards and the
-    /// members of caravans on the road are left alone. Members already in a caravan stay in it while it is within its share, so a repeat
-    /// changes nothing. <paramref name="unpin"/> first clears every by-hand placement in the caravans at home and the bench.
+    /// Shares out the town's caravan guards, pack animals and caravan guard animals over its caravans at home that have a leader, each pool on
+    /// its own and as evenly as it divides (any remainder one each to the lowest-numbered caravans). Those placed by hand stay where they are
+    /// and count toward their caravan's share; those kept out by hand and the people and animals of caravans on the road are left alone. Anyone
+    /// already in a caravan stays in it while it is within its share, so a repeat changes nothing. <paramref name="unpin"/> first clears every
+    /// by-hand placement in the caravans at home and the town's bench.
     /// </summary>
     void Arrange(World world, PlayerTown town, string key, bool unpin)
     {
@@ -264,24 +416,48 @@ public sealed partial class FiefdomSystem
 
         if (unpin)
         {
-            foreach (var c in home) c.Pinned.Clear();
-            foreach (var (id, gk) in _caravanGuards) if (gk == key) _benchedGuards.Remove(id);
+            foreach (var c in home)
+            {
+                c.Pinned.Clear();
+                c.PinnedAnimals.Clear();
+            }
+            foreach (var pool in AllPools)
+                foreach (ulong id in PoolIds(key, pool)) BenchOf(pool).Remove(id);
         }
 
-        // Free guards: the town's caravan guards that are not benched, not pinned at home and not in a caravan on the road.
-        var free = new List<ulong>();
-        foreach (var (id, gk) in _caravanGuards)
+        bool changed = false;
+        foreach (var pool in AllPools) changed |= ArrangePool(key, pool, home, away);
+
+        // Caravans with neither a leader nor anyone left in them go.
+        int removed = _caravans.RemoveAll(c => c.Town == key && c.Empty);
+        if (changed || removed > 0)
         {
-            if (gk != key || _benchedGuards.Contains(id)) continue;
-            var of = CaravanOfGuard(id);
-            // Members of a caravan on the road, pinned members, and members of a caravan at home waiting for a new leader stay put.
-            if (of is not null && (away.Contains(of) || of.Pinned.Contains(id) || of.Leader == 0)) continue;
+            Log($"{town.Name}: caravans arranged: {string.Join(", ", home.Select(c => $"{c.Number}={c.Members.Count}" + (c.Animals.Count > 0 ? $"+{c.Animals.Count} animals" : "")))}");
+            _dirty = true;
+        }
+    }
+
+    /// <summary>
+    /// <see cref="Arrange"/> for one pool. True when anyone moved.
+    /// </summary>
+    bool ArrangePool(string key, CaravanPool pool, List<Caravan> home, HashSet<Caravan> away)
+    {
+        var bench = BenchOf(pool);
+
+        // Free: the pool's members that are not kept out, not pinned at home, not in a caravan on the road and not in a caravan at home
+        // waiting for a new leader.
+        var free = new List<ulong>();
+        foreach (ulong id in PoolIds(key, pool))
+        {
+            if (bench.Contains(id)) continue;
+            var of = CaravanHolding(id, pool);
+            if (of is not null && (away.Contains(of) || PinsOf(of, pool).Contains(id) || of.Leader == 0)) continue;
             free.Add(id);
         }
 
-        // The size each caravan at home should end at: its pinned guards, then the free guards one at a time to the smallest.
+        // The size each caravan at home should end at, in this pool: its pinned ones, then the free ones one at a time to the smallest.
         var size = new int[home.Count];
-        for (int i = 0; i < home.Count; i++) size[i] = home[i].Pinned.Count;
+        for (int i = 0; i < home.Count; i++) size[i] = CountInPool(PinsOf(home[i], pool), key, pool);
         for (int u = 0; u < free.Count && home.Count > 0; u++)
         {
             int best = 0;
@@ -289,47 +465,43 @@ public sealed partial class FiefdomSystem
             size[best]++;
         }
 
-        // Keep unpinned members within each caravan's share; the rest go back to the free list.
+        // Keep unpinned ones within each caravan's share; the rest are placed again.
         bool changed = false;
         var loose = new SortedSet<ulong>();
         foreach (ulong id in free)
         {
-            var of = CaravanOfGuard(id);
-            int at = of is null ? -1 : home.IndexOf(of);
-            if (at < 0)
+            var of = CaravanHolding(id, pool);
+            if (of is null || home.IndexOf(of) < 0)
             {
-                if (of is not null && of.Members.Remove(id)) changed = true;
+                if (of is not null && ListOf(of, pool).Remove(id)) changed = true;
                 loose.Add(id);
             }
         }
         for (int i = 0; i < home.Count; i++)
         {
-            var c = home[i];
-            for (int m = c.Members.Count - 1; m >= 0 && c.Members.Count > size[i]; m--)
+            var list = ListOf(home[i], pool);
+            var pins = PinsOf(home[i], pool);
+            int have = CountInPool(list, key, pool);
+            for (int m = list.Count - 1; m >= 0 && have > size[i]; m--)
             {
-                ulong id = c.Members[m];
-                if (c.Pinned.Contains(id)) continue;
-                c.Members.RemoveAt(m);
+                ulong id = list[m];
+                if (pins.Contains(id) || !InPool(id, key, pool)) continue;
+                list.RemoveAt(m);
+                have--;
                 loose.Add(id);
                 changed = true;
             }
         }
         foreach (ulong id in loose)
             for (int i = 0; i < home.Count; i++)
-                if (home[i].Members.Count < size[i])
-                {
-                    home[i].Members.Add(id);
-                    changed = true;
-                    break;
-                }
-
-        // Caravans with neither a leader nor anyone left in them go.
-        int removed = _caravans.RemoveAll(c => c.Town == key && c.Leader == 0 && c.Members.Count == 0);
-        if (changed || removed > 0)
-        {
-            Log($"{town.Name}: caravans arranged: {string.Join(", ", home.Select(c => $"{c.Number}={c.Members.Count}"))}");
-            _dirty = true;
-        }
+            {
+                var list = ListOf(home[i], pool);
+                if (CountInPool(list, key, pool) >= size[i]) continue;
+                list.Add(id);
+                changed = true;
+                break;
+            }
+        return changed;
     }
 
     /// <summary>
@@ -365,12 +537,40 @@ public sealed partial class FiefdomSystem
                         ulong target = tcold.LastingId.Value;
                         if ((pass == 0 ? CaravanLedBy(target) : CaravanOfGuard(target)) is not { } led) continue;
                         led.Members.Add(gid);
-                        Log($"{led.Town}: {gcold.Name} was escorting {tcold.Name}, so guards Caravan {led.Number}");
+                        Log($"{FindTown(world, led.Town)?.Name ?? led.Town}: {gcold.Name} was escorting {tcold.Name}, so guards Caravan {led.Number}");
                         break;
                     }
                 }
             foreach (var key in _caravanGuards.Values.Distinct().ToList())
                 if (FindTown(world, key) is { } town) Arrange(world, town, key, unpin: false);
+        }
+        if (_caravanAnimalsFromOldSave)
+        {
+            _caravanAnimalsFromOldSave = false;
+            // A pack or guard animal saved following a trader (or the caravan guard carrying one) goes with that trader's caravan.
+            var table = world.Characters;
+            var towns = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var (aid, rec) in _animals)
+            {
+                if (!IsCaravanAnimal(rec)) continue;
+                towns.Add(rec.Town);
+                if (CaravanOfAnimal(aid) is not null) continue;
+                var ac = world.LastingIds.Find(new LastingId(aid));
+                if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || table.Cold(aslot) is not { } acold) continue;
+                foreach (var job in acold.Jobs)
+                {
+                    if (job.Type is not (TaskType.Bodyguard or TaskType.StayCloseToTarget) || job.Character.IsNone) continue;
+                    if (!table.TryResolveNext(job.Character, out int tslot) || table.Cold(tslot) is not { LastingId.IsNone: false } tcold) continue;
+                    ulong target = tcold.LastingId.Value;
+                    if ((CaravanLedBy(target) ?? CaravanOfGuard(target)) is not { } led || led.Town != rec.Town) continue;
+                    led.Animals.Add(aid);
+                    Log($"{FindTown(world, led.Town)?.Name ?? led.Town}: {acold.Name} was following {tcold.Name}, so goes with Caravan {led.Number}");
+                    break;
+                }
+            }
+            foreach (var key in towns)
+                if (FindTown(world, key) is { } town) Arrange(world, town, key, unpin: false);
+            _dirty = true;
         }
 
         // Traders who lost their caravan (a load, a line change elsewhere) get one; guards who left the line leave their caravan.
@@ -382,20 +582,27 @@ public sealed partial class FiefdomSystem
             if (c.Leader != 0 && !_traders.ContainsKey(c.Leader)) { c.Leader = 0; c.Approved = false; _dirty = true; }
             int gone = c.Members.RemoveAll(m => !_caravanGuards.ContainsKey(m));
             if (gone > 0) { c.Pinned.RemoveWhere(m => !_caravanGuards.ContainsKey(m)); _dirty = true; }
-            // A trader taken off the line leaves their caravan to be dissolved once it is home: the guards not placed by hand go back to
-            // the pool, and those placed by hand keep the number for the next trader. A caravan whose trader died keeps everyone.
-            if (c.Leader == 0 && !c.WaitsForLeader && c.Members.Count > c.Pinned.Count
+            // Animals that died, left the town or took another role leave their caravan.
+            gone = c.Animals.RemoveAll(a => !_animals.TryGetValue(a, out var ar) || ar.Town != c.Town || !IsCaravanAnimal(ar));
+            if (gone > 0) { c.PinnedAnimals.RemoveWhere(a => !c.Animals.Contains(a)); _dirty = true; }
+            // A trader taken off the line leaves their caravan to be dissolved once it is home: the guards and animals not placed by hand go
+            // back to the pool, and those placed by hand keep the number for the next trader. A caravan whose trader died keeps everyone.
+            if (c.Leader == 0 && !c.WaitsForLeader && (c.Members.Count > c.Pinned.Count || c.Animals.Count > c.PinnedAnimals.Count)
                 && FindTown(world, c.Town) is { } ctown && !CaravanAway(world, c, ctown))
             {
                 c.Members.RemoveAll(m => !c.Pinned.Contains(m));
-                Log($"{ctown.Name}: Caravan {c.Number} has no trader; its guards go back to the pool");
+                c.Animals.RemoveAll(a => !c.PinnedAnimals.Contains(a));
+                Log($"{ctown.Name}: Caravan {c.Number} has no trader; its guards and animals go back to the pool");
                 _dirty = true;
             }
-            if (c.Leader == 0 && c.Members.Count == 0) { _caravans.RemoveAt(i); _dirty = true; }
+            if (c.Empty) { _caravans.RemoveAt(i); _dirty = true; }
         }
         _benchedGuards.RemoveWhere(id => !_caravanGuards.ContainsKey(id));
+        _benchedAnimals.RemoveWhere(id => !_animals.TryGetValue(id, out var ba) || !IsCaravanAnimal(ba));
 
-        foreach (var key in _caravanGuards.Values.Distinct().ToList())
+        var keys = new SortedSet<string>(_caravanGuards.Values, StringComparer.Ordinal);
+        foreach (var (_, a) in _animals) if (IsCaravanAnimal(a)) keys.Add(a.Town);
+        foreach (var key in keys)
         {
             if (FindTown(world, key) is not { } town) continue;
             if (StewardHere(world, town, TownOf(key)) is not null) Arrange(world, town, key, unpin: false);
@@ -404,27 +611,39 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// With no steward to arrange them: each of the town's caravan guards in no caravan (and not set to none by hand) joins the caravan at
-    /// home with a leader and the fewest guards, lowest number first. Nobody already in a caravan is moved.
+    /// With no steward to arrange them: each caravan guard, pack animal and caravan guard animal of the town in no caravan (and not kept out by
+    /// hand) joins the caravan at home with a leader and the fewest of its kind, lowest number first. Nobody already in a caravan is moved.
     /// </summary>
     void FillLoose(World world, PlayerTown town, string key)
     {
-        bool anyLoose = false;
-        foreach (var (id, gk) in _caravanGuards)
-            if (gk == key && !_benchedGuards.Contains(id) && CaravanOfGuard(id) is null) { anyLoose = true; break; }
-        if (!anyLoose) return;
-        var home = new List<Caravan>();
-        foreach (var c in _caravans)
-            if (c.Town == key && c.Leader != 0 && !CaravanAway(world, c, town)) home.Add(c);
-        if (home.Count == 0) return;
-        foreach (var (id, gk) in _caravanGuards)
+        List<Caravan>? home = null;
+        foreach (var pool in AllPools)
         {
-            if (gk != key || _benchedGuards.Contains(id) || CaravanOfGuard(id) is not null) continue;
-            var best = home[0];
-            foreach (var c in home) if (c.Members.Count < best.Members.Count) best = c;
-            best.Members.Add(id);
-            Log($"{town.Name}: caravan guard {(_residents.TryGetValue(id, out var r) ? r.Name : id.ToString())} joined Caravan {best.Number}");
-            _dirty = true;
+            var bench = BenchOf(pool);
+            foreach (ulong id in PoolIds(key, pool))
+            {
+                if (bench.Contains(id) || CaravanHolding(id, pool) is not null) continue;
+                if (home is null)
+                {
+                    home = [];
+                    foreach (var c in _caravans)
+                        if (c.Town == key && c.Leader != 0 && !CaravanAway(world, c, town)) home.Add(c);
+                }
+                if (home.Count == 0) return;
+                var best = home[0];
+                int bestCount = CountInPool(ListOf(best, pool), key, pool);
+                foreach (var c in home)
+                {
+                    int n = CountInPool(ListOf(c, pool), key, pool);
+                    if (n < bestCount) { best = c; bestCount = n; }
+                }
+                ListOf(best, pool).Add(id);
+                string name = pool == CaravanPool.Guards
+                    ? $"caravan guard {(_residents.TryGetValue(id, out var r) ? r.Name : id.ToString())}"
+                    : $"{(pool == CaravanPool.PackAnimals ? "pack animal" : "caravan guard animal")} {_animals[id].Name}";
+                Log($"{town.Name}: {name} joined Caravan {best.Number}");
+                _dirty = true;
+            }
         }
     }
 
@@ -445,10 +664,19 @@ public sealed partial class FiefdomSystem
                 w.Write(m);
                 w.Write(c.Pinned.Contains(m));
             }
+            w.Write(c.Animals.Count);
+            foreach (ulong a in c.Animals)
+            {
+                w.Write(a);
+                w.Write(c.PinnedAnimals.Contains(a));
+            }
         }
         w.Write(_benchedGuards.Count);
         foreach (ulong id in _benchedGuards) w.Write(id);
         w.Write(_caravansFromOldSave);
+        w.Write(_benchedAnimals.Count);
+        foreach (ulong id in _benchedAnimals) w.Write(id);
+        w.Write(_caravanAnimalsFromOldSave);
     }
 
     void ReadCaravans(BinaryReader r, int version)
@@ -467,10 +695,23 @@ public sealed partial class FiefdomSystem
                 c.Members.Add(id);
                 if (r.ReadBoolean()) c.Pinned.Add(id);
             }
+            if (version >= 26)
+                for (int m = r.ReadInt32(); m > 0; m--)
+                {
+                    ulong id = r.ReadUInt64();
+                    c.Animals.Add(id);
+                    if (r.ReadBoolean()) c.PinnedAnimals.Add(id);
+                }
             _caravans.Add(c);
         }
         for (int n = r.ReadInt32(); n > 0; n--) _benchedGuards.Add(r.ReadUInt64());
         _caravansFromOldSave = r.ReadBoolean();
+        if (version >= 26)
+        {
+            for (int n = r.ReadInt32(); n > 0; n--) _benchedAnimals.Add(r.ReadUInt64());
+            _caravanAnimalsFromOldSave = r.ReadBoolean();
+        }
+        else _caravanAnimalsFromOldSave = true;
         SortCaravans();
     }
 
@@ -489,9 +730,16 @@ public sealed partial class FiefdomSystem
                 hasher.Add(m);
                 hasher.Add(c.Pinned.Contains(m) ? 1 : 0);
             }
+            foreach (ulong a in c.Animals)
+            {
+                hasher.Add(a + 2026);
+                hasher.Add(c.PinnedAnimals.Contains(a) ? 1 : 0);
+            }
         }
         foreach (ulong id in _benchedGuards) hasher.Add(id + 995);
         hasher.Add(_caravansFromOldSave ? 997 : 996);
+        foreach (ulong id in _benchedAnimals) hasher.Add(id + 2027);
+        hasher.Add(_caravanAnimalsFromOldSave ? 2029 : 2028);
     }
 
     #endregion

@@ -210,7 +210,7 @@ public sealed record WorkLine(string Key, string Name, string Where, PostKind Ki
     public string TitleKey { get; init; } = "";
 
     /// <summary>
-    /// For the caravan traders and caravan guards lines: the town's caravans in number order.
+    /// For the caravan traders, caravan guards, pack animals and caravan guard animals lines: the town's caravans in number order.
     /// </summary>
     public IReadOnlyList<CaravanLine> Caravans { get; init; } = [];
 }
@@ -221,12 +221,12 @@ public sealed record WorkLine(string Key, string Name, string Where, PostKind Ki
 public sealed record HolderLine(CharacterId Id, string Name, Shift Shift, bool Eating = false, bool Unpaid = false)
 {
     /// <summary>
-    /// For a trader or caravan guard: the number of their caravan (0: none).
+    /// For a trader, caravan guard, pack animal or caravan guard animal: the number of their caravan (0: none).
     /// </summary>
     public int Group { get; init; }
 
     /// <summary>
-    /// For a caravan guard: placed in their caravan (or kept out of all) by hand, so the steward and Arrange now leave them be.
+    /// For a caravan guard or caravan animal: placed in their caravan (or kept out of all) by hand, so the steward and Arrange now leave them be.
     /// </summary>
     public bool Pinned { get; init; }
 
@@ -244,7 +244,7 @@ public sealed record HolderLine(CharacterId Id, string Name, Shift Shift, bool E
 /// <summary>
 /// One of a town's caravans for the Work tab: its number, its trader's name (empty while it waits for one) and how many guards it has.
 /// </summary>
-public sealed record CaravanLine(int Number, string Leader, int Guards, bool Approved, string Stage);
+public sealed record CaravanLine(int Number, string Leader, int Guards, bool Approved, string Stage, int PackAnimals = 0, int GuardAnimals = 0);
 
 /// <summary>
 /// One post: the furniture's building id, its name (with the building it stands in), its kind, how many may work it on each shift, its holders,
@@ -588,7 +588,8 @@ public sealed partial class FiefdomSystem
         foreach (var cv in _caravans)
             if (cv.Town == state.Key)
                 caravanLines.Add(new CaravanLine(cv.Number, cv.Leader != 0 && _residents.TryGetValue(cv.Leader, out var lr) ? lr.Name : "",
-                    cv.Members.Count, cv.Approved, cv.Leader != 0 ? TripStage(cv.Leader) : ""));
+                    cv.Members.Count, cv.Approved, cv.Leader != 0 ? TripStage(cv.Leader) : "",
+                    CountInPool(cv.Animals, cv.Town, CaravanPool.PackAnimals), CountInPool(cv.Animals, cv.Town, CaravanPool.GuardAnimals)));
         var traders = new List<HolderLine>();
         foreach (var (id, key) in _traders)
         {
@@ -669,16 +670,21 @@ public sealed partial class FiefdomSystem
                     string tag = role == AnimalRole.Pack && world.Characters.TryResolveNext(ac, out int s) && world.Characters.Cold(s) is { } acold
                         ? (HasBackpack(acold) ? $"{a.Name} (backpack)" : $"{a.Name} (needs backpack)")
                         : a.Name;
-                    list.Add(new HolderLine(ac, tag, Shift.Always, false, false));
+                    var cv = role is AnimalRole.Pack or AnimalRole.CaravanGuard ? CaravanOfAnimal(aid) : null;
+                    list.Add(new HolderLine(ac, tag, Shift.Always, false, false)
+                    {
+                        Group = cv?.Number ?? 0,
+                        Pinned = cv?.PinnedAnimals.Contains(aid) ?? _benchedAnimals.Contains(aid),
+                    });
                 }
                 return list;
             }
             lines.Add(new WorkLine(PackAnimalLine + state.Key, "Caravan pack animals", "carrying surplus", PostKind.AnimalRole, cap, Hours.DayAndNight,
-                AnimalHolders(AnimalRole.Pack), [], Goods.None));
+                AnimalHolders(AnimalRole.Pack), [], Goods.None) { Caravans = caravanLines });
             lines.Add(new WorkLine(GuardAnimalLine + state.Key, "Guard animals", "patrolling with guards", PostKind.AnimalRole, cap, Hours.DayAndNight,
                 AnimalHolders(AnimalRole.Guard), [], Goods.None));
             lines.Add(new WorkLine(CaravanAnimalLine + state.Key, "Caravan guard animals", "escorting caravans", PostKind.AnimalRole, cap, Hours.DayAndNight,
-                AnimalHolders(AnimalRole.CaravanGuard), [], Goods.None));
+                AnimalHolders(AnimalRole.CaravanGuard), [], Goods.None) { Caravans = caravanLines });
 
             foreach (var offer in JobOffers.AllAnimals())
             {
