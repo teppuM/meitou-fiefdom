@@ -804,12 +804,17 @@ public sealed partial class FiefdomSystem
             if (r.Town != state.Key) continue;
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone) continue;
-            string post = _holders.TryGetValue(id, out var h) ? $"{NameOfPost(world, h)}, {Names.Of(h.Shift)}"
-                : _runners.ContainsKey(id) ? "porter, day and night"
-                : _jailors.ContainsKey(id) ? "jailor, day and night"
-                : _traders.ContainsKey(id) ? (_traderTrips.TryGetValue(id, out var tr) ? $"trader ({tr.Stage.ToString().ToLowerInvariant()} {tr.DestinationName})" : "town trader")
-                : _caravanGuards.ContainsKey(id) ? "caravan guard"
-                : IsGuard(id) ? $"guard, {((_rules.GetValueOrDefault(r.Home) & BuildingRule.GateDuty) != 0 ? "gates" : "patrol")}, {NameOfSite(world, r.Home)}" : "";
+            string post = RoleOf(id) switch
+            {
+                TownRole.Post => $"{NameOfPost(world, _holders[id])}, {Names.Of(_holders[id].Shift)}",
+                TownRole.Porter => "porter, day and night",
+                TownRole.Jailor => "jailor, day and night",
+                TownRole.Trader => _traderTrips.TryGetValue(id, out var tr) ? $"trader ({tr.Stage.ToString().ToLowerInvariant()} {tr.DestinationName})" : "town trader",
+                TownRole.CaravanGuard => "caravan guard",
+                TownRole.BeastHandler => "beast handler, day and night",
+                TownRole.Guard => $"guard, {((_rules.GetValueOrDefault(r.Home) & BuildingRule.GateDuty) != 0 ? "gates" : "patrol")}, {NameOfSite(world, r.Home)}",
+                TownRole.None => "",
+            };
             people.Add(new PersonLine(c, r.Name, post, r.FromPlayer));
         }
         return people;

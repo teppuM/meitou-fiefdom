@@ -114,7 +114,10 @@ public sealed partial class FiefdomSystem
             world.Post($"Guards still live in the {site.Name}: take them off in the Fiefdom window's Work tab first.");
             return;
         }
-        if (command.Living != Living.Residents && HomeSquadOf(world, site.Id) is { } home && LivingIn(world, home) > 0)
+        // Residents away from the home's squad (a caravan's road squad, a shop's squad) still live there: changing the house under them would make
+        // them guards on top of their own role, or leave them a home that is no longer one.
+        if (command.Living != Living.Residents
+            && (HomeSquadOf(world, site.Id) is { } home && LivingIn(world, home) > 0 || _residents.Values.Any(r => r.Home == site.Id)))
         {
             world.Post($"Residents still live in the {site.Name}: it can change once they have moved out.");
             return;

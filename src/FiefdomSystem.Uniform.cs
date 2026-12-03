@@ -565,11 +565,7 @@ public sealed partial class FiefdomSystem
     /// </summary>
     string? JobUniformKeyOf(World world, ulong id)
     {
-        if (_runners.ContainsKey(id)) return RunnerTitleKey;
-        if (_jailors.ContainsKey(id)) return JailorTitleKey;
-        if (_traders.ContainsKey(id)) return TraderTitleKey;
-        if (_caravanGuards.ContainsKey(id)) return CaravanGuardTitleKey;
-        if (_handlers.ContainsKey(id)) return HandlerTitleKey;
+        if (RoleKey(RoleOf(id)) is { } roleKey) return roleKey;
         if (_holders.TryGetValue(id, out var h))
         {
             if (FiefdomApi.FindJobKind(h.CustomKind) is { } custom) return CustomTitleKey(custom.Id);

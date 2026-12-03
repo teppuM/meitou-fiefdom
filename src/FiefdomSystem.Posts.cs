@@ -414,9 +414,43 @@ public sealed partial class FiefdomSystem
         _residents.Where(p => p.Value.Town == key && !HasRole(p.Key) && !world.LastingIds.Find(new LastingId(p.Key)).IsNone).Select(p => p.Key);
 
     /// <summary>
-    /// Whether a resident has work: a post, a guard's bed, porters, jailors, traders, or caravan guards.
+    /// The one role a resident holds. Every list that names roles (the Residents tab's post, job titles, job uniforms, the hiring talk's label,
+    /// whether someone is idle) switches over it, and the compiler refuses a switch that leaves a role out, so a new role is added here and then
+    /// wherever the build points.
     /// </summary>
-    bool HasRole(ulong id) => _holders.ContainsKey(id) || IsGuard(id) || _runners.ContainsKey(id) || _jailors.ContainsKey(id) || _traders.ContainsKey(id) || _caravanGuards.ContainsKey(id) || _handlers.ContainsKey(id);
+    enum TownRole : byte { None, Post, Guard, Porter, Jailor, Trader, CaravanGuard, BeastHandler }
+
+    /// <summary>
+    /// The role resident <paramref name="id"/> holds (assigning one role clears the others, so there is at most one).
+    /// </summary>
+    TownRole RoleOf(ulong id) =>
+        _holders.ContainsKey(id) ? TownRole.Post
+        : IsGuard(id) ? TownRole.Guard
+        : _runners.ContainsKey(id) ? TownRole.Porter
+        : _jailors.ContainsKey(id) ? TownRole.Jailor
+        : _traders.ContainsKey(id) ? TownRole.Trader
+        : _caravanGuards.ContainsKey(id) ? TownRole.CaravanGuard
+        : _handlers.ContainsKey(id) ? TownRole.BeastHandler
+        : TownRole.None;
+
+    /// <summary>
+    /// The job title and uniform key of a role with no post of its own (null for none, a post, whose key comes from its furniture, and a guard,
+    /// whose title follows their guardhouse).
+    /// </summary>
+    static string? RoleKey(TownRole role) => role switch
+    {
+        TownRole.Porter => RunnerTitleKey,
+        TownRole.Jailor => JailorTitleKey,
+        TownRole.Trader => TraderTitleKey,
+        TownRole.CaravanGuard => CaravanGuardTitleKey,
+        TownRole.BeastHandler => HandlerTitleKey,
+        TownRole.None or TownRole.Post or TownRole.Guard => null,
+    };
+
+    /// <summary>
+    /// Whether a resident has work: any role.
+    /// </summary>
+    bool HasRole(ulong id) => RoleOf(id) != TownRole.None;
 
     /// <summary>
     /// Applies a line command; false when it is not one.
@@ -671,6 +705,8 @@ public sealed partial class FiefdomSystem
 
         if (FreeShift(post, HoursOf(key, LineOf(post)), id) is not { } s) return;
 
+        // A porter, jailor, trader, caravan guard or beast handler leaves that role first (handing in its uniform), so a resident holds one role.
+        if (RoleOf(id) is not (TownRole.None or TownRole.Post)) ClearOtherRoles(world, id);
         string? oldJobKey = JobUniformKeyOf(world, id);
         DropGiven(world, id);
         _holders[id] = new PostHolder(key, post.Site.Id, s, post.Offer) { CustomKind = post.CustomKind };
@@ -733,7 +769,7 @@ public sealed partial class FiefdomSystem
         int idle = 0;
         foreach (var (id, r) in _residents)
         {
-            if (r.Town != state.Key || _holders.ContainsKey(id)) continue;
+            if (r.Town != state.Key || HasRole(id)) continue;
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone) continue;
             idle++;

@@ -7,6 +7,9 @@
     <AssemblyName>Fiefdom</AssemblyName>
     <RootNamespace>Fiefdom</RootNamespace>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- A switch over TownRole must name every role (CS8509, an error here), so a new role cannot be left out of a list; values outside the
+         enum's names never occur, so their warning is off. -->
+    <NoWarn>$(NoWarn);CS8524</NoWarn>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <!-- The game the mod is compiled against: an official MeitouClient release folder, the one holding MeitouClient.dll
          (pass -p:MeitouBin=<folder>/). -->

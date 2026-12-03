@@ -103,17 +103,17 @@ public sealed partial class FiefdomSystem
         return $"Attack {atk}, Defence {def}, Toughness {tgh}, Labouring {lab}";
     }
 
-    string RoleLabelOf(World world, ulong id)
+    string RoleLabelOf(World world, ulong id) => RoleOf(id) switch
     {
-        if (IsGuard(id)) return "town guard";
-        if (_runners.ContainsKey(id)) return "town porter";
-        if (_jailors.ContainsKey(id)) return "town jailor";
-        if (_traders.ContainsKey(id)) return "town trader";
-        if (_caravanGuards.ContainsKey(id)) return "caravan guard";
-        if (_holders.TryGetValue(id, out var h))
-            return IsMerchant(world, h) ? "shopkeeper" : $"worker ({NameOfPost(world, h)})";
-        return "resident";
-    }
+        TownRole.Guard => "town guard",
+        TownRole.Porter => "town porter",
+        TownRole.Jailor => "town jailor",
+        TownRole.Trader => "town trader",
+        TownRole.CaravanGuard => "caravan guard",
+        TownRole.BeastHandler => "beast handler",
+        TownRole.Post => IsMerchant(world, _holders[id]) ? "shopkeeper" : $"worker ({NameOfPost(world, _holders[id])})",
+        TownRole.None => "resident",
+    };
 
     string HireLineOf(World world, int slot, CharacterCold cold, string role, long fee)
     {

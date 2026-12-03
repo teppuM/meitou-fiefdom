@@ -185,7 +185,7 @@ public sealed partial class FiefdomSystem
 
     /// <summary>
     /// Recomputes the per-character title lookup table and notifies the engine's shown-text cache only when something changed.
-    /// Priority: Steward, then Guard Captain, then active work post (custom, shop counter, or furniture), then Porter, then Guard (gate or patrol).
+    /// Priority: Steward, then Guard Captain, then active work post (custom, shop counter, or furniture), then any other role, then Guard (gate or patrol).
     /// </summary>
     void RebuildTitles(World world)
     {
@@ -213,26 +213,13 @@ public sealed partial class FiefdomSystem
             if (!title.IsEmpty) next[id] = title;
         }
 
-        // 3. Porters / food runners, jailors, and town traders.
-        var runnerTitle = EffectiveTitle(RunnerTitleKey);
-        if (!runnerTitle.IsEmpty)
-            foreach (ulong id in _runners.Keys)
-                if (!next.ContainsKey(id)) next[id] = runnerTitle;
-
-        var jailorTitle = EffectiveTitle(JailorTitleKey);
-        if (!jailorTitle.IsEmpty)
-            foreach (ulong id in _jailors.Keys)
-                if (!next.ContainsKey(id)) next[id] = jailorTitle;
-
-        var traderTitle = EffectiveTitle(TraderTitleKey);
-        if (!traderTitle.IsEmpty)
-            foreach (ulong id in _traders.Keys)
-                if (!next.ContainsKey(id)) next[id] = traderTitle;
-
-        var caravanGuardTitle = EffectiveTitle(CaravanGuardTitleKey);
-        if (!caravanGuardTitle.IsEmpty)
-            foreach (ulong id in _caravanGuards.Keys)
-                if (!next.ContainsKey(id)) next[id] = caravanGuardTitle;
+        // 3. Every other role with a title of its own (porters, jailors, traders, caravan guards, beast handlers), read from the one role lookup.
+        foreach (ulong id in _residents.Keys)
+        {
+            if (next.ContainsKey(id) || RoleKey(RoleOf(id)) is not { } roleKey) continue;
+            var title = EffectiveTitle(roleKey);
+            if (!title.IsEmpty) next[id] = title;
+        }
 
         // 4. Guards (patrol or gate duty, by their guardhouse's rule).
         var patrolTitle = EffectiveTitle(GuardPatrolTitleKey);
