@@ -507,7 +507,7 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// Sends a resident away: they leave the player's faction as a dismissed character does.
     /// </summary>
-    void Evict(World world, CharacterId character)
+    void Evict(World world, CharacterId character, FiefdomTownEventKind eventKind = FiefdomTownEventKind.ResidentEvicted)
     {
         var table = world.Characters;
         if (_player is null || !table.TryResolveNext(character, out int slot) || table.Cold(slot) is not { IsPlayer: true } cold) return;
@@ -524,7 +524,9 @@ public sealed partial class FiefdomSystem
         if (cold.IsPlayer) return;
 
         _residents.Remove(cold.LastingId.Value);
+        ClearGuardTracking(world, cold.LastingId.Value);
         TownOf(resident.Town).Tell(world.GameHours, $"{cold.Name} was evicted");
+        EmitTownEvent(world, eventKind, resident.Town, FindTown(world, resident.Town)?.Name ?? resident.Town, actorLastingId: cold.LastingId.Value, detail: cold.Name);
     }
 
     /// <summary>
@@ -594,6 +596,7 @@ public sealed partial class FiefdomSystem
 
         _residents[id] = new Resident(state.Key, home.Site.Id, world.GameHours, cold.Name, FromPlayer: true);
         state.Tell(world.GameHours, $"{cold.Name} settled in {town.Name}");
+        EmitTownEvent(world, FiefdomTownEventKind.SettlerAdmitted, state.Key, town.Name, actorLastingId: id, detail: cold.Name);
         Log($"{town.Name}: {cold.Name} settled from player squad into the {home.Site.Name} ({home.Site.Id})");
     }
 
@@ -641,6 +644,7 @@ public sealed partial class FiefdomSystem
         _shareOwed.Remove(id);
 
         _residents.Remove(id);
+        ClearGuardTracking(world, id);
         TownOf(resident.Town).Tell(world.GameHours, $"{resident.Name} rejoined your squad");
         Log($"{resident.Town}: {resident.Name} reclaimed into player squad {target.Name} ({target.Id})");
     }
@@ -892,8 +896,7 @@ public sealed partial class FiefdomSystem
         if (StewardHere(world, town, state) is not { } steward || !StewardMet(world, steward, group, squad)) return;
 
         var cold = world.Characters.Cold(steward)!;
-        int personality = PersonalityOf(world, steward, cold);
-        var verdict = Steward.Judge(personality, applicants, Rng.Hash(world.Seed, (ulong)group.Serial, RollPurpose, 0x57E7));
+        var verdict = Steward.Judge(cold.Personality, applicants, Rng.Hash(world.Seed, (ulong)group.Serial, RollPurpose, 0x57E7));
         world.Bark(world.Characters.IdOf(steward), verdict.Says);
         if (LeaderSlot(world, squad) is { } met)
         {
@@ -1019,7 +1022,9 @@ public sealed partial class FiefdomSystem
             purse -= share;
             names.Add(cold.Name);
             if (cold.Race is { } race) races.Add(SettlerData.RaceName(race.StringId));
-            _residents[world.LastingIds.GetOrGive(id).Value] = new Resident(state.Key, home.Site.Id, now, cold.Name);
+            ulong admittedLid = world.LastingIds.GetOrGive(id).Value;
+            _residents[admittedLid] = new Resident(state.Key, home.Site.Id, now, cold.Name);
+            EmitTownEvent(world, FiefdomTownEventKind.SettlerAdmitted, state.Key, town.Name, actorLastingId: admittedLid, detail: cold.Name);
         }
         squad.Money = purse;
 
@@ -1325,7 +1330,7 @@ public sealed partial class FiefdomSystem
         var beds = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var site in world.Buildings.All)
         {
-            if (site.Parent is not { } parent || !site.Complete || site.Destroyed) continue;
+            if (site.Parent is not { } parent || !site.Complete || site.Destroyed || IsBedForbidden(site.Id)) continue;
             if (world.Fixtures.Find(site.Id + "@bed0") is { Kind: FixtureKind.Bed }) beds[parent] = beds.GetValueOrDefault(parent) + 1;
         }
 
@@ -1400,8 +1405,7 @@ public sealed partial class FiefdomSystem
             if (squad.Dead || squad.Faction != world.Player.Faction || squad.Ai?.Current is not { } current) continue;
             if (!squad.ModTags.TryGetValue(ModId, out string? tag)) continue;
             string? want = tag.StartsWith(HomeTag, StringComparison.Ordinal) || tag.StartsWith(ShopTag, StringComparison.Ordinal) ? ResidentPackage
-                : tag.StartsWith(GuardTag, StringComparison.Ordinal)
-                    ? ((_rules.GetValueOrDefault(tag[GuardTag.Length..]) & BuildingRule.GateDuty) != 0 ? GatePackage : PatrolPackage)
+                : tag.StartsWith(GuardTag, StringComparison.Ordinal) ? PatrolPackage
                 : null;
             // Guard squads made by earlier versions were led by the player; guards are not the player's to command, as residents are not.
             if (want is not null && !squad.Independent)
@@ -1580,6 +1584,7 @@ public sealed partial class FiefdomSystem
             score -= loss;
             reasons.Add($"-{loss} {left} resident{(left == 1 ? "" : "s")} left hungry in the last three days");
         }
+
         return (Math.Clamp(score, 0, 100), reasons);
     }
 
@@ -1617,11 +1622,17 @@ public sealed partial class FiefdomSystem
             {
                 if (kept.Contains(new LastingId(id))) continue;
                 _residents.Remove(id);
+                _patrolGuards.Remove(id);
+                _gateGuards.Remove(id);
+                _patrolWalks.Remove(id);
                 TownOf(r.Town).Tell(now, $"{r.Name} is gone");
             }
             else if (table.TryResolveNext(c, out int slot) && table.Cold(slot) is { IsPlayer: false })
             {
                 _residents.Remove(id);
+                _patrolGuards.Remove(id);
+                _gateGuards.Remove(id);
+                _patrolWalks.Remove(id);
                 TownOf(r.Town).Tell(now, $"{r.Name} is no longer one of the town's");
             }
         }
@@ -1648,6 +1659,9 @@ public sealed partial class FiefdomSystem
         double now = world.GameHours;
         if (_residents.Remove(id, out var r))
         {
+            _patrolGuards.Remove(id);
+            _gateGuards.Remove(id);
+            _patrolWalks.Remove(id);
             string killer = !death.Killer.IsNone && world.Characters.TryResolveNext(death.Killer, out int ks) && world.Characters.Cold(ks) is { } kc
                 ? $"{kc.Name} of faction {death.KillerFaction}" : death.KillerFaction >= 0 ? $"faction {death.KillerFaction}" : "no one";
             Log($"{r.Name} died: {death.Cause}, killed by {killer}");

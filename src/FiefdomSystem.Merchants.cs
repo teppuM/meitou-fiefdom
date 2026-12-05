@@ -523,7 +523,7 @@ public sealed partial class FiefdomSystem : IChooserOwner
         {
             List<(BuildSite Site, Inventory Stock)>? boxes = null;
             TownReserve? reserve = null;
-            foreach (var holder in _holders.Values)
+            foreach (var (holderId, holder) in _holders)
             {
                 if (holder.Town != state.Key || holder.Offer != 0 || _restockFrom.ContainsKey(holder.Site)) continue;
                 if (!BuysSurplusAt(holder.Site)) continue;
@@ -535,7 +535,7 @@ public sealed partial class FiefdomSystem : IChooserOwner
                 foreach (var (site, stock) in boxes)
                 {
                     if (IsArmory(site)) continue;   // the guards' armory is never sold from
-                    if (stock.Items.Any(i => Wanted(i, sells, reserve) && shop.Stock.HasRoomIn("main", i) && WholesalePriceOf(i) <= squad.Money))
+                    if (stock.Items.Any(i => Wanted(i, sells, reserve) && shop.Stock.HasRoomIn("main", i) && WholesalePriceOf(i, holderId) <= squad.Money))
                     {
                         _restockFrom[holder.Site] = site.Id;
                         break;
@@ -547,9 +547,13 @@ public sealed partial class FiefdomSystem : IChooserOwner
 
     /// <summary>
     /// Wholesale price a merchant pays the player for one unit of <paramref name="item"/> bought from town stock.
+    /// Shrewd merchants buy 10 percentage points under the wholesale rate.
     /// </summary>
-    long WholesalePriceOf(ItemInstance item) =>
-        Math.Max(1, PriceOf(item) * Math.Clamp(FiefdomSettings.Current.MerchantWholesalePercent, 1, 100) / 100);
+    long WholesalePriceOf(ItemInstance item, ulong merchantLid = 0)
+    {
+        int pct = Math.Clamp(FiefdomSettings.Current.MerchantWholesalePercent, 1, 100);
+        return Math.Max(1, PriceOf(item) * pct / 100);
+    }
 
     /// <summary>
     /// Whether an item is one the counter sells and some of it is above the town's reserve.
@@ -578,6 +582,7 @@ public sealed partial class FiefdomSystem : IChooserOwner
         chooser.Jobs((TaskType)TraderRow, new TraderJob(this));
         chooser.Jobs((TaskType)PatrolRow, new PatrolJob(this));
         chooser.Jobs((TaskType)StewardRow, new StewardJob(this));
+        chooser.Jobs((TaskType)GateGuardRow, new GateGuardJob(this));
         chooser.Jobs((TaskType)JailorRow, new JailorJob(this));
         chooser.Jobs((TaskType)SlaveCageRow, new SlaveCageJob(this));
         chooser.Jobs((TaskType)BeastHandlerRow, new HandlerJob(this));
@@ -649,7 +654,7 @@ public sealed partial class FiefdomSystem : IChooserOwner
                     if (!Wanted(item, sells, reserve)) continue;
                     if (!shopRoom.Stock.HasRoomIn("main", item) || !inv.HasRoomIn(Carried, item)) continue;
 
-                    long unitWholesale = WholesalePriceOf(item);
+                    long unitWholesale = WholesalePriceOf(item, id);
                     int affordable = (int)Math.Min(reserve.Spare(item), squad.Money / unitWholesale);
                     if (affordable <= 0) continue;
 

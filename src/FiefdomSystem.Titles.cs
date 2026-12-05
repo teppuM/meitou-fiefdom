@@ -213,24 +213,25 @@ public sealed partial class FiefdomSystem
             if (!title.IsEmpty) next[id] = title;
         }
 
-        // 3. Every other role with a title of its own (porters, jailors, traders, caravan guards, beast handlers), read from the one role lookup.
+        // 3. Every other role with a title of its own (porters, jailors, traders, caravan guards, beast handlers, custom jobs).
         foreach (ulong id in _residents.Keys)
         {
-            if (next.ContainsKey(id) || RoleKey(RoleOf(id)) is not { } roleKey) continue;
+            if (next.ContainsKey(id)) continue;
+            string? roleKey = _customJobHolders.TryGetValue(id, out var cjId) ? CustomJobLine + cjId : RoleKey(RoleOf(id));
+            if (roleKey is null) continue;
             var title = EffectiveTitle(roleKey);
             if (!title.IsEmpty) next[id] = title;
         }
 
-        // 4. Guards (patrol or gate duty, by their guardhouse's rule).
+        // 4. Guards (patrol or gate duty).
         var patrolTitle = EffectiveTitle(GuardPatrolTitleKey);
         var gateTitle = EffectiveTitle(GuardGateTitleKey);
         if (!patrolTitle.IsEmpty || !gateTitle.IsEmpty)
         {
-            foreach (var (id, r) in _residents)
+            foreach (var (id, _) in _residents)
             {
                 if (next.ContainsKey(id) || !IsGuard(id)) continue;
-                bool gate = (_rules.GetValueOrDefault(r.Home) & BuildingRule.GateDuty) != 0;
-                var title = gate ? gateTitle : patrolTitle;
+                var title = IsGateGuard(id) ? gateTitle : patrolTitle;
                 if (!title.IsEmpty) next[id] = title;
             }
         }

@@ -89,6 +89,10 @@ sealed class FiefdomUi : IUiExtension
     static int s_workCat;
     static string? s_line;
     static bool s_picking;
+    static bool s_creatingCustomJob;
+    static string s_newCustomName = "";
+    static string s_newCustomBaseline = "";
+    static bool s_cjAddingDuty;
 
     /// <summary>
     /// Residents tab state: sub-tab (0 People, 1 Homes, 2 Animals, 3 Slaves, 4 Prisoners), search query, and status filter (0 All, 1 Working,
@@ -97,6 +101,7 @@ sealed class FiefdomUi : IUiExtension
     static int s_resSubTab;
     static string s_resSearch = "";
     static int s_resFilter;
+    static string? s_bedPickSite;
 
     /// <summary>
     /// Policies tab state: search query for races seen near town.
@@ -109,7 +114,7 @@ sealed class FiefdomUi : IUiExtension
     static readonly Dictionary<string, JobTitle> s_titleDrafts = new(StringComparer.Ordinal);
     static bool s_editCaptainTitle;
 
-    static readonly string[] WorkCategoryNames = ["All", "Production", "Shops", "Defense", "Town Roles", "Animals"];
+    static readonly string[] WorkCategoryNames = ["All", "Production", "Shops", "Defense", "Town Roles", "Animals", "Custom"];
     static readonly string[] WorkSortLabels = ["Sort: By Type", "Sort: A to Z", "Sort: By Building"];
 
     /// <summary>
@@ -262,6 +267,7 @@ sealed class FiefdomUi : IUiExtension
         if (!building.Owned || building.SiteId is not { } site || !view.SiteTown.ContainsKey(site)) return [];
 
         if (view.Shops.TryGetValue(site, out var shop)) return [ShopButton(shop)];
+        if (view.Beds.TryGetValue(site, out var bed)) return BedButtons(context, bed);
         if (view.Marks.TryGetValue(site, out var mark)) return [MarkButton(context, site, mark)];
         if (view.CosmeticEligible.Contains(site))
         {
@@ -324,6 +330,42 @@ sealed class FiefdomUi : IUiExtension
             s_line = FiefdomSystem.ShopLine + shop.Site;
             s_picking = false;
         });
+    }
+
+    /// <summary>
+    /// The bed buttons: forbid or allow Fiefdom use on any bed, and open Residents -&gt; Homes focused on a regular bed to assign owners.
+    /// </summary>
+    static IEnumerable<UiBuildingAction> BedButtons(UiBuildingContext context, BedView bed)
+    {
+        var actions = new List<UiBuildingAction>(2)
+        {
+            new UiBuildingAction(
+                bed.Forbidden ? "Bed: Forbidden" : "Bed: Allowed",
+                bed.Forbidden
+                    ? "Forbidden for Fiefdom use: excluded from town bed counts and blocked for townsfolk, guards, visitors, and town healing (your own squad can still use it). Any assignment pauses until allowed again. Press to allow."
+                    : "Townsfolk, guards, visitors, and town healing may use this bed. Press to forbid Fiefdom use (your own squad can still use it).",
+                () => context.Enqueue(new SetBedForbidden(bed.Site, !bed.Forbidden) { Tick = context.Tick })),
+        };
+        if (!bed.IsRepairBed)
+        {
+            string paused = bed.Forbidden ? " (paused)" : "";
+            string ownerLabel = bed.Owners.Count == 0
+                ? "Bed owner: Anyone"
+                : bed.Owners.Count == 1
+                    ? $"Bed owner: {bed.Owners[0].Name}{paused}"
+                    : $"Bed owner: {bed.Owners[0].Name} +{bed.Owners.Count - 1}{paused}";
+            actions.Add(new UiBuildingAction(
+                ownerLabel,
+                "Choose which town residents may use this bed (opens Residents -> Homes). Robots and animals cannot be assigned to regular beds.",
+                () =>
+                {
+                    s_window = new Window(bed.Town);
+                    s_tab = 2; // Residents tab
+                    s_resSubTab = 1; // Homes sub-tab
+                    s_bedPickSite = bed.Site;
+                }));
+        }
+        return actions;
     }
 
     /// <summary>
@@ -556,7 +598,7 @@ sealed class FiefdomUi : IUiExtension
                 else if (value == "policy") s_policySearch = "";
                 break;
             case "res-sub":
-                s_resSubTab = Math.Clamp(Number(value), 0, 4);
+                s_resSubTab = Math.Clamp(Number(value), 0, 5);
                 break;
             case "res-filter":
                 s_resFilter = Math.Clamp(Number(value), 0, 2);
@@ -579,8 +621,77 @@ sealed class FiefdomUi : IUiExtension
             case "people" when town is not null && Pick(town.Lines, Number(value)) is { } opened:
                 s_line = opened.Key;
                 s_picking = false;
+                s_creatingCustomJob = false;
+                s_cjAddingDuty = false;
                 s_editCaptainTitle = false;
                 s_titleDrafts.Clear();
+                break;
+            case "cj-open-new":
+                s_creatingCustomJob = !s_creatingCustomJob;
+                if (s_creatingCustomJob)
+                {
+                    s_newCustomName = "";
+                    s_newCustomBaseline = "";
+                }
+                break;
+            case "cj-base":
+                s_newCustomBaseline = value;
+                if (string.IsNullOrWhiteSpace(s_newCustomName) && town is not null)
+                {
+                    var match = town.CustomJobBaselines.FirstOrDefault(b => b.Key == value);
+                    if (match is not null && !string.IsNullOrEmpty(match.Key))
+                    {
+                        string lbl = match.Label.StartsWith("Copy: ", StringComparison.Ordinal) ? match.Label[6..]
+                            : match.Label.StartsWith("Copy custom: ", StringComparison.Ordinal) ? match.Label[13..]
+                            : match.Label;
+                        int paren = lbl.IndexOf(" (", StringComparison.Ordinal);
+                        s_newCustomName = paren > 0 ? lbl[..paren] : lbl;
+                    }
+                }
+                break;
+            case "cj-create" when town is not null:
+                Send(new CreateCustomJob(town.Number, s_newCustomName, s_newCustomBaseline) { Tick = 0 });
+                s_creatingCustomJob = false;
+                s_newCustomName = "";
+                s_newCustomBaseline = "";
+                break;
+            case "cj-cap" when town is not null && ActiveLine(town)?.CustomJob is { } cjCap:
+                int nextCap = cjCap.Capacity switch { 0 => 1, 1 => 2, 2 => 4, 4 => 8, _ => 0 };
+                Send(new SetCustomJobCapacity(cjCap.Id, nextCap) { Tick = 0 });
+                break;
+            case "cj-guard" when town is not null && ActiveLine(town)?.CustomJob is { } cjGuard:
+                Send(new SetCustomJobGuardClass(cjGuard.Id, !cjGuard.GuardClass) { Tick = 0 });
+                break;
+            case "cj-steward" when town is not null && ActiveLine(town)?.CustomJob is { } cjStew:
+                Send(new SetCustomJobStewardFills(cjStew.Id, !cjStew.StewardFills) { Tick = 0 });
+                break;
+            case "cj-delete" when town is not null && ActiveLine(town)?.CustomJob is { } cjDel:
+                Send(new DeleteCustomJob(cjDel.Id) { Tick = 0 });
+                s_line = null;
+                s_cjAddingDuty = false;
+                break;
+            case "cj-toggle-add":
+                s_cjAddingDuty = !s_cjAddingDuty;
+                break;
+            case "cj-add-tw" when town is not null && ActiveLine(town)?.CustomJob is { } cjTw:
+                Send(new AddCustomJobDuty(cjTw.Id, (CustomDutyKind)Number(value)) { Tick = 0 });
+                break;
+            case "cj-add-opt" when town is not null && ActiveLine(town)?.CustomJob is { } cjOpt:
+                int oi = Number(value);
+                if (oi >= 0 && oi < town.CustomDutyOptions.Count)
+                {
+                    var opt = town.CustomDutyOptions[oi];
+                    Send(new AddCustomJobDuty(cjOpt.Id, opt.Kind, opt.Site, opt.Offer) { Tick = 0 });
+                }
+                break;
+            case "cj-rem-duty" when town is not null && ActiveLine(town)?.CustomJob is { } cjRem:
+                Send(new RemoveCustomJobDuty(cjRem.Id, Number(value)) { Tick = 0 });
+                break;
+            case "cj-up" when town is not null && ActiveLine(town)?.CustomJob is { } cjUp:
+                Send(new MoveCustomJobDuty(cjUp.Id, Number(value), -1) { Tick = 0 });
+                break;
+            case "cj-down" when town is not null && ActiveLine(town)?.CustomJob is { } cjDown:
+                Send(new MoveCustomJobDuty(cjDown.Id, Number(value), 1) { Tick = 0 });
                 break;
             case "title-clear" when value.Length > 0:
                 s_titleDrafts[value] = JobTitle.Empty;
@@ -680,6 +791,33 @@ sealed class FiefdomUi : IUiExtension
                 break;
             case "hire-close":
                 Send(new CloseHireTalk { Tick = 0 });
+                break;
+            case "bed-forbid" when town is not null:
+                if (int.TryParse(value, out int bfi) && bfi >= 0 && bfi < town.TownBeds.Count)
+                {
+                    var b = town.TownBeds[bfi];
+                    Send(new SetBedForbidden(b.Site, !b.Forbidden) { Tick = 0 });
+                }
+                break;
+            case "bed-assign" when town is not null:
+                if (int.TryParse(value, out int bai) && bai >= 0 && bai < town.TownBeds.Count)
+                {
+                    string bSite = town.TownBeds[bai].Site;
+                    s_bedPickSite = s_bedPickSite == bSite ? null : bSite;
+                }
+                break;
+            case "bed-clear" when town is not null:
+                if (int.TryParse(value, out int bci) && bci >= 0 && bci < town.TownBeds.Count)
+                    Send(new ClearBedOwners(town.TownBeds[bci].Site) { Tick = 0 });
+                break;
+            case "bed-toggle" when town is not null:
+                int sep = value.IndexOf(',');
+                if (sep > 0
+                    && int.TryParse(value[..sep], out int bti) && bti >= 0 && bti < town.TownBeds.Count
+                    && ulong.TryParse(value[(sep + 1)..], out ulong rid))
+                {
+                    Send(new ToggleBedOwner(town.TownBeds[bti].Site, rid) { Tick = 0 });
+                }
                 break;
         }
     }
@@ -803,6 +941,17 @@ sealed class FiefdomUi : IUiExtension
             else if (target == "policy") s_policySearch = raw;
             return;
         }
+        if (kind == "cj-new-name")
+        {
+            s_newCustomName = raw.Length > 36 ? raw[..36] : raw;
+            return;
+        }
+        if (kind == "cj-rename" && target.Length > 0)
+        {
+            string trimmed = raw.Length > 36 ? raw[..36] : raw;
+            if (trimmed.Trim().Length > 0) Send(new RenameCustomJob(target, trimmed) { Tick = 0 });
+            return;
+        }
         if (target.Length == 0) return;
         if (raw.Length > 24) raw = raw[..24];
         var cur = CurrentTitle(target);
@@ -860,9 +1009,10 @@ sealed class FiefdomUi : IUiExtension
     static int WorkCategoryOf(WorkLine line) => line.Kind switch
     {
         PostKind.Counter => 2,
-        PostKind.Guard or PostKind.Turret or PostKind.PatrolLeader or PostKind.RoadGuard => 3,
+        PostKind.Guard or PostKind.GateGuard or PostKind.Turret or PostKind.PatrolLeader or PostKind.RoadGuard => 3,
         PostKind.Runner or PostKind.Jailor or PostKind.Trader or PostKind.CaravanGuard or PostKind.BeastHandler => 4,
         PostKind.AnimalRole or PostKind.AnimalOffer => 5,
+        PostKind.CustomJob => 6,
         _ => 1,
     };
 
@@ -1226,6 +1376,13 @@ sealed class FiefdomUi : IUiExtension
             Placement = P(126f, barH, x, 0f), Style = keys.Small, Text = WorkSortLabels[s_workSort], Action = keys.Do, Argument = "work-sort",
         });
 
+        parent.Children.Add(new UiNode(keys.Node("work-new-custom"), UiNodeKind.Button)
+        {
+            Placement = P(122f, barH, Right: town.Unposted.Count > 0 ? 168f : 0f, Top: 0f),
+            Style = s_creatingCustomJob ? keys.SmallChosen : keys.Small,
+            Text = "+ New custom job", Action = keys.Do, Argument = "cj-open-new",
+        });
+
         if (town.Unposted.Count > 0)
         {
             parent.Children.Add(new UiNode(keys.Node("work-idle"), UiNodeKind.Button)
@@ -1299,9 +1456,9 @@ sealed class FiefdomUi : IUiExtension
             });
         }
 
-        // Ensure a valid selected line for the right-hand inspector
+        // Ensure a valid selected line from the visible list for the right-hand inspector
         WorkLine? selected = s_line is { } selKey ? town.Lines.FirstOrDefault(l => l.Key == selKey) : null;
-        if (selected is null && visible.Count > 0)
+        if ((selected is null || (visible.Count > 0 && !visible.Any(vi => town.Lines[vi].Key == selected.Key))) && visible.Count > 0)
         {
             selected = town.Lines[visible[0]];
             s_line = selected.Key;
@@ -1384,17 +1541,9 @@ sealed class FiefdomUi : IUiExtension
                     Argument = $"people:{i}",
                 });
 
-                // Shift / Duty cell (keeps work-hours-{i} ID for test harness)
+                // Shift cell (keeps work-hours-{i} ID for test harness)
                 bool fixedHours = line.Kind is PostKind.Runner or PostKind.Jailor or PostKind.Trader or PostKind.CaravanGuard or PostKind.BeastHandler or PostKind.AnimalRole or PostKind.AnimalOffer or PostKind.RoadGuard;
-                if (line.Kind == PostKind.Guard)
-                {
-                    row.Children.Add(new UiNode(keys.Node($"work-hours-{i}"), UiNodeKind.Button)
-                    {
-                        Placement = P(74f, 22f, Right: 92f, Top: 3f), Style = line.Gate ? keys.SmallChosen : keys.Small,
-                        Text = line.Gate ? "Gates" : "Patrol", Action = keys.Do, Argument = $"duty:{i}",
-                    });
-                }
-                else if (fixedHours)
+                if (fixedHours)
                 {
                     row.Children.Add(new UiNode(keys.Node($"work-hours-{i}"), UiNodeKind.Label)
                     {
@@ -1417,7 +1566,8 @@ sealed class FiefdomUi : IUiExtension
                     Enabled = line.Holders.Count > 0,
                 });
 
-                bool unlimited = line.Kind is PostKind.CaravanGuard or PostKind.RoadGuard;
+                bool unlimited = line.Kind is PostKind.Guard or PostKind.CaravanGuard or PostKind.RoadGuard
+                    || (line.Kind == PostKind.CustomJob && line.Capacity == int.MaxValue);
                 string countHex = line.Holders.Count == 0 ? HexDim : (!unlimited && line.Holders.Count >= line.Capacity ? HexGood : HexGold);
                 string countText = unlimited ? $"{countHex}{line.Holders.Count}" : $"{countHex}{line.Holders.Count}/{line.Capacity}";
                 row.Children.Add(new UiNode(keys.Node($"work-n-{i}"), UiNodeKind.Label)
@@ -1446,7 +1596,9 @@ sealed class FiefdomUi : IUiExtension
         {
             Placement = P(rightW - 8f, splitH - 8f, 4f, 4f), Flow = UiFlow.Column, Gap = Px(5f), Padding = Px(4f), ScrollBar = true, ScrollStep = Px(26f),
         };
-        if (selected is not null)
+        if (s_creatingCustomJob)
+            BuildNewCustomJobPanel(detailScroll, keys, town);
+        else if (selected is not null)
             BuildWorkInspector(detailScroll, keys, town, selected);
         else
             detailScroll.Children.Add(new UiNode(keys.Node("work-det-empty"), UiNodeKind.Label)
@@ -1457,11 +1609,201 @@ sealed class FiefdomUi : IUiExtension
         parent.Children.Add(rightCard);
     }
 
+    static void BuildNewCustomJobPanel(UiNode into, Keys keys, TownView town)
+    {
+        into.Children.Add(new UiNode(keys.Node("cj-new-head"), UiNodeKind.Label)
+        {
+            Placement = P(UiLength.Fill, 26f), Style = keys.GroupHead, Text = $"  {HexGold}New Custom Job",
+        });
+        into.Children.Add(new UiNode(keys.Node("cj-new-tip"), UiNodeKind.Label)
+        {
+            Placement = P(UiLength.Fill, 22f), Style = keys.Note,
+            Text = "  Name your job and optionally copy an existing job as a baseline.",
+        });
+
+        var nameRow = new UiNode(keys.Node("cj-new-name-row")) { Placement = P(UiLength.Fill, 26f), Pickable = false };
+        nameRow.Children.Add(new UiNode(keys.Node("cj-new-name-lbl"), UiNodeKind.Label)
+        {
+            Placement = P(56f, 22f, 4f, 2f), Style = keys.Note, Text = "Name:",
+        });
+        nameRow.Children.Add(new UiNode(keys.Node("cj-new-name-box"), UiNodeKind.TextBox)
+        {
+            Placement = P(new UiLength(-66f, 1f), 22f, 62f, 2f), Style = keys.Input,
+            Text = s_newCustomName, Action = keys.TextAction, Argument = "cj-new-name:0", MaxLength = 36,
+        });
+        into.Children.Add(nameRow);
+
+        var actRow = new UiNode(keys.Node("cj-new-act-row")) { Placement = P(UiLength.Fill, 26f), Pickable = false };
+        actRow.Children.Add(new UiNode(keys.Node("cj-create-btn"), UiNodeKind.Button)
+        {
+            Placement = P(140f, 22f, 4f, 2f), Style = keys.SmallChosen,
+            Text = "Create custom job", Action = keys.Do, Argument = "cj-create",
+        });
+        actRow.Children.Add(new UiNode(keys.Node("cj-cancel-btn"), UiNodeKind.Button)
+        {
+            Placement = P(72f, 22f, 150f, 2f), Style = keys.Small,
+            Text = "Cancel", Action = keys.Do, Argument = "cj-open-new",
+        });
+        into.Children.Add(actRow);
+
+        into.Children.Add(new UiNode(keys.Node("cj-base-hdr"), UiNodeKind.Label)
+        {
+            Placement = P(UiLength.Fill, 22f), Style = keys.Text, Text = $"  {HexGold}Baseline (optional):",
+        });
+        for (int i = 0; i < town.CustomJobBaselines.Count; i++)
+        {
+            var b = town.CustomJobBaselines[i];
+            bool chosen = s_newCustomBaseline == b.Key;
+            into.Children.Add(new UiNode(keys.Node($"cj-base-{i}"), UiNodeKind.Button)
+            {
+                Placement = P(UiLength.Fill, 22f), Style = chosen ? keys.SmallChosen : keys.Small,
+                Text = $"{(chosen ? "[x] " : "[ ] ")}{Esc(b.Label)}", Action = keys.Do, Argument = $"cj-base:{b.Key}",
+            });
+        }
+    }
+
+    static void BuildCustomJobEditor(UiNode into, Keys keys, TownView town, CustomJobView cj)
+    {
+        var nameRow = new UiNode(keys.Node("cj-edit-name-row")) { Placement = P(UiLength.Fill, 24f), Pickable = false };
+        nameRow.Children.Add(new UiNode(keys.Node("cj-edit-name-lbl"), UiNodeKind.Label)
+        {
+            Placement = P(46f, 22f, 0f, 1f), Style = keys.Note, Text = "Name:",
+        });
+        nameRow.Children.Add(new UiNode(keys.Node("cj-edit-name-box"), UiNodeKind.TextBox)
+        {
+            Placement = P(new UiLength(-126f, 1f), 22f, 48f, 1f), Style = keys.Input,
+            Text = cj.Name, Action = keys.TextAction, Argument = $"cj-rename:{cj.Id}", MaxLength = 36,
+        });
+        nameRow.Children.Add(new UiNode(keys.Node("cj-delete-btn"), UiNodeKind.Button)
+        {
+            Placement = P(72f, 22f, Right: 0f, Top: 1f), Style = keys.Small,
+            Text = "Delete", Action = keys.Do, Argument = "cj-delete",
+        });
+        into.Children.Add(nameRow);
+
+        var optRow = new UiNode(keys.Node("cj-opt-row")) { Placement = P(UiLength.Fill, 24f), Pickable = false };
+        optRow.Children.Add(new UiNode(keys.Node("cj-cap-btn"), UiNodeKind.Button)
+        {
+            Placement = P(112f, 22f, 0f, 1f), Style = keys.Small,
+            Text = cj.Capacity == 0 ? "Limit: None" : $"Limit: {cj.Capacity}", Action = keys.Do, Argument = "cj-cap",
+        });
+        string guardText = cj.EffectiveGuardClass && !cj.GuardClass ? "Guard: Yes (duty)"
+            : cj.GuardClass ? "Guard: Yes" : "Guard: No";
+        optRow.Children.Add(new UiNode(keys.Node("cj-guard-btn"), UiNodeKind.Button)
+        {
+            Placement = P(120f, 22f, 116f, 1f), Style = cj.EffectiveGuardClass ? keys.SmallChosen : keys.Small,
+            Text = guardText, Action = keys.Do, Argument = "cj-guard",
+        });
+        optRow.Children.Add(new UiNode(keys.Node("cj-steward-btn"), UiNodeKind.Button)
+        {
+            Placement = P(124f, 22f, 240f, 1f), Style = cj.StewardFills ? keys.SmallChosen : keys.Small,
+            Text = cj.StewardFills ? "Steward fills: Yes" : "Steward fills: No", Action = keys.Do, Argument = "cj-steward",
+        });
+        into.Children.Add(optRow);
+
+        into.Children.Add(new UiNode(keys.Node("cj-wage-note"), UiNodeKind.Label)
+        {
+            Placement = P(UiLength.Fill, 20f), Style = keys.Note,
+            Text = $"Wage: {HexBright}{cj.DailyWageEstimate:N0} cats/day{HexDim} (automatic from role and shift)",
+        });
+
+        var dutyHdr = new UiNode(keys.Node("cj-duty-hdr")) { Placement = P(UiLength.Fill, 22f), Pickable = false };
+        dutyHdr.Children.Add(new UiNode(keys.Node("cj-duty-hdr-lbl"), UiNodeKind.Label)
+        {
+            Placement = P(new UiLength(-100f, 1f), 20f, 0f, 1f), Style = keys.Text,
+            Text = $"{HexGold}Duties (priority order):",
+        });
+        dutyHdr.Children.Add(new UiNode(keys.Node("cj-add-duty-btn"), UiNodeKind.Button)
+        {
+            Placement = P(94f, 20f, Right: 0f, Top: 1f), Style = s_cjAddingDuty ? keys.SmallChosen : keys.Small,
+            Text = s_cjAddingDuty ? "Hide picker" : "+ Add duty", Action = keys.Do, Argument = "cj-toggle-add",
+        });
+        into.Children.Add(dutyHdr);
+
+        if (cj.Duties.Count == 0)
+        {
+            into.Children.Add(new UiNode(keys.Node("cj-duty-empty"), UiNodeKind.Label)
+            {
+                Placement = P(UiLength.Fill, 20f), Style = keys.Note, Text = "  No duties yet. Press + Add duty.",
+            });
+        }
+        else
+        {
+            for (int i = 0; i < cj.Duties.Count; i++)
+            {
+                var d = cj.Duties[i];
+                var drow = new UiNode(keys.Node($"cj-duty-{i}"))
+                {
+                    Placement = P(UiLength.Fill, 24f), Style = i % 2 == 0 ? keys.RowEven : keys.RowOdd,
+                };
+                drow.Children.Add(new UiNode(keys.Node($"cj-duty-lbl-{i}"), UiNodeKind.Label)
+                {
+                    Placement = P(new UiLength(-86f, 1f), 22f, 6f, 1f), Style = keys.Text,
+                    Text = $"{HexGold}{i + 1}.{HexBright} {Esc(d.Label)}",
+                });
+                drow.Children.Add(new UiNode(keys.Node($"cj-duty-up-{i}"), UiNodeKind.Button)
+                {
+                    Placement = P(24f, 20f, Right: 58f, Top: 2f), Style = keys.Small, Text = "^",
+                    Enabled = i > 0, Action = keys.Do, Argument = $"cj-up:{i}",
+                });
+                drow.Children.Add(new UiNode(keys.Node($"cj-duty-dn-{i}"), UiNodeKind.Button)
+                {
+                    Placement = P(24f, 20f, Right: 30f, Top: 2f), Style = keys.Small, Text = "v",
+                    Enabled = i < cj.Duties.Count - 1, Action = keys.Do, Argument = $"cj-down:{i}",
+                });
+                drow.Children.Add(new UiNode(keys.Node($"cj-duty-rm-{i}"), UiNodeKind.Button)
+                {
+                    Placement = P(24f, 20f, Right: 2f, Top: 2f), Style = keys.Small, Text = "x",
+                    Action = keys.Do, Argument = $"cj-rem-duty:{i}",
+                });
+                into.Children.Add(drow);
+            }
+        }
+
+        if (s_cjAddingDuty)
+        {
+            into.Children.Add(new UiNode(keys.Node("cj-pick-tw-hdr"), UiNodeKind.Label)
+            {
+                Placement = P(UiLength.Fill, 20f), Style = keys.Note, Text = "  Town-wide duties:",
+            });
+            for (int i = 0; i < CustomDuty.AllTownWide.Length; i++)
+            {
+                var k = CustomDuty.AllTownWide[i];
+                bool has = cj.Duties.Any(d => d.Kind == k);
+                into.Children.Add(new UiNode(keys.Node($"cj-pick-tw-{i}"), UiNodeKind.Button)
+                {
+                    Placement = P(UiLength.Fill, 20f), Style = has ? keys.SmallChosen : keys.Small,
+                    Text = $"{(has ? "[added] " : "+ ")}{CustomDuty.TownWideLabel(k)}",
+                    Enabled = !has, Action = keys.Do, Argument = $"cj-add-tw:{(int)k}",
+                });
+            }
+            if (town.CustomDutyOptions.Count > 0)
+            {
+                into.Children.Add(new UiNode(keys.Node("cj-pick-bld-hdr"), UiNodeKind.Label)
+                {
+                    Placement = P(UiLength.Fill, 20f), Style = keys.Note, Text = "  Town buildings & posts:",
+                });
+                for (int i = 0; i < town.CustomDutyOptions.Count; i++)
+                {
+                    var opt = town.CustomDutyOptions[i];
+                    bool has = cj.Duties.Any(d => d.Kind == opt.Kind && d.Site == opt.Site && d.Offer == opt.Offer);
+                    into.Children.Add(new UiNode(keys.Node($"cj-pick-opt-{i}"), UiNodeKind.Button)
+                    {
+                        Placement = P(UiLength.Fill, 20f), Style = has ? keys.SmallChosen : keys.Small,
+                        Text = $"{(has ? "[added] " : "+ ")}{Esc(opt.Label)}",
+                        Enabled = !has, Action = keys.Do, Argument = $"cj-add-opt:{i}",
+                    });
+                }
+            }
+        }
+    }
+
     static void BuildWorkInspector(UiNode into, Keys keys, TownView town, WorkLine line)
     {
-        bool unlimited = line.Kind is PostKind.CaravanGuard or PostKind.RoadGuard;
+        bool unlimited = line.Kind is PostKind.Guard or PostKind.CaravanGuard or PostKind.RoadGuard
+            || (line.Kind == PostKind.CustomJob && line.Capacity == int.MaxValue);
         bool isAnimal = line.Kind is PostKind.AnimalRole or PostKind.AnimalOffer;
-        bool isGuard = line.Kind == PostKind.Guard;
+        bool isGuard = line.Kind is PostKind.Guard or PostKind.GateGuard;
 
         // Inspector header row
         var head = new UiNode(keys.Node("insp-head")) { Placement = P(UiLength.Fill, 26f), Style = keys.GroupHead };
@@ -1480,15 +1822,13 @@ sealed class FiefdomUi : IUiExtension
         // Station-specific controls
         if (isGuard)
         {
-            into.Children.Add(MakeButtonRow(keys, "insp-duty", 24f,
-                ("people-duty-0", "Patrol town", "set-duty:0", !line.Gate),
-                ("people-duty-1", "Watch gates", "set-duty:1", line.Gate)));
-            if (!line.Gate)
-                into.Children.Add(MakeShiftRow(keys, line.Hours));
+            into.Children.Add(MakeShiftRow(keys, line.Hours));
             into.Children.Add(new UiNode(keys.Node("people-duty-how"), UiNodeKind.Label)
             {
                 Placement = P(UiLength.Fill, 20f), Style = keys.Note,
-                Text = line.Gate ? "Mans the gates, fights in town, heals each other." : "Patrols buildings on shift; off-shift guards rest in beds.",
+                Text = line.Kind == PostKind.GateGuard
+                    ? "Flanks the inside of the gate facing out; sleeps in barracks first, else resident beds."
+                    : "Patrols buildings on shift; sleeps in barracks first, else resident beds.",
             });
 
             var capRow = new UiNode(keys.Node("insp-cap-row")) { Placement = P(UiLength.Fill, 24f), Pickable = false };
@@ -1505,6 +1845,11 @@ sealed class FiefdomUi : IUiExtension
             if (s_editCaptainTitle)
                 AddCompactTitleEditor(into, keys, "people-captain-title", FiefdomSystem.CaptainTitleKey,
                     town.Captain is "none" or "away" ? "Steve" : town.Captain, "Captain title");
+        }
+        else if (line.Kind == PostKind.CustomJob && line.CustomJob is { } cj)
+        {
+            into.Children.Add(MakeShiftRow(keys, line.Hours));
+            BuildCustomJobEditor(into, keys, town, cj);
         }
         else if (line.Kind == PostKind.Counter)
         {
@@ -1962,8 +2307,8 @@ sealed class FiefdomUi : IUiExtension
         var rhead = new UiNode(keys.Node("res-col-head")) { Placement = P(w - 6f, 22f, 3f, 3f), Style = keys.HeaderBar, Pickable = false };
         if (s_resSubTab == 0)
         {
-            rhead.Children.Add(new UiNode(keys.Node("res-ch-1"), UiNodeKind.Label) { Placement = P(new UiLength(0f, 0.30f), 20f, 8f, 1f), Style = keys.CardTitle, Text = "NAME" });
-            rhead.Children.Add(new UiNode(keys.Node("res-ch-2"), UiNodeKind.Label) { Placement = P(new UiLength(-166f, 0.70f), 20f, new UiLength(8f, 0.30f), 1f), Style = keys.CardTitle, Text = "ASSIGNED POST" });
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-1"), UiNodeKind.Label) { Placement = P(new UiLength(0f, 0.34f), 20f, 8f, 1f), Style = keys.CardTitle, Text = "NAME" });
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-2"), UiNodeKind.Label) { Placement = P(new UiLength(-166f, 0.66f), 20f, new UiLength(8f, 0.34f), 1f), Style = keys.CardTitle, Text = "ASSIGNED POST" });
             rhead.Children.Add(new UiNode(keys.Node("res-ch-3"), UiNodeKind.Label) { Placement = P(120f, 20f, Right: 8f, Top: 1f), Style = keys.RightText, Text = $"{HexDim}STATUS" });
         }
         else if (s_resSubTab == 1)
@@ -2003,7 +2348,8 @@ sealed class FiefdomUi : IUiExtension
                 bool working = p.Post.Length > 0;
                 if (s_resFilter == 1 && !working) continue;
                 if (s_resFilter == 2 && working) continue;
-                if (q.Length > 0 && !p.Name.Contains(q, StringComparison.OrdinalIgnoreCase) && !p.Post.Contains(q, StringComparison.OrdinalIgnoreCase)) continue;
+                if (q.Length > 0 && !p.Name.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    && !p.Post.Contains(q, StringComparison.OrdinalIgnoreCase)) continue;
 
                 var row = new UiNode(keys.Node($"res-person-row-{i}"))
                 {
@@ -2011,11 +2357,11 @@ sealed class FiefdomUi : IUiExtension
                 };
                 row.Children.Add(new UiNode(keys.Node($"res-person-{i}"), UiNodeKind.Label)
                 {
-                    Placement = P(new UiLength(0f, 0.30f), 24f, 8f, 1f), Style = keys.Text, Text = $"{HexBright}{Esc(p.Name)}",
+                    Placement = P(new UiLength(0f, 0.34f), 24f, 8f, 1f), Style = keys.Text, Text = $"{HexBright}{Esc(p.Name)}",
                 });
                 row.Children.Add(new UiNode(keys.Node($"res-post-{i}"), UiNodeKind.Label)
                 {
-                    Placement = P(new UiLength(-166f, 0.70f), 24f, new UiLength(8f, 0.30f), 1f), Style = keys.Text,
+                    Placement = P(new UiLength(-166f, 0.66f), 24f, new UiLength(8f, 0.34f), 1f), Style = keys.Text,
                     Text = working ? $"{HexInk}{Esc(p.Post)}" : $"{HexDim}No post",
                 });
                 row.Children.Add(new UiNode(keys.Node($"res-state-{i}"), UiNodeKind.Label)
@@ -2071,6 +2417,136 @@ sealed class FiefdomUi : IUiExtension
                         Text = $"{hm.Residents} / {hm.Beds} beds ({(free > 0 ? HexGood : HexDim)}{free} free{HexInk})",
                     });
                     scroll.Children.Add(row);
+                }
+            }
+
+            scroll.Children.Add(new UiNode(keys.Node("res-beds-hdr"), UiNodeKind.Label)
+            {
+                Placement = P(UiLength.Fill, 24f, Top: 8f), Style = keys.Text, Text = $"  {HexGold}Town Beds",
+            });
+            scroll.Children.Add(new UiNode(keys.Node("res-beds-caveat"), UiNodeKind.Label)
+            {
+                Placement = P(UiLength.Fill, 22f), Style = keys.Note,
+                Text = "  Forbid beds to keep townsfolk out (assignments pause until allowed). Robots and animals cannot be assigned to regular beds.",
+            });
+
+            if (town.TownBeds.Count == 0)
+            {
+                scroll.Children.Add(new UiNode(keys.Node("res-beds-empty"), UiNodeKind.Label)
+                {
+                    Placement = P(UiLength.Fill, 26f), Style = keys.Note, Text = "  No built beds in this town yet.",
+                });
+            }
+            else
+            {
+                if (s_bedPickSite is not null && !town.TownBeds.Any(b => b.Site == s_bedPickSite))
+                    s_bedPickSite = null;
+
+                for (int i = 0; i < town.TownBeds.Count; i++)
+                {
+                    var bed = town.TownBeds[i];
+                    bool picking = s_bedPickSite == bed.Site;
+
+                    string statusText;
+                    if (bed.IsRepairBed)
+                        statusText = bed.Forbidden ? $"{HexBad}Forbidden (repair bed){HexInk}" : $"{HexDim}Repair bed (forbid only){HexInk}";
+                    else if (bed.Owners.Count == 0)
+                        statusText = bed.Forbidden ? $"{HexBad}Forbidden{HexInk}" : $"{HexDim}Anyone{HexInk}";
+                    else
+                    {
+                        string names = string.Join(", ", bed.Owners.Select(o => o.Name));
+                        statusText = bed.Forbidden
+                            ? $"{HexBad}Forbidden{HexInk} {HexDim}(paused: {Esc(names)}){HexInk}"
+                            : $"{HexGood}{Esc(names)}{HexInk}";
+                    }
+
+                    var row = new UiNode(keys.Node($"res-bed-{i}"))
+                    {
+                        Placement = P(UiLength.Fill, 28f), Style = i % 2 == 0 ? keys.RowEven : keys.RowOdd,
+                    };
+                    row.Children.Add(new UiNode(keys.Node($"res-bed-name-{i}"), UiNodeKind.Label)
+                    {
+                        Placement = P(new UiLength(-250f, 1f), 24f, 8f, 2f), Style = keys.Text,
+                        Text = $"{HexBright}{Esc(bed.Name)} {HexDim}({Esc(bed.BuildingName)}){HexInk}  {statusText}",
+                    });
+
+                    float rightX = 8f;
+                    row.Children.Add(new UiNode(keys.Node($"res-bed-forbid-{i}"), UiNodeKind.Button)
+                    {
+                        Placement = P(70f, 22f, Right: rightX, Top: 3f),
+                        Style = bed.Forbidden ? keys.SmallChosen : keys.Small,
+                        Text = bed.Forbidden ? "Allow" : "Forbid",
+                        Action = keys.Do,
+                        Argument = $"bed-forbid:{i}",
+                    });
+                    rightX += 76f;
+
+                    if (!bed.IsRepairBed)
+                    {
+                        row.Children.Add(new UiNode(keys.Node($"res-bed-assign-{i}"), UiNodeKind.Button)
+                        {
+                            Placement = P(70f, 22f, Right: rightX, Top: 3f),
+                            Style = picking ? keys.SmallChosen : keys.Small,
+                            Text = picking ? "Close" : "Assign",
+                            Action = keys.Do,
+                            Argument = $"bed-assign:{i}",
+                        });
+                        rightX += 76f;
+
+                        if (bed.Owners.Count > 0)
+                        {
+                            row.Children.Add(new UiNode(keys.Node($"res-bed-clear-{i}"), UiNodeKind.Button)
+                            {
+                                Placement = P(62f, 22f, Right: rightX, Top: 3f),
+                                Style = keys.Small,
+                                Text = "Clear",
+                                Action = keys.Do,
+                                Argument = $"bed-clear:{i}",
+                            });
+                        }
+                    }
+
+                    scroll.Children.Add(row);
+
+                    if (picking && !bed.IsRepairBed)
+                    {
+                        scroll.Children.Add(new UiNode(keys.Node($"res-bed-pick-note-{i}"), UiNodeKind.Label)
+                        {
+                            Placement = P(UiLength.Fill, 22f), Style = keys.Note,
+                            Text = "    Assign residents to this bed (robots and animals cannot use regular beds):",
+                        });
+
+                        if (town.BedEligibleResidents.Count == 0)
+                        {
+                            scroll.Children.Add(new UiNode(keys.Node($"res-bed-pick-none-{i}"), UiNodeKind.Label)
+                            {
+                                Placement = P(UiLength.Fill, 24f), Style = keys.Note,
+                                Text = "    No eligible organic residents in this town.",
+                            });
+                        }
+                        else
+                        {
+                            var assignedSet = new HashSet<ulong>(bed.Owners.Select(o => o.Id));
+                            for (int rIdx = 0; rIdx < town.BedEligibleResidents.Count; rIdx++)
+                            {
+                                var (rid, rname) = town.BedEligibleResidents[rIdx];
+                                bool isAssigned = assignedSet.Contains(rid);
+                                var pickRow = new UiNode(keys.Node($"res-bed-pick-row-{i}-{rIdx}"))
+                                {
+                                    Placement = P(UiLength.Fill, 24f), Style = keys.RowOdd,
+                                };
+                                pickRow.Children.Add(new UiNode(keys.Node($"res-bed-pick-{i}-{rIdx}"), UiNodeKind.Button)
+                                {
+                                    Placement = P(240f, 20f, 20f, 2f),
+                                    Style = isAssigned ? keys.SmallChosen : keys.Small,
+                                    Text = $"{(isAssigned ? "[x]" : "[ ]")} {Esc(rname)}",
+                                    Action = keys.Do,
+                                    Argument = $"bed-toggle:{i},{rid}",
+                                });
+                                scroll.Children.Add(pickRow);
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -68,7 +68,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     /// The save data's format number. Each format adds to the one before and older ones still load; FEATURES.md "How it is built" lists what
     /// each adds.
     /// </summary>
-    const int SaveVersion = 28;
+    const int SaveVersion = 32;
 
     /// <summary>
     /// How often, in ticks, the view is rebuilt when nothing the system knows of has changed.
@@ -239,6 +239,10 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
                     break;
                 case CloseHireTalk:
                     ApplyCloseHireTalk(world);
+                    break;
+                default:
+                    if (!ApplyBedCommand(world, command))
+                        ApplyCustomJobCommand(world, command);
                     break;
             }
         }
@@ -422,6 +426,8 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             StepPatrols(world);
             StepStewards(world);
             StepAnimals(world);
+            StepBeds(world);
+            StepCustomJobs(world);
         }
 
         bool built = world.Buildings.Revision != _seenRevision;
@@ -435,6 +441,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _dirty = false;
         Forget(world);
         BuildStores(world);
+        RebuildBedFilter();
         View = Build(world);
     }
 
@@ -448,6 +455,8 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         foreach (string id in _shops.Keys.Where(id => world.Buildings.Find(id) is null).ToList()) _shops.Remove(id);
         foreach (string id in _sells.Keys.Where(id => world.Buildings.Find(id) is null).ToList()) _sells.Remove(id);
         foreach (string id in _cosmeticPosts.Where(id => world.Buildings.Find(id) is null).ToList()) _cosmeticPosts.Remove(id);
+        PruneBeds(world);
+        PruneCustomJobs(world);
     }
 
     /// <summary>
@@ -491,6 +500,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _corpseCarryFails.Clear();
         _cageFails.Clear();
         _patrolWalks.Clear();
+        _gatePostActive.Clear();
         _foughtTown.Clear();
         _lastFight.Clear();
         _slaveUnwatchedSince.Clear();
@@ -502,6 +512,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _reattach = true;
         ReattachLent(world);
         BuildStores(world);
+        RebuildBedFilter();
     }
 
     /// <summary>
@@ -708,6 +719,9 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         WriteRoads(w);
         WritePatrols(w);
         WriteSentences(w);
+        WriteGuards(w);
+        WriteBeds(w);
+        WriteCustomJobs(w);
     }
 
     /// <summary>
@@ -748,6 +762,9 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _corpseCarryFails.Clear();
         _cageFails.Clear();
         _patrolWalks.Clear();
+        _patrolGuards.Clear();
+        _gateGuards.Clear();
+        _gatePostActive.Clear();
         _foughtTown.Clear();
         _lastFight.Clear();
         _slaves.Clear();
@@ -770,6 +787,8 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _sentences.Clear();
         _stewardDuty.Clear();
         _sentenceOutSince.Clear();
+        ClearBedState();
+        ClearCustomJobState();
         _caravansFromOldSave = false;
         _caravanAnimalsFromOldSave = false;
         _traderTrips.Clear();
@@ -907,6 +926,10 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         if (version >= 24) ReadRoads(r);
         if (version >= 27) ReadPatrols(r);
         if (version >= 28) ReadSentences(r);
+        if (version >= 29) ReadGuards(r);
+        else MigrateOldGuards();
+        if (version >= 31) ReadBeds(r);
+        if (version >= 32) ReadCustomJobs(r);
         _dirty = true;
     }
 
@@ -930,6 +953,9 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     public void Hash(ref StateHasher hasher)
     {
         HashSentences(ref hasher);
+        HashGuards(ref hasher);
+        HashBeds(ref hasher);
+        HashCustomJobs(ref hasher);
         foreach (var (id, rules) in _rules)
         {
             hasher.Add(Rng.StableHash(id));

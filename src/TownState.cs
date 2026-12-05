@@ -200,6 +200,7 @@ public sealed class TownState
             foreach (string entry in entries) w.Write(entry);
         }
         w.Write(AnimalCap);
+        w.Write((byte)0);
     }
 
     /// <summary>
@@ -248,6 +249,7 @@ public sealed class TownState
             }
         }
         if (version >= 22) town.AnimalCap = r.ReadInt32();
+        if (version >= 30) r.ReadByte();
         return town;
     }
 

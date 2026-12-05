@@ -223,45 +223,54 @@ public sealed partial class FiefdomSystem
                 var st = entry.Stop;
                 if (st.Stock.Items.Count == 0) continue;
 
-                // Collect affordable items in this shop that fit in the visitor's pack and pick one deterministically.
-                var candidates = new List<ItemInstance>();
-                foreach (var it in st.Stock.Items)
+                // Attempt 0 is the visitor's normal purchase at this counter; if a Silver-tongued merchant makes the sale, attempt 1 lets the
+                // visitor buy at most one extra item at this same counter (never pushing them to extra stops elsewhere).
+                for (int pass = 0; pass < 2; pass++)
                 {
-                    if (PriceOf(it) > squad.Money) continue;
-                    var sample = it.Quantity == 1 ? it : it.WithQuantity(1);
-                    if (inv.HasRoomIn(Carried, sample)) candidates.Add(it);
-                }
-                if (candidates.Count == 0) continue;
+                    if (st.Stock.Items.Count == 0) break;
 
-                ulong itemRoll = Rng.Hash(world.Seed, (((ulong)(uint)group.Serial * 97 + (ulong)memberIdx) << 32) ^ Rng.StableHash(st.SiteId), RollPurpose, (ulong)boughtByMember + 0x510D);
-                var item = candidates[(int)(itemRoll % (ulong)candidates.Count)];
-                long price = PriceOf(item);
-                var one = item.Quantity == 1 ? item : item.WithQuantity(1);
-                if (one == item) st.Stock.Remove(item);
-                else item.Quantity -= 1;
-                inv.AddTo(Carried, one);
-                squad.Money -= price;
+                    // Collect affordable items in this shop that fit in the visitor's pack and pick one deterministically.
+                    var candidates = new List<ItemInstance>();
+                    foreach (var it in st.Stock.Items)
+                    {
+                        if (PriceOf(it) > squad.Money) continue;
+                        var sample = it.Quantity == 1 ? it : it.WithQuantity(1);
+                        if (inv.HasRoomIn(Carried, sample)) candidates.Add(it);
+                    }
+                    if (candidates.Count == 0) break;
 
-                if (st.Merchant is { } merchantSquad)
-                {
-                    long cut = price * cutPercent / 100;
-                    world.Player.Money += cut;
-                    merchantSquad.Money += price - cut;
-                    playerCutTotal += cut;
-                    RecordPlayerCut(state.Key, cut);
-                    Log($"group {group.Serial}: {table.Cold(slot)!.Name} bought {one.Name} from merchant squad {merchantSquad.Id} for {price} (player cut {cut}, merchant purse {merchantSquad.Money})");
-                }
-                else
-                {
-                    world.Player.Money += price;
-                    RecordDirectTaking(state.Key, price);
-                    touchedCounters = true;
-                    Log($"group {group.Serial}: {table.Cold(slot)!.Name} bought {one.Name} from player counter for {price}");
-                }
+                    ulong itemRoll = Rng.Hash(world.Seed, (((ulong)(uint)group.Serial * 97 + (ulong)memberIdx) << 32) ^ Rng.StableHash(st.SiteId), RollPurpose, (ulong)(boughtByMember * 2 + pass) + 0x510D);
+                    var item = candidates[(int)(itemRoll % (ulong)candidates.Count)];
+                    long price = PriceOf(item);
+                    var one = item.Quantity == 1 ? item : item.WithQuantity(1);
+                    if (one == item) st.Stock.Remove(item);
+                    else item.Quantity -= 1;
+                    inv.AddTo(Carried, one);
+                    squad.Money -= price;
 
-                bought++;
-                boughtByMember++;
-                spent += price;
+                    bool charmedExtra = false;
+                    if (st.Merchant is { } merchantSquad)
+                    {
+                        long cut = price * cutPercent / 100;
+                        world.Player.Money += cut;
+                        merchantSquad.Money += price - cut;
+                        playerCutTotal += cut;
+                        RecordPlayerCut(state.Key, cut);
+                        Log($"group {group.Serial}: {table.Cold(slot)!.Name} bought {one.Name} from merchant squad {merchantSquad.Id} for {price} (player cut {cut}, merchant purse {merchantSquad.Money})");
+                    }
+                    else
+                    {
+                        world.Player.Money += price;
+                        RecordDirectTaking(state.Key, price);
+                        touchedCounters = true;
+                        Log($"group {group.Serial}: {table.Cold(slot)!.Name} bought {one.Name} from player counter for {price}");
+                    }
+
+                    bought++;
+                    if (pass == 0) boughtByMember++;
+                    spent += price;
+                    if (!charmedExtra) break;
+                }
             }
         }
         if (touchedCounters) world.Machines.Touch();
@@ -326,7 +335,7 @@ public sealed partial class FiefdomSystem
             var freeBeds = new List<Fixture>();
             foreach (var site in world.Buildings.All)
             {
-                if (site.Parent != id || !site.Complete || site.Destroyed) continue;
+                if (site.Parent != id || !site.Complete || site.Destroyed || !IsBedAllowedForVisitor(site.Id)) continue;
                 if (world.Fixtures.Find(site.Id + "@bed0") is { Kind: FixtureKind.Bed, Occupant.IsNone: true } bed) freeBeds.Add(bed);
             }
             if (freeBeds.Count > 0)
@@ -347,7 +356,13 @@ public sealed partial class FiefdomSystem
         {
             if ((rules & BuildingRule.Guests) == 0) continue;
             if (world.Buildings.Find(id) is not { Complete: true, Destroyed: false, Ruined: false, Public: true } building) continue;
-            if (TownOf(world, building) == town.Number && BedsIn(world, id) > 0) return true;
+            if (TownOf(world, building) != town.Number) continue;
+            foreach (var site in world.Buildings.All)
+            {
+                if (site.Parent == id && site.Complete && !site.Destroyed && IsBedAllowedForVisitor(site.Id)
+                    && world.Fixtures.Find(site.Id + "@bed0") is { Kind: FixtureKind.Bed })
+                    return true;
+            }
         }
         return false;
     }
@@ -437,6 +452,7 @@ public sealed partial class FiefdomSystem
                 _ai.Inputs(world, [new ChangeAi(squad.Id, VisitorPackage) { Tick = world.Tick }]);
             string name = _data.Db.Find(group.Template)?.Name ?? "travellers";
             state.Tell(now, $"visitors ({name}) came to town");
+            EmitTownEvent(world, FiefdomTownEventKind.VisitorGroupArrived, state.Key, town.Name, detail: name);
             Log($"group {group.Serial}: visitors in {town.Name}, package {group.Package} -> {VisitorPackage}, squad {squad.Id} of {squad.Members.Count}, purse {squad.Money}");
             _dirty = true;
             return;

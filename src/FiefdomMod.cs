@@ -34,6 +34,7 @@ public sealed class FiefdomMod : IMod
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.TraderRow, "Caravan trader");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.PatrolRow, "Leading a road patrol");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.StewardRow, "Stewarding the town");
+        context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.GateGuardRow, "Guarding the gate");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.JailorRow, "Jailor");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.SlaveCageRow, "Returning to cage");
         context.AddJobType((Meitou.Data.Gameplay.Ai.TaskType)FiefdomSystem.StandPostRow, "Working at post");
@@ -79,13 +80,14 @@ public sealed class FiefdomMod : IMod
         AddRow(context, "Fiefdom: add a patrol leader (testing)", context => AddToLineNow(context, PostKind.PatrolLeader));
         AddRow(context, "Fiefdom: add a road guard (testing)", context => AddToLineNow(context, PostKind.RoadGuard));
         AddRow(context, "Fiefdom: add a jailor (testing)", context => AddToLineNow(context, PostKind.Jailor));
+        AddRow(context, "Fiefdom: add a gate guard (testing)", context => AddToLineNow(context, PostKind.GateGuard));
         AddRow(context, "Fiefdom: add a guard to the first guardhouse, by name (testing)", context =>
         {
             string name = context.Field.Trim();
             foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
             {
                 if (town.Lines.FirstOrDefault(l => l.Kind == PostKind.Guard) is not { } line) continue;
-                var guards = new HashSet<CharacterId>(town.Lines.Where(l => l.Kind == PostKind.Guard).SelectMany(l => l.Holders).Select(h => h.Id));
+                var guards = new HashSet<CharacterId>(town.Lines.Where(l => l.Kind is PostKind.Guard or PostKind.GateGuard).SelectMany(l => l.Holders).Select(h => h.Id));
                 var who = town.People.FirstOrDefault(p => !guards.Contains(p.Id) && p.Name.Contains(name, StringComparison.OrdinalIgnoreCase));
                 if (who is null) return "No such townsperson.";
                 context.Enqueue(new AddWorker(town.Number, line.Key, who.Id) { Tick = context.Tick });
@@ -168,7 +170,7 @@ public sealed class FiefdomMod : IMod
     {
         foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
             foreach (var line in town.Lines)
-                if (line.Kind == PostKind.Guard && line.Holders.Count > 0)
+                if (line.Kind is PostKind.Guard or PostKind.GateGuard && line.Holders.Count > 0)
                 {
                     var guard = line.Holders[0];
                     context.Enqueue(new ReleaseGuard(guard.Id) { Tick = context.Tick });
@@ -440,7 +442,7 @@ public sealed class FiefdomMod : IMod
                 }
                 // Nobody idle: take a resident who is not already a trader, a caravan guard or a guard.
                 var taken = new HashSet<CharacterId>(town.Lines
-                    .Where(l => l.Kind is PostKind.Trader or PostKind.CaravanGuard or PostKind.Guard or PostKind.PatrolLeader or PostKind.RoadGuard)
+                    .Where(l => l.Kind is PostKind.Trader or PostKind.CaravanGuard or PostKind.Guard or PostKind.GateGuard or PostKind.PatrolLeader or PostKind.RoadGuard)
                     .SelectMany(l => l.Holders).Select(h => h.Id));
                 taken.Add(town.StewardId);
                 if (town.People.FirstOrDefault(p => !taken.Contains(p.Id)) is { } person)

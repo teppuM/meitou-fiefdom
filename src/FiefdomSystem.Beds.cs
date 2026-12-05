@@ -1,0 +1,467 @@
+using Meitou.Data.Gameplay.Ai;
+using Meitou.Data.World;
+using Meitou.Simulation;
+using Meitou.Simulation.Ai;
+using Meitou.Simulation.Construction;
+using Meitou.Simulation.Factions;
+using Meitou.Simulation.Locks;
+using Meitou.Simulation.Movement;
+using Meitou.Simulation.Player;
+using Meitou.Simulation.Population;
+
+namespace Fiefdom;
+
+/// <summary>
+/// Forbids or allows a bed for Fiefdom town use (excluded from usable bed counts and blocked for residents, guards, visitors, and healing).
+/// Any specific bed assignment hibernates while forbidden and returns when allowed again.
+/// </summary>
+public sealed record SetBedForbidden(string Site, bool Forbidden) : SimCommand;
+
+/// <summary>
+/// Toggles a non-robot, non-animal town resident in a regular bed's specific assignment list.
+/// </summary>
+public sealed record ToggleBedOwner(string Site, ulong ResidentId) : SimCommand;
+
+/// <summary>
+/// Clears all specific resident assignments on a regular bed so any eligible town resident may use it.
+/// </summary>
+public sealed record ClearBedOwners(string Site) : SimCommand;
+
+/// <summary>
+/// One bed in a Fiefdom town, for its building panel buttons and the Residents -&gt; Homes bed list.
+/// </summary>
+public sealed record BedView(
+    string Site,
+    int Town,
+    string Name,
+    string BuildingId,
+    string BuildingName,
+    bool IsRepairBed,
+    bool Forbidden,
+    IReadOnlyList<(ulong Id, string Name)> Owners);
+
+public sealed partial class FiefdomSystem : IBedFilter
+{
+    #region Bed state
+
+    sealed record BedFilterSnapshot(
+        HashSet<string> Forbidden,
+        Dictionary<string, HashSet<ulong>> Owners,
+        HashSet<ulong> Residents)
+    {
+        public static readonly BedFilterSnapshot Empty = new(
+            new HashSet<string>(StringComparer.Ordinal),
+            new Dictionary<string, HashSet<ulong>>(StringComparer.Ordinal),
+            []);
+    }
+
+    volatile BedFilterSnapshot _bedFilter = BedFilterSnapshot.Empty;
+
+    /// <summary>
+    /// Rebuilds the lock-free bed filter snapshot read concurrently by <see cref="Allows"/> on AI worker threads.
+    /// </summary>
+    void RebuildBedFilter()
+    {
+        if (_forbiddenBeds.Count == 0 && _bedOwners.Count == 0)
+        {
+            _bedFilter = BedFilterSnapshot.Empty;
+            return;
+        }
+        var forbidden = new HashSet<string>(_forbiddenBeds, StringComparer.Ordinal);
+        var owners = new Dictionary<string, HashSet<ulong>>(_bedOwners.Count, StringComparer.Ordinal);
+        foreach (var (bedSiteId, list) in _bedOwners)
+            if (list.Count > 0) owners[bedSiteId] = new HashSet<ulong>(list);
+        var residents = new HashSet<ulong>(_residents.Keys);
+        _bedFilter = new BedFilterSnapshot(forbidden, owners, residents);
+    }
+
+    /// <summary>
+    /// Parallel-safe bed filter (<see cref="IBedFilter"/>): refuses forbidden beds and beds assigned to other residents during the game's bed
+    /// search so townsfolk, guards, and visitors never claim them in the first place, while leaving player-controlled squad members free.
+    /// </summary>
+    public bool Allows(World world, in BedAsk ask)
+    {
+        var snap = _bedFilter;
+        if (snap.Forbidden.Count == 0 && snap.Owners.Count == 0) return ask.Allowed;
+        if (!ask.Allowed) return false;
+
+        bool forbidden = snap.Forbidden.Contains(ask.Building);
+        bool hasOwners = snap.Owners.TryGetValue(ask.Building, out var owners);
+        if (!forbidden && !hasOwners) return true;
+
+        var table = world.Characters;
+        if (!table.IsAlive(ask.Sleeper) || table.Cold(ask.Sleeper.Slot) is not { } cold) return true;
+        ulong lid = cold.LastingId.IsNone ? 0 : cold.LastingId.Value;
+
+        // Player-controlled squad members (not Fiefdom residents) remain free to use forbidden or assigned beds.
+        if (cold.IsPlayer && (lid == 0 || !snap.Residents.Contains(lid))) return true;
+
+        if (forbidden) return false;
+        return lid != 0 && owners!.Contains(lid);
+    }
+
+    /// <summary>
+    /// Bed building site IDs forbidden from Fiefdom use (residents, guards, visitors, and bed-healing).
+    /// </summary>
+    readonly SortedSet<string> _forbiddenBeds = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Regular bed building site IDs mapped to their assigned non-robot, non-animal resident lasting IDs (sorted).
+    /// </summary>
+    readonly SortedDictionary<string, List<ulong>> _bedOwners = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Scratch list for pruning bed state without tick-path allocations.
+    /// </summary>
+    readonly List<string> _bedPruneScratch = [];
+
+    #endregion
+
+    #region Bed rules
+
+    /// <summary>
+    /// Whether the bed at <paramref name="bedSiteId"/> is forbidden for Fiefdom use.
+    /// </summary>
+    bool IsBedForbidden(string bedSiteId) => _forbiddenBeds.Contains(bedSiteId);
+
+    /// <summary>
+    /// Whether the bed at <paramref name="bedSiteId"/> has one or more specific resident assignments.
+    /// </summary>
+    bool HasBedOwners(string bedSiteId) => _bedOwners.TryGetValue(bedSiteId, out var owners) && owners.Count > 0;
+
+    /// <summary>
+    /// Whether <paramref name="residentId"/> is allowed to use the bed at <paramref name="bedSiteId"/>.
+    /// </summary>
+    bool IsBedAllowedFor(string bedSiteId, ulong residentId)
+    {
+        if (_forbiddenBeds.Contains(bedSiteId)) return false;
+        if (_bedOwners.TryGetValue(bedSiteId, out var owners) && owners.Count > 0)
+            return residentId != 0 && owners.Contains(residentId);
+        return true;
+    }
+
+    /// <summary>
+    /// Whether an active (non-forbidden) bed at <paramref name="bedSiteId"/> is specifically assigned to <paramref name="residentId"/>.
+    /// </summary>
+    bool IsBedAssignedTo(string bedSiteId, ulong residentId)
+        => residentId != 0
+           && !_forbiddenBeds.Contains(bedSiteId)
+           && _bedOwners.TryGetValue(bedSiteId, out var owners)
+           && owners.Contains(residentId);
+
+    /// <summary>
+    /// Whether a visiting traveller may rent the bed at <paramref name="bedSiteId"/> (neither forbidden nor assigned to residents).
+    /// </summary>
+    bool IsBedAllowedForVisitor(string bedSiteId)
+        => !_forbiddenBeds.Contains(bedSiteId) && !HasBedOwners(bedSiteId);
+
+    /// <summary>
+    /// Finds a free, non-forbidden, non-repair bed specifically assigned to <paramref name="residentId"/> (deterministic by bed ID).
+    /// </summary>
+    Fixture? FindFreeAssignedBed(World world, ulong residentId, HashSet<string>? claimedBeds = null)
+    {
+        if (residentId == 0 || _bedOwners.Count == 0) return null;
+        Fixture? best = null;
+        foreach (var (bedSiteId, owners) in _bedOwners)
+        {
+            if (_forbiddenBeds.Contains(bedSiteId) || !owners.Contains(residentId)) continue;
+            if (world.Buildings.Find(bedSiteId) is not { Complete: true, Destroyed: false, Ruined: false }) continue;
+            if (world.Fixtures.Find(bedSiteId + "@bed0") is not { Kind: FixtureKind.Bed, Occupant.IsNone: true } bed) continue;
+            if (bed.Bed.Function == TownBuildings.SkeletonBedFunction) continue;
+            if (_bedHealing.ContainsValue(bed.Id)) continue;
+            if (claimedBeds is not null && claimedBeds.Contains(bed.Id)) continue;
+            if (best is null || string.CompareOrdinal(bed.Id, best.Id) < 0) best = bed;
+        }
+        return best;
+    }
+
+    /// <summary>
+    /// Finds a free, allowed regular bed in <paramref name="buildingId"/> for <paramref name="residentId"/> (preferring an assigned bed first).
+    /// </summary>
+    Fixture? FindAllowedHomeBed(World world, string buildingId, ulong residentId)
+    {
+        if (FindFreeAssignedBed(world, residentId) is { } assigned) return assigned;
+        if (string.IsNullOrEmpty(buildingId)) return null;
+        Fixture? best = null;
+        foreach (var site in world.Buildings.All)
+        {
+            if (site.Parent != buildingId || !site.Complete || site.Destroyed || site.Ruined) continue;
+            if (!IsBedAllowedFor(site.Id, residentId)) continue;
+            if (world.Fixtures.Find(site.Id + "@bed0") is not { Kind: FixtureKind.Bed, Occupant.IsNone: true } bed) continue;
+            if (bed.Bed.Function == TownBuildings.SkeletonBedFunction) continue;
+            if (_bedHealing.ContainsValue(bed.Id)) continue;
+            if (best is null || string.CompareOrdinal(bed.Id, best.Id) < 0) best = bed;
+        }
+        return best;
+    }
+
+    #endregion
+
+    #region Bed commands
+
+    bool ApplyBedCommand(World world, SimCommand command)
+    {
+        switch (command)
+        {
+            case SetBedForbidden f:
+                ApplySetBedForbidden(world, f);
+                return true;
+            case ToggleBedOwner t:
+                ApplyToggleBedOwner(world, t);
+                return true;
+            case ClearBedOwners c:
+                ApplyClearBedOwners(world, c);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    void ApplySetBedForbidden(World world, SetBedForbidden cmd)
+    {
+        if (world.Buildings.Find(cmd.Site) is not { Complete: true, Destroyed: false } site) return;
+        if (world.Fixtures.Find(cmd.Site + "@bed0") is not { Kind: FixtureKind.Bed } bed) return;
+
+        bool changed = cmd.Forbidden ? _forbiddenBeds.Add(cmd.Site) : _forbiddenBeds.Remove(cmd.Site);
+        if (!changed) return;
+
+        _dirty = true;
+        Log($"bed {site.Name} ({cmd.Site}): {(cmd.Forbidden ? "forbidden" : "allowed")} for Fiefdom use");
+
+        if (cmd.Forbidden && !bed.Occupant.IsNone)
+            EvictTownSleeperFromBed(world, bed);
+    }
+
+    void ApplyToggleBedOwner(World world, ToggleBedOwner cmd)
+    {
+        if (world.Buildings.Find(cmd.Site) is not { Complete: true, Destroyed: false } site) return;
+        if (world.Fixtures.Find(cmd.Site + "@bed0") is not { Kind: FixtureKind.Bed } bed) return;
+        if (bed.Bed.Function == TownBuildings.SkeletonBedFunction) return;
+        if (!_residents.TryGetValue(cmd.ResidentId, out var res)) return;
+
+        var c = world.LastingIds.Find(new LastingId(cmd.ResidentId));
+        if (c.IsNone || !world.Characters.TryResolveNext(c, out int slot) || !world.Characters.Next[slot].Alive) return;
+        if (world.Characters.Cold(slot) is not { } cold || IsRobot(cold) || SquadRegistry.IsAnimal(cold)) return;
+
+        if (!_bedOwners.TryGetValue(cmd.Site, out var owners))
+            _bedOwners[cmd.Site] = owners = [];
+
+        bool added;
+        if (owners.Contains(cmd.ResidentId))
+        {
+            owners.Remove(cmd.ResidentId);
+            if (owners.Count == 0) _bedOwners.Remove(cmd.Site);
+            added = false;
+        }
+        else
+        {
+            owners.Add(cmd.ResidentId);
+            owners.Sort();
+            added = true;
+        }
+
+        _dirty = true;
+        Log($"bed {site.Name} ({cmd.Site}): {(added ? "assigned" : "unassigned")} {res.Name}");
+    }
+
+    void ApplyClearBedOwners(World world, ClearBedOwners cmd)
+    {
+        if (!_bedOwners.Remove(cmd.Site)) return;
+        _dirty = true;
+        Log($"bed {cmd.Site}: cleared all bed assignments");
+    }
+
+    /// <summary>
+    /// Wakes a Fiefdom resident or visitor lying in <paramref name="bed"/> when it is forbidden or restricted.
+    /// Player-controlled squad members with manual orders are left alone.
+    /// </summary>
+    void EvictTownSleeperFromBed(World world, Fixture bed)
+    {
+        var occ = bed.Occupant;
+        if (occ.IsNone || !world.Characters.TryResolveNext(occ, out int slot) || !world.Characters.Next[slot].Alive) return;
+        if (world.Characters.Cold(slot) is not { } cold) return;
+        if (PlayerOrders.Holds(world, slot)) return;
+
+        ulong lid = cold.LastingId.IsNone ? 0 : cold.LastingId.Value;
+        bool isResident = lid != 0 && _residents.ContainsKey(lid);
+        bool isVisitor = !isResident && !cold.IsPlayer;
+        if (!isResident && !isVisitor) return;
+
+        if (lid != 0 && _bedHealing.TryGetValue(lid, out var healBed) && healBed == bed.Id)
+            _bedHealing.Remove(lid);
+
+        cold.OrderQueue.Clear();
+        if (cold.InSomething == HeldState.Bed) world.Fixtures.GetOutOfBed(world, occ);
+        if (world.Characters.Next[slot].Task == (byte)CharacterTask.Sleep)
+            TaskStart.End(world, slot, TaskEnd.Stopped);
+    }
+
+    #endregion
+
+    #region Bed enforcement step
+
+    /// <summary>
+    /// Enforces forbidden beds and specific bed assignments against vanilla home-sleep claims and redirects residents to their assigned or
+    /// allowed beds. Zero cost when no beds are forbidden or assigned.
+    /// </summary>
+    void StepBeds(World world)
+    {
+        if (_forbiddenBeds.Count == 0 && _bedOwners.Count == 0) return;
+
+        if (world.Tick % 300 == 0) PruneBedOwners(world);
+
+        var table = world.Characters;
+        foreach (var (id, r) in _residents)
+        {
+            var c = world.LastingIds.Find(new LastingId(id));
+            if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) continue;
+            if (table.Cold(slot) is not { Medical.Incapacitated: false, IsImprisoned: false, CarriedBy.IsNone: true } cold) continue;
+            if (PlayerOrders.Holds(world, slot)) continue;
+
+            string? targetFixtureId = null;
+            if (cold.InSomething == HeldState.Bed && cold.InWhat is { Length: > 0 } inWhat)
+                targetFixtureId = inWhat;
+            else if (cold.Running is { Site: { Length: > 0 } runSite }
+                     && (cold.Running.Row == TaskType.UseBed || table.Next[slot].Task == (byte)CharacterTask.Sleep))
+                targetFixtureId = runSite;
+
+            if (targetFixtureId is null) continue;
+            if (world.Fixtures.Find(targetFixtureId) is not { Kind: FixtureKind.Bed } bed) continue;
+
+            string bedSiteId = bed.Building;
+            bool robot = IsRobot(cold);
+
+            // Case 1: Bed is forbidden or assigned to someone else.
+            if (!IsBedAllowedFor(bedSiteId, id))
+            {
+                bool wasHealing = _bedHealing.TryGetValue(id, out var healId) && healId == bed.Id;
+                if (wasHealing) _bedHealing.Remove(id);
+
+                cold.OrderQueue.Clear();
+                if (cold.InSomething == HeldState.Bed) world.Fixtures.GetOutOfBed(world, c);
+                if (table.Next[slot].Task == (byte)CharacterTask.Sleep || cold.Running?.Site == bed.Id)
+                    TaskStart.End(world, slot, TaskEnd.Stopped);
+
+                if (!robot)
+                {
+                    if (FindAllowedHomeBed(world, r.Home, id) is { } alt)
+                        world.GiveOrder(c, TaskType.UseBed, site: alt.Id);
+                }
+                continue;
+            }
+
+            // Case 2: Resident has an active assigned bed that is free, but vanilla sleep put them in an unassigned bed.
+            if (!robot && !IsBedAssignedTo(bedSiteId, id) && FindFreeAssignedBed(world, id) is { } ownBed)
+            {
+                bool wasHealing = _bedHealing.TryGetValue(id, out var healId) && healId == bed.Id;
+                cold.OrderQueue.Clear();
+                if (cold.InSomething == HeldState.Bed) world.Fixtures.GetOutOfBed(world, c);
+                if (table.Next[slot].Task == (byte)CharacterTask.Sleep || cold.Running?.Site == bed.Id)
+                    TaskStart.End(world, slot, TaskEnd.Stopped);
+
+                var res = world.GiveOrder(c, TaskType.UseBed, site: ownBed.Id);
+                if (wasHealing)
+                {
+                    if (res.Verdict == OrderVerdict.Run) _bedHealing[id] = ownBed.Id;
+                    else _bedHealing.Remove(id);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Removes dismantled beds from bed tables and departed or dead residents from specific bed assignments.
+    /// </summary>
+    void PruneBeds(World world)
+    {
+        _bedPruneScratch.Clear();
+        foreach (string id in _forbiddenBeds)
+            if (world.Buildings.Find(id) is null) _bedPruneScratch.Add(id);
+        foreach (string id in _bedPruneScratch) _forbiddenBeds.Remove(id);
+
+        _bedPruneScratch.Clear();
+        foreach (string id in _bedOwners.Keys)
+            if (world.Buildings.Find(id) is null) _bedPruneScratch.Add(id);
+        foreach (string id in _bedPruneScratch) _bedOwners.Remove(id);
+
+        PruneBedOwners(world);
+    }
+
+    void PruneBedOwners(World world)
+    {
+        _bedPruneScratch.Clear();
+        foreach (var (bedSiteId, owners) in _bedOwners)
+        {
+            for (int i = owners.Count - 1; i >= 0; i--)
+            {
+                ulong rid = owners[i];
+                if (!_residents.ContainsKey(rid))
+                {
+                    owners.RemoveAt(i);
+                    _dirty = true;
+                }
+            }
+            if (owners.Count == 0) _bedPruneScratch.Add(bedSiteId);
+        }
+        foreach (string id in _bedPruneScratch)
+        {
+            _bedOwners.Remove(id);
+            _dirty = true;
+        }
+    }
+
+    #endregion
+
+    #region Bed persistence & hash
+
+    void ClearBedState()
+    {
+        _forbiddenBeds.Clear();
+        _bedOwners.Clear();
+    }
+
+    void WriteBeds(BinaryWriter w)
+    {
+        w.Write(_forbiddenBeds.Count);
+        foreach (string id in _forbiddenBeds) w.Write(id);
+
+        w.Write(_bedOwners.Count);
+        foreach (var (bedSiteId, owners) in _bedOwners)
+        {
+            w.Write(bedSiteId);
+            w.Write(owners.Count);
+            foreach (ulong rid in owners) w.Write(rid);
+        }
+    }
+
+    void ReadBeds(BinaryReader r)
+    {
+        for (int n = r.ReadInt32(); n > 0; n--) _forbiddenBeds.Add(r.ReadString());
+        for (int n = r.ReadInt32(); n > 0; n--)
+        {
+            string bedSiteId = r.ReadString();
+            int count = r.ReadInt32();
+            var list = new List<ulong>(count);
+            for (int i = 0; i < count; i++) list.Add(r.ReadUInt64());
+            if (list.Count > 0)
+            {
+                list.Sort();
+                _bedOwners[bedSiteId] = list;
+            }
+        }
+    }
+
+    void HashBeds(ref StateHasher hasher)
+    {
+        foreach (string id in _forbiddenBeds)
+            hasher.Add(Rng.StableHash(id) + 1100);
+        foreach (var (bedSiteId, owners) in _bedOwners)
+        {
+            hasher.Add(Rng.StableHash(bedSiteId) + 1110);
+            hasher.Add(owners.Count);
+            foreach (ulong rid in owners) hasher.Add(rid);
+        }
+    }
+
+    #endregion
+}

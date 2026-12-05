@@ -91,15 +91,31 @@ public sealed partial class FiefdomSystem
     /// Steps cosmetic-post workers once a second: walks them to their marked furniture piece (or seats them on it if it is a chair/stool/bench)
     /// and keeps them at the post while on shift.
     /// </summary>
+    readonly List<(ulong Id, string Site)> _cosmeticStepScratch = [];
+
     void StepCosmeticPosts(World world)
     {
         if (world.Tick % 30 != 0) return;
 
-        var table = world.Characters;
-        foreach (var (id, holder) in _holders)
+        _cosmeticStepScratch.Clear();
+        foreach (var (hid, holder) in _holders)
+            if (holder.Offer == 0 && holder.CustomKind is null && _cosmeticPosts.Contains(holder.Site))
+                _cosmeticStepScratch.Add((hid, holder.Site));
+        foreach (var (cid, _) in _customJobHolders)
         {
-            if (holder.Offer != 0 || holder.CustomKind is not null || !_cosmeticPosts.Contains(holder.Site)) continue;
+            if (CustomJobOf(cid) is not { } def) continue;
+            foreach (var d in def.Duties)
+                if (d.Kind == CustomDutyKind.StandPost && !string.IsNullOrEmpty(d.Site))
+                {
+                    _cosmeticStepScratch.Add((cid, d.Site));
+                    break;
+                }
+        }
+        if (_cosmeticStepScratch.Count == 0) return;
 
+        var table = world.Characters;
+        foreach (var (id, postSiteId) in _cosmeticStepScratch)
+        {
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || table.Cold(slot) is not { } cold)
             {
@@ -113,7 +129,7 @@ public sealed partial class FiefdomSystem
                 continue;
             }
 
-            if (world.Buildings.Find(holder.Site) is not { Complete: true } site)
+            if (world.Buildings.Find(postSiteId) is not { Complete: true } site)
             {
                 TaskStart.End(world, slot, TaskEnd.Stopped);
                 _cosmeticWalking.Remove(id);

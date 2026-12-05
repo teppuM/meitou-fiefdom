@@ -148,16 +148,33 @@ public sealed partial class FiefdomSystem
         if (_sentences.Count > 0) ForgetSentences(world);
         _caged.Clear();
         bool read = false;
+        var activeStewards = new HashSet<ulong>();
         foreach (var (key, state) in _towns)
         {
-            if (state.Steward == 0) continue;
             ulong id = state.Steward;
-            if (!_residents.TryGetValue(id, out var r) || r.Town != key || RoleOf(id) != TownRole.Steward)
+            Shift stewardShift = Shift.Day;
+            if (id != 0)
             {
-                if (world.LastingIds.Find(new LastingId(id)).IsNone) continue;
-                UnsetSteward(world, id, "is no longer steward: a steward must be one of the town's people with no other job. Appoint another");
-                Log($"{key}: steward {id} unset (not a townsperson of the town, or holds another job)");
-                continue;
+                if (!_residents.TryGetValue(id, out var r) || r.Town != key || RoleOf(id) != TownRole.Steward)
+                {
+                    if (world.LastingIds.Find(new LastingId(id)).IsNone) continue;
+                    UnsetSteward(world, id, "is no longer steward: a steward must be one of the town's people with no other job. Appoint another");
+                    Log($"{key}: steward {id} unset (not a townsperson of the town, or holds another job)");
+                    continue;
+                }
+            }
+            else
+            {
+                // Single-actor Steward arbitration: pick the first on-shift conscious custom-job steward in this town.
+                foreach (var (cid, _) in _customJobHolders)
+                {
+                    if (!_residents.TryGetValue(cid, out var cr) || cr.Town != key) continue;
+                    if (!CustomDutyActive(world, cid, CustomDutyKind.StewardDuties)) continue;
+                    id = cid;
+                    if (CustomJobOf(cid) is { } cdef) stewardShift = CustomJobShiftOf(cdef, cid);
+                    break;
+                }
+                if (id == 0) continue;
             }
             if (FindTown(world, key) is not { } town) continue;
             if (!read)
@@ -165,7 +182,21 @@ public sealed partial class FiefdomSystem
                 ReadCaged(world);
                 read = true;
             }
-            DriveSteward(world, town, state, id);
+            activeStewards.Add(id);
+            DriveSteward(world, town, state, id, stewardShift);
+        }
+        // Clean up any custom-job steward who dropped out of active steward duty so StewardRow never sticks.
+        if (_stewardDuty.Count > 0)
+        {
+            var table = world.Characters;
+            foreach (ulong sid in _stewardDuty.Keys.ToList())
+            {
+                if (activeStewards.Contains(sid)) continue;
+                _stewardDuty.Remove(sid);
+                var c = world.LastingIds.Find(new LastingId(sid));
+                if (!c.IsNone && table.TryResolveNext(c, out int slot) && table.Cold(slot) is { } cold)
+                    DropStewardJob(world, slot, cold);
+            }
         }
     }
 
@@ -242,7 +273,7 @@ public sealed partial class FiefdomSystem
     /// Walks the steward to their duty and carries it out on arrival; drops the job while they have none, are off shift, hungry, unpaid, down
     /// or out of town.
     /// </summary>
-    void DriveSteward(World world, PlayerTown town, TownState state, ulong id)
+    void DriveSteward(World world, PlayerTown town, TownState state, ulong id, Shift shift = Shift.Day)
     {
         var table = world.Characters;
         var c = world.LastingIds.Find(new LastingId(id));
@@ -251,7 +282,7 @@ public sealed partial class FiefdomSystem
         var pay = PayOf(id);
         bool hungry = TooHungry(cold, pay, cold.Name);
         bool threat = Threatened(world, state.Key);
-        bool able = !hungry && pay.Unpaid == 0 && OnShift(Shift.Day, world.GameHours) && InTown(pos, town)
+        bool able = !hungry && !StoppedUnpaid(id, pay.Unpaid) && OnShiftFor(world, id, shift, world.GameHours, !hungry) && InTown(pos, town)
             && cold is { Medical.Incapacitated: false, IsImprisoned: false, SlaveState: 0, InCombat: false } && cold.CarriedBy.IsNone;
         var duty = able ? PickStewardDuty(world, town, state, id, pos) : null;
         if (duty is null)
@@ -422,11 +453,10 @@ public sealed partial class FiefdomSystem
         ulong lid = world.LastingIds.GetOrGive(cid).Value;
         if (_sentences.ContainsKey(lid)) return;
 
-        int personality = PersonalityOf(world, slot, cold);
         bool enemy = CageableHostile(cid, pc, state, world.Player.Faction);
         var theirs = world.Squads.Find(pc.SquadId);
         long purse = theirs?.Money ?? 0;
-        var ruling = Steward.Sentence(personality, enemy, state.EnslavePrisoners, purse, Rng.Hash(world.Seed, lid, RollPurpose, 0x5E47));
+        var ruling = Steward.Sentence(cold.Personality, enemy, state.EnslavePrisoners, purse, Rng.Hash(world.Seed, lid, RollPurpose, 0x5E47));
         world.Bark(table.IdOf(slot), ruling.Says);
         if (ruling.Bribe > 0 && theirs is not null && world.Squads.Find(cold.SquadId) is { OwnPurse: true } own)
         {
@@ -445,7 +475,7 @@ public sealed partial class FiefdomSystem
                     ? $"steward {cold.Name} sentenced {pc.Name} to slavery" : $"steward {cold.Name} keeps {pc.Name} caged");
                 break;
         }
-        Log($"{town.Name}: steward {cold.Name} ({Steward.NameOf(personality)}) sentenced {pc.Name} (enemy {enemy}, purse {purse}): {ruling.Sentence}"
+        Log($"{town.Name}: steward {cold.Name} sentenced {pc.Name} (enemy {enemy}, purse {purse}): {ruling.Sentence}"
             + (ruling.Bribe > 0 ? $", bribe {ruling.Bribe}" : ""));
         _stewardDuty.Remove(cold.LastingId.Value);
         _dirty = true;
@@ -456,11 +486,31 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void GiveIdlePost(World world, PlayerTown town, TownState state, int slot, ulong idle)
     {
-        if (!_residents.ContainsKey(idle) || HasRole(idle) || OpenLine(world, town, state.Key, idle) is not { } line) return;
-        if (!AddToLine(world, town, state.Key, line, idle)) return;
+        if (!_residents.ContainsKey(idle) || HasRole(idle)) return;
+        string? assignedLabel = null;
+        if (OpenLine(world, town, state.Key, idle) is { } line)
+        {
+            if (!AddToLine(world, town, state.Key, line, idle)) return;
+            assignedLabel = line;
+        }
+        else
+        {
+            // Opt-in custom jobs (StewardFills == true) with at least one duty and open capacity.
+            foreach (var def in _customJobs.Values)
+            {
+                if (def.Town != state.Key || !def.StewardFills || def.Duties.Count == 0) continue;
+                if (def.Capacity > 0 && CustomJobHolderCount(def.Id) >= def.Capacity) continue;
+                if (AssignToCustomJob(world, town, def, idle))
+                {
+                    assignedLabel = def.Name;
+                    break;
+                }
+            }
+            if (assignedLabel is null) return;
+        }
         var c = world.LastingIds.Find(new LastingId(idle));
         if (!c.IsNone) world.Bark(world.Characters.IdOf(slot), "There's work for you. Get to it.");
-        Log($"{town.Name}: the steward put {_residents[idle].Name} to work on {line}");
+        Log($"{town.Name}: the steward put {_residents[idle].Name} to work on {assignedLabel}");
         if (world.Characters.Cold(slot) is { LastingId.IsNone: false } cold) _stewardDuty.Remove(cold.LastingId.Value);
     }
 
@@ -530,27 +580,20 @@ public sealed partial class FiefdomSystem
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || table.Cold(slot) is not { } cold) continue;
             if (world.Squads.Find(cold.SquadId) is not { OwnPurse: true } squad) continue;
             var pay = PayOf(id);
-            if (world.Player.Money >= wage)
+            bool wasUnpaid = pay.Unpaid > 0;
+            if (TryPayRoleWage(world, id, key, wage, pay, squad, out _, out bool shouldLeave))
             {
-                world.Player.Money -= wage;
-                squad.Money += wage;
-                if (pay.Unpaid > 0) state.Tell(world.GameHours, $"steward {r.Name} was paid and is back at work");
-                pay.Unpaid = 0;
-                var bill = _lastBill.GetValueOrDefault(key);
-                _lastBill[key] = (bill.Paid + wage, bill.Unpaid);
+                if (wasUnpaid) state.Tell(world.GameHours, $"steward {r.Name} was paid and is back at work");
                 continue;
             }
-            pay.Unpaid++;
-            var unpaid = _lastBill.GetValueOrDefault(key);
-            _lastBill[key] = (unpaid.Paid, unpaid.Unpaid + 1);
-            if (pay.Unpaid >= 3 && CanLeaveOrEvict(world, id))
+            if (shouldLeave)
             {
-                state.Tell(world.GameHours, $"steward {r.Name} left the town: unpaid three days running");
+                state.Tell(world.GameHours, $"steward {r.Name} left the town: unpaid {pay.Unpaid} day{(pay.Unpaid == 1 ? "" : "s")} running");
                 UnsetSteward(world, id, "is no longer steward");
                 _pay.Remove(id);
-                Evict(world, c);
+                Evict(world, c, FiefdomTownEventKind.ResidentLeftUnpaid);
             }
-            else state.Tell(world.GameHours, $"steward {r.Name} went unpaid and stopped working");
+            else if (StoppedUnpaid(id, pay.Unpaid)) state.Tell(world.GameHours, $"steward {r.Name} went unpaid and stopped working");
         }
     }
 

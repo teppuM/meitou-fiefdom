@@ -1,8 +1,10 @@
 using System.Globalization;
 using System.Numerics;
+using Meitou.Data.World;
 using Meitou.Simulation;
 using Meitou.Simulation.Construction;
 using Meitou.Simulation.Factions;
+using Meitou.Simulation.Locks;
 using Meitou.Simulation.Population;
 
 namespace Fiefdom;
@@ -29,7 +31,8 @@ public sealed record FiefdomView(
     IReadOnlySet<string> CosmeticEligible,
     HireTalkView? HireTalk,
     IReadOnlyDictionary<CharacterId, int> Slaves,
-    IReadOnlyDictionary<CharacterId, (int Town, bool FromPlayer)> Animals)
+    IReadOnlyDictionary<CharacterId, (int Town, bool FromPlayer)> Animals,
+    IReadOnlyDictionary<string, BedView> Beds)
 {
     /// <summary>
     /// Nothing yet: no towns.
@@ -38,7 +41,7 @@ public sealed record FiefdomView(
         new Dictionary<string, StorageMark>(), new HashSet<string>(), new Dictionary<int, TownCounts>(), new Dictionary<int, TownView>(),
         new Dictionary<CharacterId, int>(), new HashSet<CharacterId>(), [], new Dictionary<string, CounterShopView>(),
         new Dictionary<string, JobTitle>(), new HashSet<string>(), new HashSet<string>(), null, new Dictionary<CharacterId, int>(),
-        new Dictionary<CharacterId, (int, bool)>());
+        new Dictionary<CharacterId, (int, bool)>(), new Dictionary<string, BedView>());
 }
 
 /// <summary>
@@ -140,7 +143,12 @@ public sealed record TownView(
     IReadOnlyList<AnimalLine> Animals,
     IReadOnlyList<AnimalLine> FreeAnimals,
     string VisitorDrawNote,
-    IReadOnlyList<PrisonerLine> Prisoners);
+    IReadOnlyList<PrisonerLine> Prisoners,
+    IReadOnlyList<BedView> TownBeds,
+    IReadOnlyList<(ulong Id, string Name)> BedEligibleResidents,
+    IReadOnlyList<CustomJobView> CustomJobs,
+    IReadOnlyList<CustomDutyOption> CustomDutyOptions,
+    IReadOnlyList<CustomJobBaseline> CustomJobBaselines);
 
 /// <summary>
 /// One prisoner in the town's cages: who they are, whether their faction is the player's enemy, and their sentence (none: the steward decides)
@@ -230,6 +238,11 @@ public sealed record WorkLine(string Key, string Name, string Where, PostKind Ki
     /// For the Patrol leaders line: whether the town's Road patrols come home to defend it in a raid (the town's policy).
     /// </summary>
     public bool PatrolsDefend { get; init; }
+
+    /// <summary>
+    /// For a player-defined custom job line: its full settings and ordered priority duty list.
+    /// </summary>
+    public CustomJobView? CustomJob { get; init; }
 }
 
 /// <summary>
@@ -314,17 +327,22 @@ public sealed partial class FiefdomSystem
         var siteTown = new Dictionary<string, int>(StringComparer.Ordinal);
         var shops = new Dictionary<string, CounterShopView>(StringComparer.Ordinal);
         var cosmeticEligible = new HashSet<string>(StringComparer.Ordinal);
+        var beds = new Dictionary<string, BedView>(StringComparer.Ordinal);
         foreach (var site in world.Buildings.All)
         {
             if (site.Owner != world.Player.Faction) continue;
             bool isCounter = CounterRecords.Contains(site.Record);
             bool isCosmetic = CanBeCosmeticPost(world, site);
-            if (!RuleRecords.Contains(site.Record) && !StorageRecords.Contains(site.Record) && !isCounter && !isCosmetic) continue;
+            var bedFixture = site.Complete && !site.Destroyed && world.Fixtures.Find(site.Id + "@bed0") is { Kind: FixtureKind.Bed } bf ? bf : null;
+            if (!RuleRecords.Contains(site.Record) && !StorageRecords.Contains(site.Record) && !isCounter && !isCosmetic && bedFixture is null) continue;
 
             int number = TownOf(world, site);
             if (!towns.Contains(number)) continue;
             siteTown[site.Id] = number;
             if (isCosmetic) cosmeticEligible.Add(site.Id);
+
+            if (bedFixture is not null)
+                beds[site.Id] = MakeBedView(world, site, number, bedFixture);
 
             if (isCounter && site.Complete)
             {
@@ -341,7 +359,8 @@ public sealed partial class FiefdomSystem
         RebuildTitles(world);
         return new FiefdomView(towns, siteTown, new Dictionary<string, BuildingRule>(_rules), marks, inStorehouse, Count(siteTown, marks), details,
             ResidentIds(world), ReclaimableIds(world), areas, shops, SnapshotTitles(),
-            new HashSet<string>(_cosmeticPosts, StringComparer.Ordinal), cosmeticEligible, BuildHireTalkView(world), SlaveIds(world), AnimalIds(world));
+            new HashSet<string>(_cosmeticPosts, StringComparer.Ordinal), cosmeticEligible, BuildHireTalkView(world), SlaveIds(world), AnimalIds(world),
+            beds);
     }
 
     Dictionary<CharacterId, (int Town, bool FromPlayer)> AnimalIds(World world)
@@ -478,7 +497,152 @@ public sealed partial class FiefdomSystem
             state.Uniform.Count == 0 ? "" : UniformNames(state), ComputeBudget(world, state), state.EnslavePrisoners,
             state.TraderDestination, state.TraderGoods, tradeTowns, SlaveLines(world, state),
             UniformNames(state.JobUniforms.GetValueOrDefault(SlaveUniformKey)),
-            state.AnimalCap, animalLines, freeAnimals, VisitorDrawSummary(world, town), PrisonerLines(world, town, state));
+            state.AnimalCap, animalLines, freeAnimals, VisitorDrawSummary(world, town), PrisonerLines(world, town, state),
+            TownBedViews(world, town), BedEligibleResidentList(world, state),
+            TownCustomJobViews(world, state), TownCustomDutyOptionList(world, town), TownCustomJobBaselineList(world, town, state));
+    }
+
+    CustomJobView MakeCustomJobView(World world, CustomJobDef def)
+    {
+        var duties = new List<CustomDutyView>(def.Duties.Count);
+        foreach (var d in def.Duties)
+            duties.Add(new CustomDutyView(d.Kind, d.Site, d.Offer, DutyLabel(world, d)));
+        return new CustomJobView(def.Id, def.Name, def.Capacity, def.GuardClass, def.EffectiveGuardClass,
+            def.StewardFills, CustomJobDailyWage(def), duties);
+    }
+
+    List<CustomJobView> TownCustomJobViews(World world, TownState state)
+    {
+        var list = new List<CustomJobView>();
+        foreach (var def in _customJobs.Values)
+            if (def.Town == state.Key) list.Add(MakeCustomJobView(world, def));
+        return list;
+    }
+
+    List<CustomDutyOption> TownCustomDutyOptionList(World world, PlayerTown town)
+    {
+        var list = new List<CustomDutyOption>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var p in PostsOf(world, town.Number))
+        {
+            CustomDutyKind? kind = p.Kind switch
+            {
+                PostKind.Machine => CustomDutyKind.OperateMachine,
+                PostKind.Turret => CustomDutyKind.ManTurret,
+                PostKind.Cosmetic => CustomDutyKind.StandPost,
+                PostKind.Offer => CustomDutyKind.ModOffer,
+                _ => null,
+            };
+            if (kind is not { } k) continue;
+            string dedup = $"{(int)k}|{p.Site.Id}|{p.Offer}";
+            if (!seen.Add(dedup)) continue;
+            var d = new CustomDuty(k, p.Site.Id, p.Offer);
+            list.Add(new CustomDutyOption(k, p.Site.Id, p.Offer, DutyLabel(world, d)));
+        }
+        foreach (var gate in world.Buildings.All)
+        {
+            if (gate.Owner != world.Player.Faction || !gate.Complete || gate.Destroyed || !GateRecords.Contains(gate.Record) || TownOf(world, gate) != town.Number) continue;
+            var d = new CustomDuty(CustomDutyKind.GuardGate, gate.Id);
+            list.Add(new CustomDutyOption(d.Kind, d.Site, 0, DutyLabel(world, d)));
+        }
+        foreach (var (box, _) in TownStock(world, town.Number))
+        {
+            string dedup = $"{(int)CustomDutyKind.HaulStorage}|{box.Id}|0";
+            if (!seen.Add(dedup)) continue;
+            var d = new CustomDuty(CustomDutyKind.HaulStorage, box.Id);
+            list.Add(new CustomDutyOption(d.Kind, d.Site, 0, DutyLabel(world, d)));
+        }
+        list.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Label, b.Label));
+        return list;
+    }
+
+    List<CustomJobBaseline> TownCustomJobBaselineList(World world, PlayerTown town, TownState state)
+    {
+        var list = new List<CustomJobBaseline>
+        {
+            new("", "Blank (no duties)"),
+            new("warden", "Prison Warden (Captain + Jailor + Patrol)"),
+            new("porter", "Copy: Town Porter"),
+            new("jailor", "Copy: Town Jailor"),
+            new("patrol", "Copy: Patrol Guard"),
+            new("captain", "Copy: Guard Captain"),
+            new("medic", "Copy: Field Medic (Aid + Robotics + Rescue)"),
+            new("engineer", "Copy: Town Engineer"),
+            new("handler", "Copy: Beast Handler"),
+            new("steward", "Copy: Town Steward"),
+        };
+        foreach (var gate in world.Buildings.All)
+            if (gate.Owner == world.Player.Faction && gate.Complete && !gate.Destroyed && GateRecords.Contains(gate.Record) && TownOf(world, gate) == town.Number)
+                list.Add(new CustomJobBaseline("gate:" + gate.Id, $"Copy: Gate guard ({EngineHooks.SiteDisplayName(gate)})"));
+        foreach (var p in PostsOf(world, town.Number))
+        {
+            if (p.Kind is not (PostKind.Machine or PostKind.Turret or PostKind.Cosmetic or PostKind.Offer)) continue;
+            list.Add(new CustomJobBaseline("post:" + p.Site.Id, $"Copy: {NameOf(p)}"));
+        }
+        foreach (var def in _customJobs.Values)
+        {
+            string townLabel = def.Town == state.Key ? "" : " (other town)";
+            list.Add(new CustomJobBaseline("copy:" + def.Id, $"Copy custom: {def.Name}{townLabel}"));
+        }
+        return list;
+    }
+
+    BedView MakeBedView(World world, BuildSite site, int townNumber, Fixture bedFixture)
+    {
+        bool isRepair = bedFixture.Bed.Function == TownBuildings.SkeletonBedFunction;
+        string buildingId = site.Parent ?? "";
+        string buildingName = !string.IsNullOrEmpty(buildingId) && world.Buildings.Find(buildingId) is { } parentSite
+            ? EngineHooks.SiteDisplayName(parentSite)
+            : "Outdoors";
+        var owners = new List<(ulong Id, string Name)>();
+        if (_bedOwners.TryGetValue(site.Id, out var list))
+        {
+            foreach (ulong rid in list)
+                if (_residents.TryGetValue(rid, out var r))
+                    owners.Add((rid, r.Name));
+        }
+        return new BedView(site.Id, townNumber, EngineHooks.SiteDisplayName(site), buildingId, buildingName, isRepair,
+            _forbiddenBeds.Contains(site.Id), owners);
+    }
+
+    List<BedView> TownBedViews(World world, PlayerTown town)
+    {
+        var list = new List<BedView>();
+        foreach (var site in world.Buildings.All)
+        {
+            if (site.Owner != world.Player.Faction || !site.Complete || site.Destroyed) continue;
+            if (TownOf(world, site) != town.Number) continue;
+            if (world.Fixtures.Find(site.Id + "@bed0") is not { Kind: FixtureKind.Bed } bed) continue;
+            list.Add(MakeBedView(world, site, town.Number, bed));
+        }
+        list.Sort(static (a, b) =>
+        {
+            int c = StringComparer.OrdinalIgnoreCase.Compare(a.BuildingName, b.BuildingName);
+            if (c != 0) return c;
+            c = StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
+            return c != 0 ? c : StringComparer.Ordinal.Compare(a.Site, b.Site);
+        });
+        return list;
+    }
+
+    List<(ulong Id, string Name)> BedEligibleResidentList(World world, TownState state)
+    {
+        var list = new List<(ulong Id, string Name)>();
+        var table = world.Characters;
+        foreach (var (id, r) in _residents)
+        {
+            if (r.Town != state.Key) continue;
+            var c = world.LastingIds.Find(new LastingId(id));
+            if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) continue;
+            if (table.Cold(slot) is not { } cold || IsRobot(cold) || SquadRegistry.IsAnimal(cold)) continue;
+            list.Add((id, r.Name));
+        }
+        list.Sort(static (a, b) =>
+        {
+            int c = StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
+            return c != 0 ? c : a.Id.CompareTo(b.Id);
+        });
+        return list;
     }
 
     /// <summary>
@@ -515,6 +679,14 @@ public sealed partial class FiefdomSystem
             + (state.Steward != 0 && _residents.TryGetValue(state.Steward, out var sr) && sr.Town == state.Key ? 1 : 0);
         int patrolCount = _patrolLeaders.Count(p => p.Value == state.Key) + _roadGuards.Count(p => p.Value == state.Key);
         long roleWages = (long)roleCount * defaultShiftWage * 2 + (long)patrolCount * FiefdomSettings.Current.PatrolWagePerDay;
+        foreach (var (cid, jid) in _customJobHolders)
+        {
+            if (!_residents.TryGetValue(cid, out var cr) || cr.Town != state.Key || !ShouldFiefdomPay(world, cid)) continue;
+            if (!_customJobs.TryGetValue(jid, out var def)) continue;
+            long cw = CustomJobDailyWage(def);
+            if (def.EffectiveGuardClass) guardWages += cw;
+            else roleWages += cw;
+        }
 
         var yesterday = YesterdayTakingsOf(state.Key);
         var today = TodayTakingsOf(state.Key);
@@ -820,35 +992,90 @@ public sealed partial class FiefdomSystem
                 Uniform = UniformNames(state.JobUniforms.GetValueOrDefault(customKey)),
             });
         }
-        foreach (var house in Guardhouses(world, town))
+        // Town-wide Patrol guards line (no guardhouse required; Lives here: Guards buildings are preferred barracks capacity).
         {
-            var holders = new List<HolderLine>();
-            string guardKey = GuardLine + house.Site.Id;
-            var guardHours = house.Gate ? Hours.DayAndNight : HoursOf(state.Key, guardKey);
-            int memberIdx = 0;
-            foreach (var squad in house.Squads)
-                for (int idx = 0; idx < squad.Members.Count; idx++, memberIdx++)
-                {
-                    var m = squad.Members[idx];
-                    if (!world.Characters.TryResolveNext(m, out int slot) || !world.Characters.Next[slot].Alive
-                        || world.Characters.Cold(slot) is not { LastingId.IsNone: false } cold || !_residents.TryGetValue(cold.LastingId.Value, out var r)) continue;
-                    // The shift as StepGuardPatrols assigns it: with two shifts, alternate squad members by their place in the guardhouse.
-                    var shift = guardHours switch
-                    {
-                        Hours.Day => Shift.Day,
-                        Hours.Night => Shift.Night,
-                        Hours.TwoShifts => memberIdx % 2 == 0 ? Shift.Day : Shift.Night,
-                        _ => Shift.Always,
-                    };
-                    holders.Add(new HolderLine(m, r.Name, shift, false, _pay.GetValueOrDefault(cold.LastingId.Value)?.Unpaid > 0));
-                }
-            lines.Add(new WorkLine(guardKey, house.Gate ? "Gate guards" : "Patrol guards", EngineHooks.InBuildingPhrase(house.Site), PostKind.Guard,
-                Math.Max(house.Beds, holders.Count), guardHours, holders, [house.Site.Id], Goods.None)
+            string patrolKey = PatrolGuardLine + state.Key;
+            var patrolHours = HoursOf(state.Key, patrolKey);
+            var patrolHolders = new List<HolderLine>();
+            int patrolIdx = 0;
+            foreach (var (id, tKey) in _patrolGuards)
             {
-                Gate = house.Gate,
-                TitleKey = house.Gate ? GuardGateTitleKey : GuardPatrolTitleKey,
+                if (tKey != state.Key || !_residents.TryGetValue(id, out var r)) continue;
+                var m = world.LastingIds.Find(new LastingId(id));
+                if (m.IsNone || !world.Characters.TryResolveNext(m, out int slot) || !world.Characters.Next[slot].Alive) continue;
+                var shift = patrolHours switch
+                {
+                    Hours.Day => Shift.Day,
+                    Hours.Night => Shift.Night,
+                    Hours.TwoShifts => patrolIdx % 2 == 0 ? Shift.Day : Shift.Night,
+                    _ => Shift.Always,
+                };
+                patrolIdx++;
+                patrolHolders.Add(new HolderLine(m, r.Name, shift, false, _pay.GetValueOrDefault(id)?.Unpaid > 0));
+            }
+            lines.Add(new WorkLine(patrolKey, "Patrol guards", "patrolling the town", PostKind.Guard,
+                Math.Max(1, patrolHolders.Count), patrolHours, patrolHolders, [], Goods.None)
+            {
+                TitleKey = GuardPatrolTitleKey,
                 UniformKey = GuardUniformKey,
                 Uniform = state.Uniform.Count == 0 ? "" : UniformNames(state),
+            });
+        }
+        // Per-gate Gate guards lines (4 guards per finished wall gate, standing in flanking formation on the inside facing out).
+        foreach (var gate in FinishedGates(world, town))
+        {
+            string gateKey = GateGuardLine + gate.Id;
+            var gateHours = HoursOf(state.Key, gateKey);
+            var gateHolders = new List<HolderLine>();
+            int gateIdx = 0;
+            foreach (var (id, info) in _gateGuards)
+            {
+                if (info.Town != state.Key || info.Gate != gate.Id || !_residents.TryGetValue(id, out var r)) continue;
+                var m = world.LastingIds.Find(new LastingId(id));
+                if (m.IsNone || !world.Characters.TryResolveNext(m, out int slot) || !world.Characters.Next[slot].Alive) continue;
+                var shift = gateHours switch
+                {
+                    Hours.Day => Shift.Day,
+                    Hours.Night => Shift.Night,
+                    Hours.TwoShifts => gateIdx % 2 == 0 ? Shift.Day : Shift.Night,
+                    _ => Shift.Always,
+                };
+                gateIdx++;
+                gateHolders.Add(new HolderLine(m, r.Name, shift, false, _pay.GetValueOrDefault(id)?.Unpaid > 0));
+            }
+            lines.Add(new WorkLine(gateKey, "Gate guards", EngineHooks.SiteDisplayName(gate), PostKind.GateGuard,
+                GuardsPerGate, gateHours, gateHolders, [gate.Id], Goods.None)
+            {
+                Gate = true,
+                TitleKey = GuardGateTitleKey,
+                UniformKey = GuardUniformKey,
+                Uniform = state.Uniform.Count == 0 ? "" : UniformNames(state),
+            });
+        }
+        foreach (var def in _customJobs.Values)
+        {
+            if (def.Town != state.Key) continue;
+            string lineKey = CustomJobLine + def.Id;
+            var hours = HoursOf(state.Key, lineKey);
+            var holders = new List<HolderLine>();
+            foreach (var (cid, jid) in _customJobHolders)
+            {
+                if (jid != def.Id || !_residents.TryGetValue(cid, out var r)) continue;
+                var m = world.LastingIds.Find(new LastingId(cid));
+                if (m.IsNone) continue;
+                var pay = _pay.GetValueOrDefault(cid);
+                holders.Add(new HolderLine(m, r.Name, CustomJobShiftOf(def, cid), pay?.Eating ?? false, pay?.Unpaid > 0));
+            }
+            string where = def.Duties.Count == 0 ? "no duties yet"
+                : def.Duties.Count == 1 ? DutyLabel(world, def.Duties[0])
+                : $"{DutyLabel(world, def.Duties[0])} +{def.Duties.Count - 1}";
+            lines.Add(new WorkLine(lineKey, def.Name, where, PostKind.CustomJob,
+                def.Capacity == 0 ? int.MaxValue : def.Capacity, hours, holders, [], Goods.None)
+            {
+                TitleKey = lineKey,
+                UniformKey = lineKey,
+                Uniform = UniformNames(state.JobUniforms.GetValueOrDefault(lineKey)),
+                CustomJob = MakeCustomJobView(world, def),
             });
         }
         return lines;
@@ -912,7 +1139,9 @@ public sealed partial class FiefdomSystem
                 TownRole.PatrolLeader => PatrolLedBy(id) is { } led ? $"patrol leader, Road patrol {led.Number} ({PatrolStageText(led, RoadEnd(led)?.Name ?? "")})" : "patrol leader",
                 TownRole.RoadGuard => PatrolOfGuard(id) is { } walks ? $"road guard, Road patrol {walks.Number}" : "road guard, in no patrol",
                 TownRole.Steward => StewardDutyText(id),
-                TownRole.Guard => $"guard, {((_rules.GetValueOrDefault(r.Home) & BuildingRule.GateDuty) != 0 ? "gates" : "patrol")}, {NameOfSite(world, r.Home)}",
+                TownRole.Guard => $"patrol guard ({NameOfSite(world, r.Home)})",
+                TownRole.GateGuard => $"gate guard, {NameOfSite(world, _gateGuards[id].Gate)}",
+                TownRole.CustomJob => CustomJobOf(id)?.Name ?? "custom job",
                 TownRole.None => "",
             };
             people.Add(new PersonLine(c, r.Name, post, r.FromPlayer));

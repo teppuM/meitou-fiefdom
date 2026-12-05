@@ -54,6 +54,9 @@ public enum PostKind : byte
     /// <summary>A town trader (carries surplus town-stock goods to friendly NPC towns and sells them).</summary>
     Trader,
 
+    /// <summary>A player-defined custom job with an ordered priority list of duties (save format 32).</summary>
+    CustomJob,
+
     /// <summary>A caravan guard (walks with town traders on caravan runs and fights off threats along the road).</summary>
     CaravanGuard,
 
@@ -71,6 +74,9 @@ public enum PostKind : byte
 
     /// <summary>A Road guard (walks with a Road patrol and fights what it meets on the road).</summary>
     RoadGuard,
+
+    /// <summary>A gate guard (stands in flanking formation inside a finished wall gate, up to four per gate).</summary>
+    GateGuard,
 }
 
 /// <summary>
@@ -218,7 +224,7 @@ public sealed partial class FiefdomSystem
                 continue;
             }
 
-            long wage = ShiftWageOf(holder);
+            long wage = TraitWage(id, ShiftWageOf(holder), world, holder.Town);
             if (wage <= 0)
             {
                 pay.Unpaid = 0;
@@ -245,16 +251,17 @@ public sealed partial class FiefdomSystem
             {
                 pay.Unpaid++;
                 _lastBill[holder.Town] = (bill.Paid, bill.Unpaid + 1);
-                if (pay.Unpaid >= 3 && CanLeaveOrEvict(world, id))
+                int leaveDays = UnpaidLeaveDays(id, world, holder.Town);
+                if (pay.Unpaid >= leaveDays && CanLeaveOrEvict(world, id))
                 {
-                    TownOf(holder.Town).Tell(world.GameHours, $"{name} left the town: unpaid three days running");
-                    Log($"{name}: unpaid three days, leaving");
+                    TownOf(holder.Town).Tell(world.GameHours, $"{name} left the town: unpaid {pay.Unpaid} day{(pay.Unpaid == 1 ? "" : "s")} running");
+                    Log($"{name}: unpaid {pay.Unpaid} day(s), leaving");
                     HandInCurrentJobUniform(world, id);
                     _holders.Remove(id);
                     _pay.Remove(id);
-                    Evict(world, c);
+                    Evict(world, c, FiefdomTownEventKind.ResidentLeftUnpaid);
                 }
-                else
+                else if (StoppedUnpaid(id, pay.Unpaid))
                 {
                     TownOf(holder.Town).Tell(world.GameHours, $"{name} went unpaid and stopped working");
                     Log($"{name}: unpaid ({pay.Unpaid} day(s)), owed {owed}, player has {world.Player.Money}");
@@ -269,9 +276,38 @@ public sealed partial class FiefdomSystem
         PayCaravanGuards(world);
         PayRoadPatrols(world);
         PayGuards(world);
+        PayCustomJobs(world);
         foreach (var id in _pay.Keys.Where(k => !HasRole(k)).ToList()) _pay.Remove(id);
         foreach (var (town, (paid, unpaid)) in _lastBill) Log($"wages for {town}: {paid} cats paid, {unpaid} unpaid, player has {world.Player.Money}");
         _dirty = true;
+    }
+
+    /// <summary>
+    /// Pays one non-post town role (guard, porter, jailor, steward, trader, handler, road patrol) with trait wage adjustment, fine docking,
+    /// trait reveal tracking, and trait-adjusted unpaid leave thresholds. Returns true if paid, false if unpaid (with <paramref name="shouldLeave"/>
+    /// set when the unpaid day count reached the character's personal limit and they can leave).
+    /// </summary>
+    bool TryPayRoleWage(World world, ulong id, string townKey, long baseWage, PayState pay, Meitou.Simulation.Factions.Squad? squad, out long owed, out bool shouldLeave)
+    {
+        owed = TraitWage(id, baseWage, world, townKey);
+        shouldLeave = false;
+        if (owed <= 0) { pay.Unpaid = 0; return true; }
+
+        var bill = _lastBill.GetValueOrDefault(townKey);
+        if (world.Player.Money >= owed)
+        {
+            world.Player.Money -= owed;
+            if (squad is { OwnPurse: true }) squad.Money += owed;
+            pay.Unpaid = 0;
+            _lastBill[townKey] = (bill.Paid + owed, bill.Unpaid);
+            return true;
+        }
+
+        pay.Unpaid++;
+        _lastBill[townKey] = (bill.Paid, bill.Unpaid + 1);
+        int leaveDays = UnpaidLeaveDays(id, world, townKey);
+        shouldLeave = pay.Unpaid >= leaveDays && CanLeaveOrEvict(world, id);
+        return false;
     }
 
     /// <summary>
@@ -426,14 +462,15 @@ public sealed partial class FiefdomSystem
     /// whether someone is idle) switches over it, and the compiler refuses a switch that leaves a role out, so a new role is added here and then
     /// wherever the build points.
     /// </summary>
-    enum TownRole : byte { None, Post, Guard, Porter, Jailor, Trader, CaravanGuard, BeastHandler, PatrolLeader, RoadGuard, Steward }
+    enum TownRole : byte { None, Post, Guard, GateGuard, Porter, Jailor, Trader, CaravanGuard, BeastHandler, PatrolLeader, RoadGuard, Steward, CustomJob }
 
     /// <summary>
     /// The role resident <paramref name="id"/> holds (assigning one role clears the others, so there is at most one).
     /// </summary>
     TownRole RoleOf(ulong id) =>
         _holders.ContainsKey(id) ? TownRole.Post
-        : IsGuard(id) ? TownRole.Guard
+        : _gateGuards.ContainsKey(id) ? TownRole.GateGuard
+        : _patrolGuards.ContainsKey(id) ? TownRole.Guard
         : OtherRoleOf(id);
 
     /// <summary>
@@ -448,6 +485,7 @@ public sealed partial class FiefdomSystem
         : _patrolLeaders.ContainsKey(id) ? TownRole.PatrolLeader
         : _roadGuards.ContainsKey(id) ? TownRole.RoadGuard
         : IsSteward(id) ? TownRole.Steward
+        : _customJobHolders.ContainsKey(id) ? TownRole.CustomJob
         : TownRole.None;
 
     /// <summary>
@@ -464,7 +502,7 @@ public sealed partial class FiefdomSystem
         TownRole.PatrolLeader => PatrolLeaderTitleKey,
         TownRole.RoadGuard => RoadGuardTitleKey,
         TownRole.Steward => StewardTitleKey,
-        TownRole.None or TownRole.Post or TownRole.Guard => null,
+        TownRole.None or TownRole.Post or TownRole.Guard or TownRole.GateGuard or TownRole.CustomJob => null,
     };
 
     /// <summary>
@@ -485,7 +523,8 @@ public sealed partial class FiefdomSystem
                 TownRole.PatrolLeader => StopPatrolLeader,
                 TownRole.RoadGuard => StopRoadGuard,
                 TownRole.Steward => StopSteward,
-                TownRole.None or TownRole.Post or TownRole.Guard => null,
+                TownRole.CustomJob => StopCustomJob,
+                TownRole.None or TownRole.Post or TownRole.Guard or TownRole.GateGuard => null,
             };
             if (stop is null) return;
             stop(world, id);
@@ -508,6 +547,9 @@ public sealed partial class FiefdomSystem
 
         switch (command)
         {
+            case AddWorker add when add.Line.StartsWith(CustomJobLine, StringComparison.Ordinal):
+                ApplyAddCustomJobWorker(world, new AddCustomJobWorker(add.Town, add.Line[CustomJobLine.Length..], add.Character) { Tick = world.Tick });
+                return true;
             case AddWorker add:
                 ulong id = add.Character.IsNone ? IdleResidents(world, key).FirstOrDefault() : ResidentLasting(world, add.Character);
                 if (id == 0 || _residents[id].Town != key || IsGuard(id)) return true;
@@ -516,6 +558,9 @@ public sealed partial class FiefdomSystem
                 _holders.Remove(id, out var before);
                 if (!AddToLine(world, town, key, add.Line, id) && before is not null) _holders[id] = before;
                 else if (oldJobKey is not null && JobUniformKeyOf(world, id) != oldJobKey) HandInCurrentJobUniform(world, id, oldJobKey);
+                return true;
+            case RemoveWorker remove when remove.Line.StartsWith(CustomJobLine, StringComparison.Ordinal):
+                ApplyRemoveCustomJobWorker(world, new RemoveCustomJobWorker(remove.Town, remove.Line[CustomJobLine.Length..], CharacterId.None) { Tick = world.Tick });
                 return true;
             case RemoveWorker remove:
                 var last = _holders.Where(h => h.Value.Town == key && LineOf(world, h.Value) == remove.Line)
@@ -678,6 +723,8 @@ public sealed partial class FiefdomSystem
         return shift switch { Shift.Day => day, Shift.Night => !day, _ => true };
     }
 
+    bool OnShiftFor(World world, ulong lid, Shift shift, double hours, bool healthyAndFed) => OnShift(shift, hours);
+
     /// <summary>
     /// Whether a holder of <paramref name="shift"/> and one of <paramref name="other"/> work at the same time.
     /// </summary>
@@ -716,6 +763,13 @@ public sealed partial class FiefdomSystem
                 Assign(world, assign);
                 return true;
             case ClearPost clear when ResidentLasting(world, clear.Character) is var id and not 0:
+                if (_customJobHolders.TryGetValue(id, out var cjid))
+                {
+                    string cjName = _customJobs.TryGetValue(cjid, out var cjdef) ? cjdef.Name : "custom job";
+                    StopCustomJob(world, id);
+                    if (_residents.TryGetValue(id, out var cr)) TownOf(cr.Town).Tell(world.GameHours, $"{cr.Name} left {cjName}");
+                    return true;
+                }
                 if (_holders.TryGetValue(id, out var was))
                 {
                     if (world.Characters.TryResolveNext(clear.Character, out int pslot) && world.Characters.Cold(pslot) is { } pcold)
@@ -873,10 +927,10 @@ public sealed partial class FiefdomSystem
             double cnow = world.GameHours;
             var cpay = PayOf(id);
             bool chungry = TooHungry(cold!, cpay, r!.Name);
-            bool con = OnShift(holder.Shift, cnow) && !chungry && cpay.Unpaid == 0;
+            bool con = OnShiftFor(world, id, holder.Shift, cnow, !chungry) && !chungry && !StoppedUnpaid(id, cpay.Unpaid);
             var cjob = new GivenJob(PermaJobs.JobOf(kind.Task) ?? kind.Task, "");
             bool chad = Has(cold!, cjob);
-            if (con && chad) cpay.Worked |= (byte)(OnShift(Shift.Day, cnow) ? 1 : 2);
+            if (con && chad) cpay.Worked |= ShiftWorkedBit(holder.Shift, cnow);
             _wanted.Clear();
             if (con) _wanted.Add((cjob, kind.Task));
             KeepJobs(world, id, c, cold!);
@@ -892,12 +946,12 @@ public sealed partial class FiefdomSystem
         double now = world.GameHours;
         var pay = PayOf(id);
         bool hungry = TooHungry(cold!, pay, r!.Name);
-        bool on = OnShift(holder.Shift, now) && !hungry && pay.Unpaid == 0;
+        bool on = OnShiftFor(world, id, holder.Shift, now, !hungry) && !hungry && !StoppedUnpaid(id, pay.Unpaid);
         var own = new GivenJob(post.Job, holder.Site);
         bool had = Has(cold!, own);
-        if (on && had) pay.Worked |= (byte)(OnShift(Shift.Day, now) ? 1 : 2);
+        if (on && had) pay.Worked |= ShiftWorkedBit(holder.Shift, now);
 
-        WantedJobs(world, town.Number, post, on);
+        WantedJobs(world, town.Number, post, on, id);
         KeepJobs(world, id, c, cold!);
         bool has = Has(cold!, own);
         if (on && !had && has) Log($"{r.Name}: on shift at the {NameOf(post)} ({Names.Of(holder.Shift)}), jobs {cold!.Jobs.Count}");
@@ -962,12 +1016,17 @@ public sealed partial class FiefdomSystem
     /// </summary>
     bool _adoptJobs;
 
+    static byte ShiftWorkedBit(Shift shift, double now) =>
+        shift == Shift.Day ? (byte)1
+        : shift == Shift.Night ? (byte)2
+        : (byte)(OnShift(Shift.Day, now) ? 1 : 2);
+
     /// <summary>
     /// Fills <see cref="_wanted"/> with the jobs a holder of <paramref name="post"/> should have: none off shift; on shift the post's own job, then
-    /// the same kind of work on every other post of the town (<see cref="WorkPost.Cover"/>), as a player's worker with several jobs has them. The
-    /// job list runs the first job that has work, so a worker whose own post has nothing to do moves on to the next instead of standing idle.
+    /// the same kind of work on every other post of the town (<see cref="WorkPost.Cover"/>), as a player's worker with several jobs has them. A
+    /// Jack of all trades also covers other open machine types in town after their own cover group.
     /// </summary>
-    void WantedJobs(World world, int town, WorkPost post, bool on)
+    void WantedJobs(World world, int town, WorkPost post, bool on, ulong holderId = 0)
     {
         _wanted.Clear();
         if (!on) return;
@@ -976,7 +1035,8 @@ public sealed partial class FiefdomSystem
         if (post.Cover is null) return;
 
         foreach (var other in PostsOf(world, town))
-            if (other.Cover == post.Cover && other.Site.Id != post.Site.Id) _wanted.Add((new GivenJob(other.Job, other.Site.Id), other.Order));
+            if (other.Site.Id != post.Site.Id && other.Cover == post.Cover)
+                _wanted.Add((new GivenJob(other.Job, other.Site.Id), other.Order));
     }
 
     /// <summary>
@@ -1051,7 +1111,7 @@ public sealed partial class FiefdomSystem
     {
         if (_given.Count == 0) return;
 
-        foreach (ulong id in _given.Keys.Where(k => !_holders.ContainsKey(k)).ToList()) DropGiven(world, id);
+        foreach (ulong id in _given.Keys.Where(k => !_holders.ContainsKey(k) && !_customJobHolders.ContainsKey(k)).ToList()) DropGiven(world, id);
     }
 
     /// <summary>

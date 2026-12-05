@@ -332,28 +332,39 @@ public sealed partial class FiefdomSystem
             var uniform = UniformOf(state).ToList();
             var lacking = new SortedDictionary<string, int>(StringComparer.Ordinal);
             bool touched = false;
-            foreach (var house in Guardhouses(world, town))
+            var townArmories = Guardhouses(world, town).SelectMany(h => ArmoriesOf(world, h.Site)).ToList();
+            var fallbackBoxes = townArmories.Count > 0 ? townArmories
+                : TownStock(world, town.Number).Select(b => (b.Site.Id, b.Stock)).ToList();
+            foreach (var squad in AllGuardSquads(world, town))
             {
-                if (house.Squads.Count == 0) continue;
-                var armories = ArmoriesOf(world, house.Site);
-                var housePos = new Vector2(house.Site.Position.X, house.Site.Position.Z);
-                foreach (var squad in house.Squads)
+                string homeId = squad.ModTags.TryGetValue(ModId, out string? tag) && tag.StartsWith(GuardTag, StringComparison.Ordinal)
+                    ? tag[GuardTag.Length..] : "";
+                var homeSite = world.Buildings.Find(homeId);
+                bool isBarracks = homeSite is not null && (_rules.GetValueOrDefault(homeId) & BuildingRule.Guards) != 0;
+                var armories = isBarracks ? ArmoriesOf(world, homeSite!) : fallbackBoxes;
+                var housePos = homeSite is not null ? new Vector2(homeSite.Position.X, homeSite.Position.Z) : Centre(town);
+                string whereName = homeSite?.Name ?? town.Name;
                 foreach (var member in squad.Members)
                 {
                     if (!table.TryResolveNext(member, out int slot) || !table.Next[slot].Alive) continue;
                     if (table.Cold(slot) is not { IsPlayer: true, LastingId.IsNone: false, Medical.Dead: false, Inventory: { } inv } cold) continue;
                     ulong id = cold.LastingId.Value;
+                    // If this guard-class custom job holder has their own custom job uniform configured, let StepJobUniforms dress them instead.
+                    if (_customJobHolders.TryGetValue(id, out var cjId) && state.JobUniforms.TryGetValue(CustomJobLine + cjId, out var cjU) && cjU.Count > 0)
+                        continue;
                     foreach (var (slotName, record) in uniform)
                     {
                         if (UniformPieceOn(inv, slotName, record) is not null) continue;
                         if (!CanWear(cold, id, slotName, record)) continue;
 
                         var pos = table.Next[slot].Position;
-                        bool near = Vector2.Distance(new(pos.X, pos.Z), housePos) <= ArmoryReach;
+                        bool near = isBarracks
+                            ? Vector2.Distance(new(pos.X, pos.Z), housePos) <= ArmoryReach
+                            : InTown(pos, town);
                         // Awake and free: never changed while fighting, down, asleep, in a bed or held.
                         bool free = !cold.InCombat && cold.Medical is { Incapacitated: false } && cold.InSomething == HeldState.None
                             && table.Next[slot].Task != (byte)CharacterTask.Sleep;
-                        if (near && free && TryIssue(world, town, state, cold, inv, slotName, record, armories, house.Site.Name, id))
+                        if (near && free && TryIssue(world, town, state, cold, inv, slotName, record, armories, whereName, id))
                         {
                             touched = true;
                             continue;
@@ -568,6 +579,7 @@ public sealed partial class FiefdomSystem
     /// </summary>
     string? JobUniformKeyOf(World world, ulong id)
     {
+        if (_customJobHolders.TryGetValue(id, out var cjId)) return CustomJobLine + cjId;
         if (RoleKey(RoleOf(id)) is { } roleKey) return roleKey;
         if (_holders.TryGetValue(id, out var h))
         {

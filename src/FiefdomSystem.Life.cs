@@ -4,6 +4,7 @@ using Meitou.Simulation;
 using Meitou.Simulation.Aggro;
 using Meitou.Simulation.Combat;
 using Meitou.Simulation.Construction;
+using Meitou.Simulation.Items;
 using Meitou.Simulation.Movement;
 using Meitou.Simulation.Player;
 
@@ -119,7 +120,9 @@ public sealed partial class FiefdomSystem
         foreach (var (town, state) in LiveTowns(world))
         {
             var centre = Centre(town);
-            float r2 = town.Radius * town.Radius, near2 = (town.Radius + 500) * (town.Radius + 500);
+            bool captain = _aggro is not null && CaptainHere(world, town, state) is not null;
+            float baseNear = town.Radius + 500;
+            float r2 = town.Radius * town.Radius, near2 = baseNear * baseNear;
             var table = world.Characters;
             var outsiders = new List<(int Slot, string Race, float D2)>();
             var hostiles = new List<(int Slot, Vector3 At, int Faction)>();
@@ -127,7 +130,6 @@ public sealed partial class FiefdomSystem
             // A threat for the muster: a faction the game treats as the player's enemy (hostile and not coexisting) near the town, or anyone not
             // of the player's faction fighting inside it. Raiders often come of factions that are not hostile at all (the Black Dragon Ninjas
             // and the Holy Nation Outlaws stand at 0): they pick the fight through their own packages, so the fight is what shows them.
-            bool captain = _aggro is not null && state.Captain != 0 && CaptainHere(world, town, state) is not null;
             // Road patrols out on their roads come home when the town is raided, captain or none, so the town watches for threats then too.
             bool watch = captain || (_aggro is not null && PatrolsOut(state.Key));
             int playerFaction = world.Player.Faction;
@@ -161,7 +163,8 @@ public sealed partial class FiefdomSystem
                             var who = table.IdOf(i);
                             long since = _nearSince.TryGetValue(who, out var seen) ? seen.Since : world.Tick;
                             _nearSince[who] = (since, world.Tick);
-                            if (world.Tick - since < LoiterTicks || cold.InCombat) hostiles.Add((i, at, cold.Faction));
+                            if (world.Tick - since < LoiterTicks || cold.InCombat)
+                                hostiles.Add((i, at, cold.Faction));
                         }
                     }
                 }
@@ -189,13 +192,25 @@ public sealed partial class FiefdomSystem
     /// </summary>
     (CharacterId Id, string Name)? CaptainHere(World world, PlayerTown town, TownState state)
     {
-        if (state.Captain == 0) return null;
-        var c = world.LastingIds.Find(new LastingId(state.Captain));
         var table = world.Characters;
-        if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) return null;
-        if (table.Cold(slot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold) return null;
-        if (!InTown(table.Next[slot].Position, town)) return null;
-        return (c, cold.Name);
+        if (state.Captain != 0)
+        {
+            var c = world.LastingIds.Find(new LastingId(state.Captain));
+            if (!c.IsNone && table.TryResolveNext(c, out int slot) && table.Next[slot].Alive
+                && table.Cold(slot) is { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold
+                && InTown(table.Next[slot].Position, town))
+                return (c, cold.Name);
+        }
+        foreach (var (rid, _) in _customJobHolders)
+        {
+            if (!_residents.TryGetValue(rid, out var r) || r.Town != state.Key) continue;
+            if (!CustomDutyActive(world, rid, CustomDutyKind.GuardCaptain)) continue;
+            var c = world.LastingIds.Find(new LastingId(rid));
+            if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) continue;
+            if (table.Cold(slot) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold) continue;
+            if (InTown(table.Next[slot].Position, town)) return (c, cold.Name);
+        }
+        return null;
     }
 
     /// <summary>
@@ -277,27 +292,26 @@ public sealed partial class FiefdomSystem
         var charTable = world.Characters;
         var mustered = new List<CharacterId>();
         List<string>? left = null;
-        foreach (var house in Guardhouses(world, town))
+        foreach (var squad in AllGuardSquads(world, town))
         {
-            foreach (var squad in house.Squads)
-                foreach (var m in squad.Members)
+            foreach (var m in squad.Members)
+            {
+                if (!charTable.TryResolveNext(m, out int s) || !charTable.Next[s].Alive) continue;
+                if (charTable.Cold(s) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold)
                 {
-                    if (!charTable.TryResolveNext(m, out int s) || !charTable.Next[s].Alive) continue;
-                    if (charTable.Cold(s) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false } } cold)
-                    {
-                        if (charTable.Cold(s) is { } other)
-                            (left ??= []).Add($"{other.Name} ({(other.Medical is { Dead: false, Incapacitated: false } ? "not yours" : "down")})");
-                        continue;
-                    }
-                    if (cold.InCombat || charTable.Next[s].Task == (byte)CharacterTask.Treat)
-                    {
-                        (left ??= []).Add($"{cold.Name} ({(cold.InCombat ? "fighting" : "bandaging")})");
-                        continue;
-                    }
-                    if (!cold.LastingId.IsNone) _patrolWalks.Remove(cold.LastingId.Value);   // the rally walk is not a patrol leg
-                    world.GiveOrder(m, TaskType.MoveCusOrdered, point: rally);
-                    mustered.Add(m);
+                    if (charTable.Cold(s) is { } other)
+                        (left ??= []).Add($"{other.Name} ({(other.Medical is { Dead: false, Incapacitated: false } ? "not yours" : "down")})");
+                    continue;
                 }
+                if (cold.InCombat || charTable.Next[s].Task == (byte)CharacterTask.Treat)
+                {
+                    (left ??= []).Add($"{cold.Name} ({(cold.InCombat ? "fighting" : "bandaging")})");
+                    continue;
+                }
+                if (!cold.LastingId.IsNone) _patrolWalks.Remove(cold.LastingId.Value);   // the rally walk is not a patrol leg
+                world.GiveOrder(m, TaskType.MoveCusOrdered, point: rally);
+                mustered.Add(m);
+            }
         }
         if (mustered.Count == 0)
         {
@@ -317,6 +331,7 @@ public sealed partial class FiefdomSystem
             _lastMusterNews[state.Key] = world.GameHours;
             string where = gate is not null ? $"the {gate.Name}" : "the perimeter";
             state.Tell(world.GameHours, $"Guard Captain {captain.Name} mustered {mustered.Count} guard{(mustered.Count == 1 ? "" : "s")} to {where}");
+            EmitTownEvent(world, FiefdomTownEventKind.RaidMuster, state.Key, town.Name, actorLastingId: state.Captain, detail: where);
             _dirty = true;
         }
         Log($"{town.Name}: Guard Captain {captain.Name} mustered {mustered.Count} guard(s) toward {(gate is not null ? gate.Name : "perimeter")} against {hostiles.Count} hostile(s)"
@@ -336,14 +351,13 @@ public sealed partial class FiefdomSystem
         var id = table.IdOf(slot);
 
         var guards = new List<CharacterId>();
-        foreach (var house in Guardhouses(world, town))
+        foreach (var squad in AllGuardSquads(world, town))
         {
-            if (house.Gate) continue;
-            foreach (var squad in house.Squads)
-                foreach (var m in squad.Members)
-                    if (!_hunts.ContainsKey(m) && table.TryResolveNext(m, out int g) && table.Next[g].Alive
-                        && table.Cold(g) is { InCombat: false, Medical.Incapacitated: false })
-                        guards.Add(m);
+            foreach (var m in squad.Members)
+                if (!_hunts.ContainsKey(m) && table.TryResolveNext(m, out int g) && table.Next[g].Alive
+                    && table.Cold(g) is { InCombat: false, Medical.Incapacitated: false } gcold
+                    && (gcold.LastingId.IsNone || !IsGateGuard(gcold.LastingId.Value)))
+                    guards.Add(m);
         }
         if (guards.Count == 0) return;
         foreach (var g in guards) _hunts[g] = id;
@@ -363,13 +377,14 @@ public sealed partial class FiefdomSystem
         var table = world.Characters;
         var centre = Centre(town);
         float reach = town.Radius + HuntBeyond;
-        var guards = Guardhouses(world, town).SelectMany(h => h.Squads).SelectMany(s => s.Members).ToHashSet();
+        var guards = AllGuardSquads(world, town).SelectMany(s => s.Members).ToHashSet();
         foreach (var (guard, target) in _hunts.ToList())
         {
             if (!guards.Contains(guard)) continue;
-            bool on = table.TryResolveNext(target, out int t) && table.Next[t].Alive && table.Cold(t) is { Medical.Incapacitated: false }
-                && Vector2.Distance(new(table.Next[t].Position.X, table.Next[t].Position.Z), centre) <= reach;
-            if (on) continue;
+            float dist = table.TryResolveNext(target, out int t) && table.Next[t].Alive && table.Cold(t) is { Medical.Incapacitated: false }
+                ? Vector2.Distance(new(table.Next[t].Position.X, table.Next[t].Position.Z), centre)
+                : float.MaxValue;
+            if (dist <= reach) continue;
             _hunts.Remove(guard);
             if (table.TryResolveNext(guard, out int g) && PlayerOrders.Holds(world, g)) world.Commands.Enqueue(new StopCommand([guard]) { Tick = world.Tick + 1 });
         }
@@ -397,7 +412,8 @@ public sealed partial class FiefdomSystem
                 : medical.Hunger < Hungry ? "I could do with a meal."
                 : Pick(RoleOf(id) switch
                 {
-                    TownRole.Guard or TownRole.PatrolLeader or TownRole.RoadGuard => GuardGreetings,
+                    TownRole.Guard or TownRole.GateGuard or TownRole.PatrolLeader or TownRole.RoadGuard => GuardGreetings,
+                    TownRole.CustomJob => IsGuardClassCustomHolder(id) ? GuardGreetings : WorkerGreetings,
                     TownRole.Post or TownRole.Porter or TownRole.Jailor or TownRole.Trader or TownRole.CaravanGuard or TownRole.BeastHandler or TownRole.Steward => WorkerGreetings,
                     TownRole.None => Greetings,
                 }, id, day);

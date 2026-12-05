@@ -308,28 +308,16 @@ public sealed partial class FiefdomSystem
             if (world.Squads.Find(cold.SquadId) is not { OwnPurse: true } squad) continue;
 
             var pay = PayOf(id);
-            long owed = wage;
-            if (world.Player.Money >= owed)
+            if (!TryPayRoleWage(world, id, key, wage, pay, squad, out _, out bool shouldLeave))
             {
-                world.Player.Money -= owed;
-                squad.Money += owed;
-                pay.Unpaid = 0;
-                var bill = _lastBill.GetValueOrDefault(key);
-                _lastBill[key] = (bill.Paid + owed, bill.Unpaid);
-            }
-            else
-            {
-                pay.Unpaid++;
-                var bill = _lastBill.GetValueOrDefault(key);
-                _lastBill[key] = (bill.Paid, bill.Unpaid + 1);
-                if (pay.Unpaid >= 3 && CanLeaveOrEvict(world, id))
+                if (shouldLeave)
                 {
-                    TownOf(key).Tell(world.GameHours, $"{r.Name} left the town: unpaid three days running");
+                    TownOf(key).Tell(world.GameHours, $"{r.Name} left the town: unpaid {pay.Unpaid} day{(pay.Unpaid == 1 ? "" : "s")} running");
                     StopJailor(world, id);
                     _pay.Remove(id);
-                    Evict(world, c);
+                    Evict(world, c, FiefdomTownEventKind.ResidentLeftUnpaid);
                 }
-                else
+                else if (StoppedUnpaid(id, pay.Unpaid))
                 {
                     TownOf(key).Tell(world.GameHours, $"{r.Name} went unpaid and stopped working");
                 }
@@ -352,6 +340,15 @@ public sealed partial class FiefdomSystem
             if (PayOf(jid).Unpaid > 0) continue;
             if (jcold.SquadId >= 0) return jcold.SquadId;
         }
+        foreach (var (jid, _) in _customJobHolders)
+        {
+            if (!_residents.TryGetValue(jid, out var jr) || jr.Town != townKey || !HasCustomDuty(jid, CustomDutyKind.Jailor)) continue;
+            var jc = world.LastingIds.Find(new LastingId(jid));
+            if (jc.IsNone || !table.TryResolveNext(jc, out int jslot) || table.Cold(jslot) is not { } jcold) continue;
+            if (jcold.Medical is { Dead: true } or { Incapacitated: true } || jcold.IsImprisoned) continue;
+            if (PayOf(jid).Unpaid > 0) continue;
+            if (jcold.SquadId >= 0) return jcold.SquadId;
+        }
         return -1;
     }
 
@@ -360,7 +357,8 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void StepJailors(World world)
     {
-        if (world.Tick % 30 != 0 || _jailors.Count == 0) return;
+        if (world.Tick % 30 != 0) return;
+        if (_jailors.Count == 0 && _customJobHolders.Count == 0) return;
 
         var table = world.Characters;
         foreach (var (id, key) in _jailors.ToList())
@@ -370,55 +368,67 @@ public sealed partial class FiefdomSystem
                 StopJailor(world, id);
                 continue;
             }
-            var c = world.LastingIds.Find(new LastingId(id));
-            if (c.IsNone || !table.TryResolveNext(c, out int slot) || table.Cold(slot) is not { } cold) continue;
+            StepOneJailor(world, table, town, key, id, r, isCustom: false);
+        }
+        foreach (var (id, _) in _customJobHolders)
+        {
+            if (!HasCustomDuty(id, CustomDutyKind.Jailor)) continue;
+            if (!_residents.TryGetValue(id, out var r) || FindTown(world, r.Town) is not { } town) continue;
+            StepOneJailor(world, table, town, r.Town, id, r, isCustom: true);
+        }
+    }
 
-            var pay = PayOf(id);
-            bool hungry = TooHungry(cold, pay, r.Name);
-            bool on = !hungry && pay.Unpaid == 0 && TownCageCount(world, town.Number) > 0;
-            bool hasJob = cold.Jobs.Any(j => j.Type == (TaskType)JailorRow);
+    void StepOneJailor(World world, CharacterTable table, PlayerTown town, string key, ulong id, Resident r, bool isCustom)
+    {
+        var c = world.LastingIds.Find(new LastingId(id));
+        if (c.IsNone || !table.TryResolveNext(c, out int slot) || table.Cold(slot) is not { } cold) return;
 
-            if (on)
+        var pay = PayOf(id);
+        bool hungry = TooHungry(cold, pay, r.Name);
+        bool on = !hungry && pay.Unpaid == 0 && TownCageCount(world, town.Number) > 0
+            && (!isCustom || CustomDutyActive(world, id, CustomDutyKind.Jailor));
+        bool hasJob = cold.Jobs.Any(j => j.Type == (TaskType)JailorRow);
+
+        if (on)
+        {
+            if ((cold.Orders & CharacterOrders.Jobs) == 0)
             {
-                if ((cold.Orders & CharacterOrders.Jobs) == 0)
+                cold.Orders |= CharacterOrders.Jobs;
+                DecisionSystem.Request(cold);
+            }
+            if (!hasJob)
+            {
+                cold.Jobs.Add(new PermaJob((TaskType)JailorRow, ""));
+                DecisionSystem.Request(cold);
+            }
+        }
+        else if (!on && hasJob)
+        {
+            if (cold.Running is { Row: (TaskType)JailorRow }) TaskStart.End(world, slot, TaskEnd.Stopped);
+            for (int i = cold.Jobs.Count - 1; i >= 0; i--)
+                if (cold.Jobs[i].Type == (TaskType)JailorRow) cold.Jobs.RemoveAt(i);
+            _jailorRounds.Remove(id);
+        }
+
+        if (on)
+        {
+            if (!_jailorRounds.TryGetValue(id, out var round))
+            {
+                if (!cold.InCombat && cold.Medical is not { Incapacitated: true } && !cold.IsImprisoned
+                    && !_corpseJobs.ContainsKey(id)
+                    && PlanJailorRound(world, town, TownOf(key), id) is { } planned)
                 {
-                    cold.Orders |= CharacterOrders.Jobs;
-                    DecisionSystem.Request(cold);
-                }
-                if (!hasJob)
-                {
-                    cold.Jobs.Add(new PermaJob((TaskType)JailorRow, ""));
+                    _jailorRounds[id] = planned;
+                    Log($"{town.Name}: jailor {cold.Name} planned {planned.Task}");
                     DecisionSystem.Request(cold);
                 }
             }
-            else if (!on && hasJob)
+            else
             {
-                if (cold.Running is { Row: (TaskType)JailorRow }) TaskStart.End(world, slot, TaskEnd.Stopped);
-                for (int i = cold.Jobs.Count - 1; i >= 0; i--)
-                    if (cold.Jobs[i].Type == (TaskType)JailorRow) cold.Jobs.RemoveAt(i);
-                _jailorRounds.Remove(id);
-            }
-
-            if (on)
-            {
-                if (!_jailorRounds.TryGetValue(id, out var round))
-                {
-                    if (!cold.InCombat && cold.Medical is not { Incapacitated: true } && !cold.IsImprisoned
-                        && !_corpseJobs.ContainsKey(id)
-                        && PlanJailorRound(world, town, TownOf(key)) is { } planned)
-                    {
-                        _jailorRounds[id] = planned;
-                        Log($"{town.Name}: jailor {cold.Name} planned {planned.Task}");
-                        DecisionSystem.Request(cold);
-                    }
-                }
-                else
-                {
-                    bool runningJailor = cold.Running is { Row: (TaskType)JailorRow }
-                        || (round.Task == JailorTask.CageHostile && cold.Carrying == round.Target);
-                    if (runningJailor && !cold.InCombat && cold.Medical is not { Incapacitated: true } && !cold.IsImprisoned)
-                        DriveJailorRound(world, town, TownOf(key), id, c, slot, cold, round);
-                }
+                bool runningJailor = cold.Running is { Row: (TaskType)JailorRow }
+                    || (round.Task == JailorTask.CageHostile && cold.Carrying == round.Target);
+                if (runningJailor && !cold.InCombat && cold.Medical is not { Incapacitated: true } && !cold.IsImprisoned)
+                    DriveJailorRound(world, town, TownOf(key), id, c, slot, cold, round);
             }
         }
     }
@@ -820,13 +830,14 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// Finds a hungry caged prisoner or hungry enslaved town worker in <paramref name="town"/> who carries no food.
     /// </summary>
-    (CharacterId Prisoner, string? CageId)? FindHungryPrisoner(World world, int town, string townKey)
+    (CharacterId Prisoner, string? CageId)? FindHungryPrisoner(World world, int town, string townKey, ulong jailorId = 0)
     {
+        float hungerLimit = Hungry;
         var table = world.Characters;
         for (int s = 0; s < table.HighWater; s++)
         {
             if (!table.Next[s].Alive || table.Cold(s) is not { IsImprisoned: true, InWhat: { } cageId } cold) continue;
-            if (cold.Medical is not { Dead: false } med || med.Hunger >= Hungry) continue;
+            if (cold.Medical is not { Dead: false } med || med.Hunger >= hungerLimit) continue;
             if (world.Buildings.Find(cageId) is not { Complete: true } site || site.Owner != world.Player.Faction || TownOf(world, site) != town)
                 continue;
             if (cold.Inventory is null || HasFoodItem(cold.Inventory)) continue;
@@ -842,7 +853,7 @@ public sealed partial class FiefdomSystem
             if (rec.Town != townKey) continue;
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int s) || table.Cold(s) is not { IsImprisoned: false, SlaveState: 1 } cold) continue;
-            if (cold.Medical is not { Dead: false } med || med.Hunger >= Hungry) continue;
+            if (cold.Medical is not { Dead: false } med || med.Hunger >= hungerLimit) continue;
             if (cold.Inventory is null || HasFoodItem(cold.Inventory)) continue;
             if (IsClaimedByOtherJailor(c)) continue;
             return (c, null);
@@ -868,7 +879,7 @@ public sealed partial class FiefdomSystem
     /// Plans the next jailor errand: (1) cage downed hostiles / escaped slaves, (2) enslave caged prisoners if policy is on, (3) release enslaved
     /// workers to open machines by day, (4) feed hungry prisoners and slaves.
     /// </summary>
-    JailorRound? PlanJailorRound(World world, PlayerTown town, TownState state)
+    JailorRound? PlanJailorRound(World world, PlayerTown town, TownState state, ulong jailorId = 0)
     {
         if (FreeTownCage(world, town.Number) is { } freeCage)
         {
@@ -883,7 +894,7 @@ public sealed partial class FiefdomSystem
         if (FindSlaveToRelease(world, town, state) is { } toRelease)
             return new JailorRound { Task = JailorTask.ReleaseSlaveToWork, Target = toRelease.Slave, CageId = toRelease.CageId };
 
-        if (FindHungryPrisoner(world, town.Number, state.Key) is { } hungry && FindFoodStockBox(world, town.Number) is { } foodBox)
+        if (FindHungryPrisoner(world, town.Number, state.Key, jailorId) is { } hungry && FindFoodStockBox(world, town.Number) is { } foodBox)
             return new JailorRound { Task = JailorTask.FeedPrisoner, Target = hungry.Prisoner, CageId = hungry.CageId, FoodBox = foodBox };
 
         return null;
@@ -1272,7 +1283,7 @@ public sealed partial class FiefdomSystem
             if (world.Characters.Cold(slot) is not { Medical.Incapacitated: false, IsImprisoned: false, LastingId.IsNone: false } cold)
                 return DecisionCheck.No("unavailable");
             ulong id = cold.LastingId.Value;
-            if (!system._jailors.ContainsKey(id))
+            if (!system._jailors.ContainsKey(id) && !system.HasCustomDuty(id, CustomDutyKind.Jailor))
                 return DecisionCheck.No("not a jailor");
             if (cold.Running is { Row: (TaskType)JailorRow, Source: TaskSource.Job } run && run.Job == jobIndex && system._jailorRounds.ContainsKey(id))
                 return DecisionCheck.Runs;

@@ -273,9 +273,11 @@ public sealed partial class FiefdomSystem
     /// The serial part of the porters: gives each porter the job (they keep it day and night), plans a meal round first when anyone in town is
     /// hungry, or a ground-tidying round when loose items lie inside the town and a town-stock container can take them.
     /// </summary>
+    readonly List<(ulong Id, string Key, bool IsCustom, bool Meals, bool Tidy)> _runnerStepScratch = [];
+
     void StepRunners(World world)
     {
-        if (_runners.Count == 0) return;
+        if (_runners.Count == 0 && _customJobHolders.Count == 0) return;
         foreach (var (gid, until) in _tidySkip.ToList())
             if (until <= world.Tick || world.GroundItems.Find(gid) is null) _tidySkip.Remove(gid);
         foreach (var (pid, until) in _supplySkip.ToList())
@@ -287,14 +289,32 @@ public sealed partial class FiefdomSystem
 
         var served = new HashSet<ulong>(_rounds.Values.SelectMany(r => r.To));
         var claimedGround = new HashSet<int>(_rounds.Values.Where(r => r.GroundId > 0).Select(r => r.GroundId));
-        foreach (var (id, key) in _runners.ToList())
+        _runnerStepScratch.Clear();
+        foreach (var (rid, rkey) in _runners) _runnerStepScratch.Add((rid, rkey, false, true, true));
+        foreach (var (cid, _) in _customJobHolders)
+        {
+            bool meals = HasCustomDuty(cid, CustomDutyKind.DeliverMeals);
+            bool tidy = HasCustomDuty(cid, CustomDutyKind.TidyItems);
+            if (!meals && !tidy) continue;
+            if (_residents.TryGetValue(cid, out var cr)) _runnerStepScratch.Add((cid, cr.Town, true, meals, tidy));
+        }
+        if (_runnerStepScratch.Count == 0) return;
+
+        foreach (var (id, key, isCustom, canMeals, canTidy) in _runnerStepScratch)
         {
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || table.Cold(slot) is not { IsPlayer: true, Medical.Dead: false } cold
                 || !_residents.ContainsKey(id) || !live.TryGetValue(key, out var town))
             {
                 if (!c.IsNone && table.TryResolveNext(c, out int s2) && table.Cold(s2) is { } gone) DropRunnerJob(world, c, s2, gone);
-                _runners.Remove(id);
+                if (!isCustom) _runners.Remove(id);
+                _rounds.Remove(id);
+                continue;
+            }
+            if (isCustom && !(canMeals && CustomDutyActive(world, id, CustomDutyKind.DeliverMeals))
+                && !(canTidy && CustomDutyActive(world, id, CustomDutyKind.TidyItems)))
+            {
+                DropRunnerJob(world, c, slot, cold);
                 _rounds.Remove(id);
                 continue;
             }
@@ -309,32 +329,35 @@ public sealed partial class FiefdomSystem
             if (!_rounds.TryGetValue(id, out var round))
             {
                 if (PayOf(id).Unpaid > 0) continue;
-                var hungry = NeedMeals(world, town, key, served);
-                if (hungry.Count > 0)
+                if (canMeals)
                 {
-                    round = new Round { To = [.. hungry.Take(MealsPerRound)] };
-                    if (CarriedFood(id, inv) < round.To.Count)
+                    var hungry = NeedMeals(world, town, key, served);
+                    if (hungry.Count > 0)
                     {
-                        var box = TownStock(world, town.Number).FirstOrDefault(b => b.Stock.Items.Any(i => i.IsFood));
-                        if (box.Site is null)
+                        round = new Round { To = [.. hungry.Take(MealsPerRound)] };
+                        if (CarriedFood(id, inv) < round.To.Count)
                         {
-                            if (CarriedFood(id, inv) == 0) round = null;
+                            var box = TownStock(world, town.Number).FirstOrDefault(b => b.Stock.Items.Any(i => i.IsFood));
+                            if (box.Site is null)
+                            {
+                                if (CarriedFood(id, inv) == 0) round = null;
+                            }
+                            else round.Box = box.Site.Id;
                         }
-                        else round.Box = box.Site.Id;
-                    }
-                    if (round is not null)
-                    {
-                        _rounds[id] = round;
-                        served.UnionWith(round.To);
-                        Log($"{cold.Name}: meal round to {string.Join(", ", round.To.Select(t => _residents.TryGetValue(t, out var rn) ? rn.Name : $"prisoner {t}"))}{(round.Box is { } b ? $" via {b}" : "")}");
-                        DecisionSystem.Request(world, slot);
-                        continue;
+                        if (round is not null)
+                        {
+                            _rounds[id] = round;
+                            served.UnionWith(round.To);
+                            Log($"{cold.Name}: meal round to {string.Join(", ", round.To.Select(t => _residents.TryGetValue(t, out var rn) ? rn.Name : $"prisoner {t}"))}{(round.Box is { } b ? $" via {b}" : "")}");
+                            DecisionSystem.Request(world, slot);
+                            continue;
+                        }
                     }
                 }
 
                 // Nobody needs a meal: bring uniform pieces the guards lack from town stock to their armory, then tidy loose items off the
                 // ground into matching town-stock storage.
-                if (cold.InCombat || cold.Medical is not { Incapacitated: false }) continue;
+                if (!canTidy || cold.InCombat || cold.Medical is not { Incapacitated: false }) continue;
                 bool supplyRest = _supplySkip.ContainsKey(id);
                 if (!supplyRest && UnloadRound(world, town, id, inv) is { } unload)
                 {
@@ -607,27 +630,21 @@ public sealed partial class FiefdomSystem
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || table.Cold(slot) is not { IsPlayer: true } cold || wage <= 0) continue;
             var pay = PayOf(id);
-            var bill = _lastBill.GetValueOrDefault(key);
             string name = _residents.TryGetValue(id, out var r) ? r.Name : cold.Name;
-            if (world.Player.Money >= wage)
+            bool wasUnpaid = pay.Unpaid > 0;
+            if (TryPayRoleWage(world, id, key, wage, pay, world.Squads.Find(cold.SquadId), out _, out bool shouldLeave))
             {
-                world.Player.Money -= wage;
-                if (world.Squads.Find(cold.SquadId) is { OwnPurse: true } squad) squad.Money += wage;
-                if (pay.Unpaid > 0) TownOf(key).Tell(world.GameHours, $"{name} was paid and works as a porter again");
-                pay.Unpaid = 0;
-                _lastBill[key] = (bill.Paid + wage, bill.Unpaid);
+                if (wasUnpaid) TownOf(key).Tell(world.GameHours, $"{name} was paid and works as a porter again");
                 continue;
             }
-            pay.Unpaid++;
-            _lastBill[key] = (bill.Paid, bill.Unpaid + 1);
-            if (pay.Unpaid >= 3 && CanLeaveOrEvict(world, id))
+            if (shouldLeave)
             {
-                TownOf(key).Tell(world.GameHours, $"{name} left the town: unpaid three days running");
+                TownOf(key).Tell(world.GameHours, $"{name} left the town: unpaid {pay.Unpaid} day{(pay.Unpaid == 1 ? "" : "s")} running");
                 StopRunner(world, id);
                 _pay.Remove(id);
-                Evict(world, c);
+                Evict(world, c, FiefdomTownEventKind.ResidentLeftUnpaid);
             }
-            else TownOf(key).Tell(world.GameHours, $"{name} went unpaid and stopped porter work");
+            else if (StoppedUnpaid(id, pay.Unpaid)) TownOf(key).Tell(world.GameHours, $"{name} went unpaid and stopped porter work");
         }
     }
 

@@ -105,7 +105,8 @@ public sealed partial class FiefdomSystem
 
     string RoleLabelOf(World world, ulong id) => RoleOf(id) switch
     {
-        TownRole.Guard => "town guard",
+        TownRole.Guard => "patrol guard",
+        TownRole.GateGuard => "gate guard",
         TownRole.Porter => "town porter",
         TownRole.Jailor => "town jailor",
         TownRole.Trader => "town trader",
@@ -114,6 +115,7 @@ public sealed partial class FiefdomSystem
         TownRole.PatrolLeader => "patrol leader",
         TownRole.RoadGuard => "road guard",
         TownRole.Steward => "town steward",
+        TownRole.CustomJob => CustomJobOf(id)?.Name ?? "custom worker",
         TownRole.Post => IsMerchant(world, _holders[id]) ? "shopkeeper" : $"worker ({NameOfPost(world, _holders[id])})",
         TownRole.None => "resident",
     };
@@ -213,6 +215,7 @@ public sealed partial class FiefdomSystem
 
         world.Player.Money -= fee;
         _residents.Remove(id);
+        ClearGuardTracking(world, id);
         _hireTalkId = 0;
         TownOf(resident.Town).Tell(world.GameHours, $"{resident.Name} was hired into your squad for {fee:N0} cats");
         Log($"{resident.Town}: {resident.Name} hired into player squad {target.Name} ({target.Id}) for {fee} cats");

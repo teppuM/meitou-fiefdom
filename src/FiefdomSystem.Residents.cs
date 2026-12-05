@@ -53,10 +53,18 @@ public sealed partial class FiefdomSystem
             if (!squad.ModTags.TryGetValue(ModId, out string? tag) || !tag.StartsWith(HomeTag, StringComparison.Ordinal)) continue;
             if (_lent.TryGetValue(squad.Id, out var lent) && !lent.FiefdomPaysWages) continue;
 
-            int living = squad.Members.Count(m => table.IsAlive(m) && table.TryResolveNext(m, out int s) && table.Cold(s) is { LastingId.IsNone: false } c
-                && _residents.ContainsKey(c.LastingId.Value) && !HasRole(c.LastingId.Value));
-            squad.Money += each * living;
-            if (living > 0) Log($"{squad.Name}: {living} resident(s) without a post paid {each * living} outside income for {days} day(s), purse now {squad.Money}");
+            int living = 0;
+            long totalAdded = 0;
+            foreach (var m in squad.Members)
+            {
+                if (!table.IsAlive(m) || !table.TryResolveNext(m, out int s) || table.Cold(s) is not { LastingId.IsNone: false } c) continue;
+                ulong lid = c.LastingId.Value;
+                if (!_residents.ContainsKey(lid) || HasRole(lid)) continue;
+                living++;
+                totalAdded += each;
+            }
+            squad.Money += totalAdded;
+            if (living > 0) Log($"{squad.Name}: {living} resident(s) without a post paid {totalAdded} outside income for {days} day(s), purse now {squad.Money}");
         }
     }
 
@@ -99,12 +107,49 @@ public sealed partial class FiefdomSystem
             if (table.Cold(slot) is { IsPlayer: true }) continue;
 
             _residents.Remove(id);
+            ClearGuardTracking(world, id);
             _starvingSince.Remove(id);
             var state = TownOf(r.Town);
             state.Leavings.Add(now);
+            string townName = FindTown(world, r.Town)?.Name ?? r.Town;
             state.Tell(now, $"{r.Name} left the town hungry");
-            Log($"{r.Name} left {FindTown(world, r.Town)?.Name ?? r.Town} hungry");
+            EmitTownEvent(world, FiefdomTownEventKind.ResidentLeftHungry, r.Town, townName, actorLastingId: id, detail: r.Name);
+            Log($"{r.Name} left {townName} hungry");
             _dirty = true;
         }
     }
+
+    /// <summary>
+    /// Adjusts a resident's daily or shift wage for any registered external behavior provider.
+    /// </summary>
+    internal long TraitWage(ulong lid, long baseWage, World? world = null, string townKey = "")
+    {
+        if (baseWage <= 0) return baseWage;
+        long wage = baseWage;
+        if (world is not null && FiefdomApi.HasBehaviorProviders)
+        {
+            var ext = ExternalBehaviorOf(world, lid, townKey);
+            if (ext.WagePercent != 100) wage = Math.Max(1, wage * ext.WagePercent / 100);
+        }
+        return wage;
+    }
+
+    /// <summary>
+    /// How many consecutive unpaid days before this resident leaves town (3 by default), adjusted by any registered external behavior provider.
+    /// </summary>
+    internal int UnpaidLeaveDays(ulong lid, World? world = null, string townKey = "")
+    {
+        int days = 3;
+        if (world is not null && FiefdomApi.HasBehaviorProviders)
+        {
+            var ext = ExternalBehaviorOf(world, lid, townKey);
+            if (ext.UnpaidPatienceDaysDelta != 0) days = Math.Max(1, days + ext.UnpaidPatienceDaysDelta);
+        }
+        return days;
+    }
+
+    /// <summary>
+    /// Whether this resident has stopped working due to unpaid wages.
+    /// </summary>
+    internal bool StoppedUnpaid(ulong lid, int unpaidDays) => unpaidDays >= 1;
 }

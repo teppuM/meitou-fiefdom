@@ -550,26 +550,16 @@ public sealed partial class FiefdomSystem
             }
             if (!ShouldFiefdomPay(world, id)) continue;
             var pay = PayOf(id);
-            var bill = _lastBill.GetValueOrDefault(key);
-            if (world.Player.Money >= wage)
+            if (!TryPayRoleWage(world, id, key, wage, pay, world.Squads.Find(cold.SquadId), out _, out bool shouldLeave))
             {
-                world.Player.Money -= wage;
-                if (world.Squads.Find(cold.SquadId) is { } sq) sq.Money += wage;
-                pay.Unpaid = 0;
-                _lastBill[key] = (bill.Paid + wage, bill.Unpaid);
-            }
-            else
-            {
-                pay.Unpaid++;
-                _lastBill[key] = (bill.Paid, bill.Unpaid + 1);
-                if (pay.Unpaid >= 3 && CanLeaveOrEvict(world, id))
+                if (shouldLeave)
                 {
-                    TownOf(key).Tell(world.GameHours, $"{r.Name} left the town: unpaid three days running");
+                    TownOf(key).Tell(world.GameHours, $"{r.Name} left the town: unpaid {pay.Unpaid} day{(pay.Unpaid == 1 ? "" : "s")} running");
                     StopHandler(world, id);
                     _pay.Remove(id);
-                    Evict(world, c);
+                    Evict(world, c, FiefdomTownEventKind.ResidentLeftUnpaid);
                 }
-                else
+                else if (StoppedUnpaid(id, pay.Unpaid))
                 {
                     TownOf(key).Tell(world.GameHours, $"{r.Name} went unpaid and stopped working");
                 }
@@ -1133,25 +1123,37 @@ public sealed partial class FiefdomSystem
         return CharacterId.None;
     }
 
+    readonly List<(ulong Id, string Key, bool IsCustom)> _handlerStepScratch = [];
+
     void StepHandlers(World world)
     {
-        if (_handlers.Count == 0) return;
+        if (_handlers.Count == 0 && _customJobHolders.Count == 0) return;
+        _handlerStepScratch.Clear();
+        foreach (var (hid, hkey) in _handlers) _handlerStepScratch.Add((hid, hkey, false));
+        foreach (var (cid, _) in _customJobHolders)
+            if (HasCustomDuty(cid, CustomDutyKind.BeastHandler) && _residents.TryGetValue(cid, out var cr))
+                _handlerStepScratch.Add((cid, cr.Town, true));
+        if (_handlerStepScratch.Count == 0) return;
+
         var table = world.Characters;
-        foreach (var (id, key) in _handlers.ToList())
+        foreach (var (id, key, isCustom) in _handlerStepScratch)
         {
-            if (!_residents.ContainsKey(id)) { _handlers.Remove(id); _handlerRounds.Remove(id); continue; }
+            if (!_residents.ContainsKey(id)) { if (!isCustom) _handlers.Remove(id); _handlerRounds.Remove(id); continue; }
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive
                 || table.Cold(slot) is not { IsPlayer: true, Medical.Dead: false } cold)
             {
-                _handlers.Remove(id);
+                if (!isCustom) _handlers.Remove(id);
                 _handlerRounds.Remove(id);
                 continue;
             }
-            if (_pay.GetValueOrDefault(id)?.Unpaid > 0)
+            if (_pay.GetValueOrDefault(id)?.Unpaid > 0 || (isCustom && !CustomDutyActive(world, id, CustomDutyKind.BeastHandler)))
             {
-                // Unpaid: stop now, mid-round too, rather than stand frozen in the job until paid.
+                // Unpaid or off shift: stop now, mid-round too, rather than stand frozen in the job.
                 if (_handlerRounds.ContainsKey(id)) EndHandlerRound(world, id, slot, cold);
+                if (isCustom)
+                    for (int ji = cold.Jobs.Count - 1; ji >= 0; ji--)
+                        if (cold.Jobs[ji].Type == (TaskType)BeastHandlerRow) cold.Jobs.RemoveAt(ji);
                 continue;
             }
             if (cold.InCombat || cold.Medical.Incapacitated) continue;

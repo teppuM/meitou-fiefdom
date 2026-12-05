@@ -37,6 +37,15 @@ else if (cmd == "show")
         : db.Records.Values.Where(r => string.Equals(r.Name, key, StringComparison.OrdinalIgnoreCase)).ToList();
     foreach (var r in found) Show(r);
 }
+else if (cmd == "building-meshes")
+{
+    // One tab-separated line per mesh of every building: building id, building name, list, group value, part name, mesh path.
+    foreach (var b in db.OfType(FcsRecordType.Building).OrderBy(r => r.Name, StringComparer.Ordinal))
+        foreach (string list in new[] { "parts", "interior", "interior mask" })
+            foreach (var re in b.GetReferences(list))
+                if (db.Find(re.TargetStringId) is { } part)
+                    Console.WriteLine($"{b.StringId}	{b.Name}	{list}	{re.Values.Value0}	{part.Name}	{part.GetPath("phs or mesh")}");
+}
 else if (cmd == "refs")
 {
     string target = argv[1];
@@ -130,6 +139,7 @@ void Show(GameRecord r)
     foreach (var (k, v) in r.Ints.OrderBy(p => p.Key)) Console.WriteLine($"  i {k} = {v}");
     foreach (var (k, v) in r.Floats.OrderBy(p => p.Key)) Console.WriteLine($"  f {k} = {v}");
     foreach (var (k, v) in r.Strings.OrderBy(p => p.Key)) Console.WriteLine($"  s {k} = {v}");
+    foreach (var (k, v) in r.Filenames.OrderBy(p => p.Key)) Console.WriteLine($"  file {k} = {v}");
     foreach (string list in r.ReferenceLists.OrderBy(l => l))
         foreach (var re in r.GetReferences(list))
         {

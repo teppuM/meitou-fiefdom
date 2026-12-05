@@ -105,8 +105,86 @@ public sealed record LendSquadCommand(int SquadId, int Town, LendRole Role, Lend
 public sealed record TakeBackSquadCommand(int SquadId, string Reason = "recalled") : SimCommand;
 
 /// <summary>
-/// Public entry points for other code mods integrating with Fiefdom: registering custom work post kinds, registering lender callbacks, and
-/// lending or recalling squads.
+/// Notable town life events broadcast to external code mods registered via <see cref="FiefdomApi.RegisterTownEventListener"/>.
+/// </summary>
+public enum FiefdomTownEventKind : byte
+{
+    SettlerAdmitted = 0,
+    ResidentEvicted = 1,
+    ResidentLeftUnpaid = 2,
+    ResidentLeftHungry = 3,
+    RaidMuster = 4,
+    CaravanDeparted = 7,
+    CaravanReturned = 8,
+    VisitorGroupArrived = 9,
+}
+
+/// <summary>
+/// Immutable payload describing one town event broadcast to registered <see cref="ITownEventListener"/> implementations.
+/// </summary>
+public readonly record struct FiefdomTownEvent(
+    FiefdomTownEventKind Kind,
+    string TownKey,
+    string TownName,
+    ulong ActorLastingId = 0,
+    ulong TargetLastingId = 0,
+    string Detail = "");
+
+/// <summary>
+/// Read-only snapshot of a Fiefdom town resident exposed to external code mods.
+/// </summary>
+public sealed record ResidentSummary(
+    ulong LastingId,
+    string TownKey,
+    string HomeSiteId,
+    string Name,
+    bool IsGuard,
+    bool IsSteward,
+    bool IsCaptain);
+
+/// <summary>
+/// Listener interface for external code mods observing Fiefdom town events. Every call is guarded so a throwing listener is logged
+/// and never interrupts Fiefdom.
+/// </summary>
+public interface ITownEventListener
+{
+    void OnTownEvent(World world, in FiefdomTownEvent ev);
+}
+
+/// <summary>
+/// Integer-deterministic behavior modifiers returned by an external <see cref="IBehaviorProvider"/> to steer how a resident
+/// responds to wages and unpaid patience without Fiefdom coupling to any specific personality mod.
+/// </summary>
+public sealed record ResidentBehaviorModifiers
+{
+    public static readonly ResidentBehaviorModifiers Default = new();
+
+    public int WagePercent { get; init; } = 100;
+    public int UnpaidPatienceDaysDelta { get; init; } = 0;
+
+    public ResidentBehaviorModifiers() { }
+
+    public ResidentBehaviorModifiers(int wagePercent = 100, int unpaidPatienceDaysDelta = 0)
+    {
+        WagePercent = wagePercent;
+        UnpaidPatienceDaysDelta = unpaidPatienceDaysDelta;
+    }
+}
+
+/// <summary>
+/// Provider interface allowing an external character-behavior mod to modulate Fiefdom's resident behaviors.
+/// </summary>
+public interface IBehaviorProvider
+{
+    /// <summary>
+    /// Returns integer behavior modifiers for <paramref name="lastingId"/> in <paramref name="townKey"/>.
+    /// </summary>
+    ResidentBehaviorModifiers GetModifiers(World world, ulong lastingId, string townKey) => ResidentBehaviorModifiers.Default;
+}
+
+/// <summary>
+/// Public entry points for other code mods integrating with Fiefdom: registering custom work post kinds, registering lender callbacks,
+/// lending or recalling squads, observing town events, querying residents, and steering resident behavior modifiers.
 /// </summary>
 public static class FiefdomApi
 {
@@ -114,6 +192,10 @@ public static class FiefdomApi
     static readonly List<FiefdomJobKind> s_jobKinds = [];
     static readonly Dictionary<string, FiefdomJobKind> s_jobKindsById = new(StringComparer.Ordinal);
     static readonly Dictionary<string, ILendCallbacks> s_lenders = new(StringComparer.Ordinal);
+    static readonly List<(string Id, ITownEventListener Listener)> s_eventListeners = [];
+    static readonly List<(string Id, IBehaviorProvider Provider)> s_behaviorProviders = [];
+    static volatile bool s_hasEventListeners;
+    static volatile bool s_hasBehaviorProviders;
     static readonly ConditionalWeakTable<World, FiefdomSystem> s_systems = [];
 
     /// <summary>
@@ -227,5 +309,105 @@ public static class FiefdomApi
     {
         ArgumentNullException.ThrowIfNull(world);
         return SystemOf(world) is { } sys ? sys.EffectiveTitle(titleKey) : JobTitle.Empty;
+    }
+
+    /// <summary>
+    /// Registers an <see cref="ITownEventListener"/> to receive notable Fiefdom town events (admissions, evictions, unpaid/hungry departures,
+    /// raid musters, caravans, and visitor arrivals). Call once during mod initialization.
+    /// </summary>
+    public static void RegisterTownEventListener(string listenerId, ITownEventListener listener)
+    {
+        if (string.IsNullOrWhiteSpace(listenerId)) throw new ArgumentException("Listener id is required.", nameof(listenerId));
+        ArgumentNullException.ThrowIfNull(listener);
+        lock (s_gate)
+        {
+            s_eventListeners.RemoveAll(e => string.Equals(e.Id, listenerId, StringComparison.Ordinal));
+            s_eventListeners.Add((listenerId, listener));
+            s_hasEventListeners = s_eventListeners.Count > 0;
+        }
+    }
+
+    /// <summary>
+    /// Unregisters a previously registered <see cref="ITownEventListener"/>.
+    /// </summary>
+    public static bool UnregisterTownEventListener(string listenerId)
+    {
+        if (string.IsNullOrWhiteSpace(listenerId)) return false;
+        lock (s_gate)
+        {
+            int removed = s_eventListeners.RemoveAll(e => string.Equals(e.Id, listenerId, StringComparison.Ordinal));
+            s_hasEventListeners = s_eventListeners.Count > 0;
+            return removed > 0;
+        }
+    }
+
+    /// <summary>
+    /// Registers an <see cref="IBehaviorProvider"/> to modulate resident behavior (wages, unpaid patience).
+    /// </summary>
+    public static void RegisterBehaviorProvider(string providerId, IBehaviorProvider provider)
+    {
+        if (string.IsNullOrWhiteSpace(providerId)) throw new ArgumentException("Provider id is required.", nameof(providerId));
+        ArgumentNullException.ThrowIfNull(provider);
+        lock (s_gate)
+        {
+            s_behaviorProviders.RemoveAll(p => string.Equals(p.Id, providerId, StringComparison.Ordinal));
+            s_behaviorProviders.Add((providerId, provider));
+            s_hasBehaviorProviders = s_behaviorProviders.Count > 0;
+        }
+    }
+
+    /// <summary>
+    /// Unregisters a previously registered <see cref="IBehaviorProvider"/>.
+    /// </summary>
+    public static bool UnregisterBehaviorProvider(string providerId)
+    {
+        if (string.IsNullOrWhiteSpace(providerId)) return false;
+        lock (s_gate)
+        {
+            int removed = s_behaviorProviders.RemoveAll(p => string.Equals(p.Id, providerId, StringComparison.Ordinal));
+            s_hasBehaviorProviders = s_behaviorProviders.Count > 0;
+            return removed > 0;
+        }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="lastingId"/> is currently a resident of any Fiefdom town. Call on the simulation thread.
+    /// </summary>
+    public static bool IsTownResident(World world, ulong lastingId)
+    {
+        ArgumentNullException.ThrowIfNull(world);
+        return SystemOf(world) is { } sys && sys.IsTownResident(lastingId);
+    }
+
+    /// <summary>
+    /// Returns a read-only summary of the Fiefdom resident with <paramref name="lastingId"/>, or null if not a town resident.
+    /// Call on the simulation thread.
+    /// </summary>
+    public static ResidentSummary? GetResident(World world, ulong lastingId)
+    {
+        ArgumentNullException.ThrowIfNull(world);
+        return SystemOf(world)?.GetResidentSummary(lastingId);
+    }
+
+    /// <summary>
+    /// Returns read-only summaries of all living residents belonging to <paramref name="townKey"/>. Call on the simulation thread.
+    /// </summary>
+    public static IReadOnlyList<ResidentSummary> GetTownResidents(World world, string townKey)
+    {
+        ArgumentNullException.ThrowIfNull(world);
+        return SystemOf(world) is { } sys ? sys.GetTownResidentSummaries(townKey) : [];
+    }
+
+    internal static bool HasTownEventListeners => s_hasEventListeners;
+    internal static bool HasBehaviorProviders => s_hasBehaviorProviders;
+
+    internal static (string Id, ITownEventListener Listener)[] SnapshotEventListeners()
+    {
+        lock (s_gate) return [.. s_eventListeners];
+    }
+
+    internal static (string Id, IBehaviorProvider Provider)[] SnapshotBehaviorProviders()
+    {
+        lock (s_gate) return [.. s_behaviorProviders];
     }
 }

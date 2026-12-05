@@ -91,20 +91,26 @@ public sealed partial class FiefdomSystem
         if (world.Buildings.FindTown(townNumber) is not { } town || !IsFiefdom(world, town) || KeyOf(town) is not { } key) return false;
 
         BuildSite? homeSite = null;
-        bool gateDuty = false;
         if (role == LendRole.Guards)
         {
             var houses = Guardhouses(world, town);
             var picked = !string.IsNullOrEmpty(terms.PreferredBuildingId)
                 ? houses.Find(h => h.Site.Id == terms.PreferredBuildingId)
                 : houses.FirstOrDefault(h => h.Free > 0) ?? houses.FirstOrDefault();
-            if (picked is null)
+            if (picked is not null) homeSite = picked.Site;
+            else
             {
-                Log($"{town.Name}: cannot lend guard squad {squadId} from {terms.LenderId}: no guardhouse available");
-                return false;
+                var homes = Homes(world, town);
+                var fallback = !string.IsNullOrEmpty(terms.PreferredBuildingId)
+                    ? homes.Find(h => h.Site.Id == terms.PreferredBuildingId)
+                    : homes.FirstOrDefault(h => h.Free > 0) ?? homes.FirstOrDefault();
+                if (fallback is null)
+                {
+                    Log($"{town.Name}: cannot lend guard squad {squadId} from {terms.LenderId}: no guardhouse or home available");
+                    return false;
+                }
+                homeSite = fallback.Site;
             }
-            homeSite = picked.Site;
-            gateDuty = picked.Gate;
         }
         else
         {
@@ -139,7 +145,7 @@ public sealed partial class FiefdomSystem
 
         squad.ModTags[ModId] = (role == LendRole.Guards ? GuardTag : HomeTag) + homeSite.Id;
         squad.ModTags[LentTagKey] = lentKey.ToString();
-        string package = role == LendRole.Guards ? (gateDuty ? GatePackage : PatrolPackage) : ResidentPackage;
+        string package = role == LendRole.Guards ? PatrolPackage : ResidentPackage;
         List<SimCommand> ai = [new SetSquadAutonomy(squad.Id, true, Independent: true, Owner: ModId) { Tick = world.Tick }];
         if (_data.Db.Find(package) is not null) ai.Add(new ChangeAi(squad.Id, package) { Tick = world.Tick });
         ai.Add(new SetSquadHome(squad.Id, homeSite.Id) { Tick = world.Tick });
@@ -155,6 +161,8 @@ public sealed partial class FiefdomSystem
             if (SquadRegistry.IsAnimal(cold)) continue;
             ulong lastingId = world.LastingIds.GetOrGive(m).Value;
             _residents[lastingId] = new Resident(key, homeSite.Id, world.GameHours, cold.Name, FromPlayer: false);
+            if (role == LendRole.Guards) _patrolGuards[lastingId] = key;
+            EmitTownEvent(world, FiefdomTownEventKind.SettlerAdmitted, key, town.Name, actorLastingId: lastingId, detail: cold.Name);
             added++;
         }
 
@@ -191,6 +199,9 @@ public sealed partial class FiefdomSystem
                 _kitWalking.Remove(id);
                 DropGiven(world, id);
                 _residents.Remove(id);
+                _patrolGuards.Remove(id);
+                _gateGuards.Remove(id);
+                _patrolWalks.Remove(id);
             }
 
             squad.ModTags.Remove(ModId);
@@ -363,4 +374,96 @@ public sealed partial class FiefdomSystem
     /// </summary>
     static long ShiftWageOf(PostHolder holder) =>
         FiefdomApi.FindJobKind(holder.CustomKind)?.WagePerShift ?? FiefdomSettings.Current.WagePerShift;
+
+    /// <summary>
+    /// Broadcasts a notable town event to all registered <see cref="ITownEventListener"/> implementations (zero allocation when none exist).
+    /// </summary>
+    internal static void EmitTownEvent(
+        World world,
+        FiefdomTownEventKind kind,
+        string townKey,
+        string townName,
+        ulong actorLastingId = 0,
+        ulong targetLastingId = 0,
+        string detail = "")
+    {
+        if (!FiefdomApi.HasTownEventListeners) return;
+        var ev = new FiefdomTownEvent(kind, townKey, townName, actorLastingId, targetLastingId, detail);
+        foreach (var (id, listener) in FiefdomApi.SnapshotEventListeners())
+        {
+            try { listener.OnTownEvent(world, in ev); }
+            catch (Exception ex) { Log($"town event listener {id} threw on {kind}: {ex.Message}"); }
+        }
+    }
+
+    /// <summary>
+    /// Queries registered <see cref="IBehaviorProvider"/> implementations for integer behavior modifiers (fast default when none exist).
+    /// </summary>
+    internal static ResidentBehaviorModifiers ExternalBehaviorOf(World world, ulong lastingId, string townKey)
+    {
+        if (!FiefdomApi.HasBehaviorProviders || lastingId == 0) return ResidentBehaviorModifiers.Default;
+        long wagePct = 100;
+        int patienceDelta = 0;
+        foreach (var (id, provider) in FiefdomApi.SnapshotBehaviorProviders())
+        {
+            try
+            {
+                var m = provider.GetModifiers(world, lastingId, townKey) ?? ResidentBehaviorModifiers.Default;
+                wagePct = Math.Min(100_000L, wagePct * Math.Clamp(m.WagePercent, 25, 300) / 100);
+                patienceDelta += Math.Clamp(m.UnpaidPatienceDaysDelta, -2, 10);
+            }
+            catch (Exception ex)
+            {
+                Log($"behavior provider {id} threw for {lastingId}: {ex.Message}");
+            }
+        }
+        return new ResidentBehaviorModifiers(
+            Math.Clamp((int)wagePct, 25, 300),
+            Math.Clamp(patienceDelta, -2, 10));
+    }
+
+    /// <summary>
+    /// Whether <paramref name="lastingId"/> is currently a resident of any Fiefdom town.
+    /// </summary>
+    internal bool IsTownResident(ulong lastingId) => lastingId != 0 && _residents.ContainsKey(lastingId);
+
+    /// <summary>
+    /// Returns a read-only summary for one Fiefdom town resident, or null if not registered.
+    /// </summary>
+    internal ResidentSummary? GetResidentSummary(ulong lastingId)
+    {
+        if (lastingId == 0 || !_residents.TryGetValue(lastingId, out var r)) return null;
+        var state = _towns.GetValueOrDefault(r.Town);
+        return new ResidentSummary(
+            lastingId,
+            r.Town,
+            r.Home,
+            r.Name,
+            IsGuardOrCustomGuard(lastingId),
+            state is not null && state.Steward == lastingId,
+            state is not null && state.Captain == lastingId);
+    }
+
+    /// <summary>
+    /// Returns read-only summaries for all residents belonging to <paramref name="townKey"/>.
+    /// </summary>
+    internal IReadOnlyList<ResidentSummary> GetTownResidentSummaries(string townKey)
+    {
+        if (string.IsNullOrEmpty(townKey)) return [];
+        var state = _towns.GetValueOrDefault(townKey);
+        var list = new List<ResidentSummary>();
+        foreach (var (lid, r) in _residents)
+        {
+            if (r.Town != townKey) continue;
+            list.Add(new ResidentSummary(
+                lid,
+                r.Town,
+                r.Home,
+                r.Name,
+                IsGuardOrCustomGuard(lid),
+                state is not null && state.Steward == lid,
+                state is not null && state.Captain == lid));
+        }
+        return list;
+    }
 }

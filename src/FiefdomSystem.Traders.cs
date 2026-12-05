@@ -396,28 +396,16 @@ public sealed partial class FiefdomSystem
             if (world.Squads.Find(cold.SquadId) is not { OwnPurse: true } squad) continue;
 
             var pay = PayOf(id);
-            long owed = wage;
-            if (world.Player.Money >= owed)
+            if (!TryPayRoleWage(world, id, key, wage, pay, squad, out _, out bool shouldLeave))
             {
-                world.Player.Money -= owed;
-                squad.Money += owed;
-                pay.Unpaid = 0;
-                var bill = _lastBill.GetValueOrDefault(key);
-                _lastBill[key] = (bill.Paid + owed, bill.Unpaid);
-            }
-            else
-            {
-                pay.Unpaid++;
-                var bill = _lastBill.GetValueOrDefault(key);
-                _lastBill[key] = (bill.Paid, bill.Unpaid + 1);
-                if (pay.Unpaid >= 3 && CanLeaveOrEvict(world, id))
+                if (shouldLeave)
                 {
-                    TownOf(key).Tell(world.GameHours, $"{r.Name} left the town: unpaid three days running");
+                    TownOf(key).Tell(world.GameHours, $"{r.Name} left the town: unpaid {pay.Unpaid} day{(pay.Unpaid == 1 ? "" : "s")} running");
                     StopCaravanGuard(world, id);
                     _pay.Remove(id);
-                    Evict(world, c);
+                    Evict(world, c, FiefdomTownEventKind.ResidentLeftUnpaid);
                 }
-                else
+                else if (StoppedUnpaid(id, pay.Unpaid))
                 {
                     TownOf(key).Tell(world.GameHours, $"{r.Name} went unpaid and stopped working");
                 }
@@ -461,28 +449,16 @@ public sealed partial class FiefdomSystem
             if (world.Squads.Find(cold.SquadId) is not { OwnPurse: true } squad) continue;
 
             var pay = PayOf(id);
-            long owed = wage;
-            if (world.Player.Money >= owed)
+            if (!TryPayRoleWage(world, id, key, wage, pay, squad, out _, out bool shouldLeave))
             {
-                world.Player.Money -= owed;
-                squad.Money += owed;
-                pay.Unpaid = 0;
-                var bill = _lastBill.GetValueOrDefault(key);
-                _lastBill[key] = (bill.Paid + owed, bill.Unpaid);
-            }
-            else
-            {
-                pay.Unpaid++;
-                var bill = _lastBill.GetValueOrDefault(key);
-                _lastBill[key] = (bill.Paid, bill.Unpaid + 1);
-                if (pay.Unpaid >= 3 && CanLeaveOrEvict(world, id))
+                if (shouldLeave)
                 {
-                    TownOf(key).Tell(world.GameHours, $"{r.Name} left the town: unpaid three days running");
+                    TownOf(key).Tell(world.GameHours, $"{r.Name} left the town: unpaid {pay.Unpaid} day{(pay.Unpaid == 1 ? "" : "s")} running");
                     StopTrader(world, id);
                     _pay.Remove(id);
-                    Evict(world, c);
+                    Evict(world, c, FiefdomTownEventKind.ResidentLeftUnpaid);
                 }
-                else
+                else if (StoppedUnpaid(id, pay.Unpaid))
                 {
                     TownOf(key).Tell(world.GameHours, $"{r.Name} went unpaid and stopped working");
                 }
@@ -677,7 +653,7 @@ public sealed partial class FiefdomSystem
                         bool hasStock = FindSurplusForTrader(world, town, state, state.TraderGoods) is not null;
                         bool hasBag = (cold.Inventory is { } tinv && CountBackpackTradeGoods(tinv, state.TraderGoods) > 0)
                             || CountInTownPackAnimalCargo(world, town, state, id) > 0;
-                        if (CaravanLedBy(id) is not { Approved: true })
+                        if (CaravanLedBy(id) is not { Approved: true } caravan)
                         {
                             // Held: the caravan waits at home until the player sends it out.
                         }
@@ -1268,6 +1244,7 @@ public sealed partial class FiefdomSystem
                 WalkTraderTo(world, slot, cold, trip.DestinationPos);
                 trip.LastWalkTick = world.Tick;
                 state.Tell(world.GameHours, $"{cold.Name} set out for {trip.DestinationName} with {totalUnits} trade goods");
+                EmitTownEvent(world, FiefdomTownEventKind.CaravanDeparted, state.Key, town.Name, actorLastingId: id, detail: trip.DestinationName);
                 Log($"{town.Name}: trader {cold.Name} outbound to {trip.DestinationName} ({totalUnits} units, {dist:0}u away)");
                 break;
 
@@ -1597,6 +1574,7 @@ public sealed partial class FiefdomSystem
                 if (distHome <= MathF.Max(town.Radius, 180f) || (cold.WalkEnd == WalkEnd.Finished && distHome <= MathF.Max(town.Radius + 150f, 350f)))
                 {
                     state.Tell(world.GameHours, $"{cold.Name} returned home from {trip.DestinationName}");
+                    EmitTownEvent(world, FiefdomTownEventKind.CaravanReturned, state.Key, town.Name, actorLastingId: id, detail: trip.DestinationName);
                     Log($"{town.Name}: trader {cold.Name} returned from {trip.DestinationName}");
                     _traderTrips.Remove(id);
                     _traderCooldown[id] = world.GameHours + TraderCooldownHours;

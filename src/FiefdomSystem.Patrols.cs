@@ -1228,27 +1228,18 @@ public sealed partial class FiefdomSystem
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || table.Cold(slot) is not { } cold) continue;
             if (world.Squads.Find(cold.SquadId) is not { OwnPurse: true } squad) continue;
             var pay = PayOf(id);
-            if (world.Player.Money >= wage)
+            if (!TryPayRoleWage(world, id, key, wage, pay, squad, out _, out bool shouldLeave))
             {
-                world.Player.Money -= wage;
-                squad.Money += wage;
-                pay.Unpaid = 0;
-                var bill = _lastBill.GetValueOrDefault(key);
-                _lastBill[key] = (bill.Paid + wage, bill.Unpaid);
-                continue;
+                if (shouldLeave)
+                {
+                    TownOf(key).Tell(world.GameHours, $"{r.Name} left the town: unpaid {pay.Unpaid} day{(pay.Unpaid == 1 ? "" : "s")} running");
+                    if (leader) StopPatrolLeader(world, id);
+                    else StopRoadGuard(world, id);
+                    _pay.Remove(id);
+                    Evict(world, c, FiefdomTownEventKind.ResidentLeftUnpaid);
+                }
+                else if (StoppedUnpaid(id, pay.Unpaid)) TownOf(key).Tell(world.GameHours, $"{r.Name} went unpaid and stopped working");
             }
-            pay.Unpaid++;
-            var unpaid = _lastBill.GetValueOrDefault(key);
-            _lastBill[key] = (unpaid.Paid, unpaid.Unpaid + 1);
-            if (pay.Unpaid >= 3 && CanLeaveOrEvict(world, id))
-            {
-                TownOf(key).Tell(world.GameHours, $"{r.Name} left the town: unpaid three days running");
-                if (leader) StopPatrolLeader(world, id);
-                else StopRoadGuard(world, id);
-                _pay.Remove(id);
-                Evict(world, c);
-            }
-            else TownOf(key).Tell(world.GameHours, $"{r.Name} went unpaid and stopped working");
         }
     }
 

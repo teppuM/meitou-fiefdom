@@ -77,7 +77,8 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// Whether a resident carries their own first aid kit on duty (town guards, caravan guards, and town traders).
     /// </summary>
-    bool CarriesKitOnDuty(ulong id) => IsGuard(id) || _caravanGuards.ContainsKey(id) || _traders.ContainsKey(id);
+    bool CarriesKitOnDuty(ulong id) => IsGuard(id) || _caravanGuards.ContainsKey(id) || _traders.ContainsKey(id)
+        || IsGuardClassCustomHolder(id) || HasCustomDuty(id, CustomDutyKind.FirstAid);
 
     /// <summary>
     /// The first aid kits a town keeps in stock for its guards, caravan crew, and residents: two for each town guard, plus one for each
@@ -606,7 +607,7 @@ public sealed partial class FiefdomSystem
             bool robot = IsRobot(cold);
             if (!WantsBedHeal(world, cold, robot)) continue;
 
-            var bed = FindFreeHealingBed(world, town, r, robot, claimedBeds);
+            var bed = FindFreeHealingBed(world, town, r, id, robot, claimedBeds);
             if (bed is null) continue;
 
             var res = world.GiveOrder(c, TaskType.UseBed, site: bed.Id);
@@ -690,8 +691,13 @@ public sealed partial class FiefdomSystem
     /// Repair Bed, Guest inn, or unmarked private player house).</item>
     /// </list>
     /// </summary>
-    Fixture? FindFreeHealingBed(World world, PlayerTown town, Resident r, bool robot, HashSet<string> claimedBeds)
+    Fixture? FindFreeHealingBed(World world, PlayerTown town, Resident r, ulong residentId, bool robot, HashSet<string> claimedBeds)
     {
+        if (!robot && FindFreeAssignedBed(world, residentId, claimedBeds) is { } assigned
+            && world.Buildings.Find(assigned.Building) is { } assignedSite
+            && TownOf(world, assignedSite) == town.Number)
+            return assigned;
+
         Fixture? fallback = null;
         string? fallbackId = null;
         Fixture? preferred = null;
@@ -700,6 +706,8 @@ public sealed partial class FiefdomSystem
         foreach (var site in world.Buildings.All)
         {
             if (!site.Complete || site.Destroyed || site.Ruined || site.Owner != world.Player.Faction) continue;
+            if (IsBedForbidden(site.Id)) continue;
+            if (!robot && !IsBedAllowedFor(site.Id, residentId)) continue;
             if (TownOf(world, site) != town.Number) continue;
             if (world.Fixtures.Find(site.Id + "@bed0") is not { Kind: FixtureKind.Bed, Occupant.IsNone: true } bed) continue;
             if (claimedBeds.Contains(bed.Id)) continue;
