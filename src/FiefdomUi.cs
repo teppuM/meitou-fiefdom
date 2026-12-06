@@ -1204,7 +1204,7 @@ sealed class FiefdomUi : IUiExtension
         var visLines = WrapText(visNote, maxVisChars).ToList();
         float summaryH = 128f + Math.Max(1, visLines.Count) * 18f;
         var summary = MakeCard(keys, "ov-summary", "TOWN SUMMARY", town.Region, 0f, y, colW, summaryH);
-        int totalPlaces = town.Lines.Sum(l => l.Kind is PostKind.CaravanGuard or PostKind.RoadGuard ? l.Holders.Count : l.Capacity);
+        int totalPlaces = town.Lines.Sum(l => l.Capacity == int.MaxValue || l.Kind is PostKind.CaravanGuard or PostKind.RoadGuard ? l.Holders.Count : l.Capacity);
         int filledPlaces = town.Lines.Sum(l => l.Holders.Count);
         float sy = 28f;
         sy = AddKvRow(summary, keys, "ov-s-bld", sy, 0, "Buildings", $"{counts.Buildings} ({counts.Homes} homes, {counts.Storehouses} storehouses)");
