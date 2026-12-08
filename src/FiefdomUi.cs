@@ -13,7 +13,8 @@ namespace Fiefdom;
 /// switches it between town stock and the player's own. A notice at the top of the screen asks about a group waiting at a town while the window is
 /// closed. Right-clicking one of the player's characters in a town offers Make steward (or Stop being steward), and a resident offers Evict, which
 /// asks first. Everything here runs on the interface's thread: it reads only <see cref="FiefdomSystem.View"/> and the contexts it is given, and
-/// changes the world only by queueing commands.
+/// changes the world only by queueing commands. Other code mods may reshape the window (its tabs and any of its nodes) and the building buttons
+/// through <see cref="FiefdomWindow"/>; with no hook registered, all of it is built exactly as described here.
 /// </summary>
 sealed class FiefdomUi : IUiExtension
 {
@@ -29,7 +30,7 @@ sealed class FiefdomUi : IUiExtension
     /// <summary>
     /// The scale Fiefdom's layout is drawn at: the interface scale, never below 1 (below 1 the game's text does not shrink with it).
     /// </summary>
-    static float G => float.IsFinite(UiScale) ? Math.Max(1f, UiScale) : 1f;
+    internal static float G => float.IsFinite(UiScale) ? Math.Max(1f, UiScale) : 1f;
 
     /// <summary>
     /// A length laid out for a 1080-line screen, at the drawn scale: its pixels scaled, its share of the parent kept.
@@ -39,12 +40,12 @@ sealed class FiefdomUi : IUiExtension
     /// <summary>
     /// <paramref name="pixels"/> laid out for a 1080-line screen, at the drawn scale.
     /// </summary>
-    static float Px(float pixels) => pixels * G;
+    internal static float Px(float pixels) => pixels * G;
 
     /// <summary>
     /// A placement laid out for a 1080-line screen (the same arguments as <see cref="UiPlacement"/>'s), at the drawn scale.
     /// </summary>
-    static UiPlacement P(UiLength Width, UiLength Height, UiLength Left = default, UiLength Top = default, UiLength? Right = null,
+    internal static UiPlacement P(UiLength Width, UiLength Height, UiLength Left = default, UiLength Top = default, UiLength? Right = null,
         UiLength? Bottom = null) => new(Sc(Width), Sc(Height), Sc(Left), Sc(Top), Right is { } r ? Sc(r) : null, Bottom is { } b ? Sc(b) : null);
 
     /// <summary>
@@ -67,16 +68,19 @@ sealed class FiefdomUi : IUiExtension
     sealed record Confirm(CharacterId Character, string Name, string Town);
 
     /// <summary>
-    /// The open window and its tab, and the eviction asked about; null when closed. Set and read on the interface's thread.
+    /// The open window and its tab (by tab id, so it holds when the window hooks reorder the tabs), and the eviction asked about; null when closed.
+    /// Set and read on the interface's thread.
     /// </summary>
     static Window? s_window;
-    static int s_tab;
+    static string s_tabId = FiefdomWindow.OverviewTab;
     static Confirm? s_confirm;
 
     /// <summary>
-    /// The five top-level tabs' names.
+    /// The five top-level tabs' names, and their ids in the same order.
     /// </summary>
     static readonly string[] Tabs = ["Overview", "Work", "Residents", "Settlers", "Policies"];
+    static readonly string[] TabIds =
+        [FiefdomWindow.OverviewTab, FiefdomWindow.WorkTab, FiefdomWindow.ResidentsTab, FiefdomWindow.SettlersTab, FiefdomWindow.PoliciesTab];
 
     /// <summary>
     /// Work tab state: search query, occupancy filter (0 All, 1 Open, 2 Assigned), sort mode (0 By Type, 1 Alphabetical, 2 By Building),
@@ -104,9 +108,10 @@ sealed class FiefdomUi : IUiExtension
     static string? s_bedPickSite;
 
     /// <summary>
-    /// Policies tab state: search query for races seen near town.
+    /// Policies tab state: search query for the races or factions seen near town, and which of the two lists shows.
     /// </summary>
     static string s_policySearch = "";
+    static bool s_policyFactions;
 
     /// <summary>
     /// Live text-box drafts for job title editors (keyed by title key), so typing is responsive even while paused and spaces are preserved mid-word.
@@ -201,6 +206,14 @@ sealed class FiefdomUi : IUiExtension
             Do: registration.RegisterAction("do", c => Do(c.Argument)),
             TextAction: registration.RegisterAction("text", c => OnText(c.Argument, c.Text)),
             Node: registration.Key);
+        FiefdomWindow.Styles = new FiefdomStyles
+        {
+            Panel = keys.Panel, Card = keys.Card, HeaderBar = keys.HeaderBar, Pill = keys.Pill, GroupHead = keys.GroupHead, NoticeBar = keys.NoticeBar,
+            RowEven = keys.RowEven, RowOdd = keys.RowOdd, RowSelected = keys.RowSelected, RowButton = keys.RowBtn, RowButtonSelected = keys.RowBtnSelected,
+            Title = keys.Title, TitleLeft = keys.TitleLeft, CardTitle = keys.CardTitle, Text = keys.Text, RightText = keys.RightText,
+            LitText = keys.LitText, CenterText = keys.CenterText, Note = keys.Note, Button = keys.Button, Chosen = keys.Chosen, Small = keys.Small,
+            SmallChosen = keys.SmallChosen, Danger = keys.Danger, Input = keys.Input, Backdrop = keys.Backdrop, GoldAccent = keys.GoldAccent,
+        };
 
         registration.Contribute(UiSlots.Overlay, frame => BuildConfirm(frame, keys), order: 1003);
         registration.Contribute(UiSlots.Overlay, frame => BuildHireTalk(frame, keys), order: 1002);
@@ -249,7 +262,7 @@ sealed class FiefdomUi : IUiExtension
     static void Open(int town)
     {
         s_window = new Window(town);
-        s_tab = 0;
+        s_tabId = FiefdomWindow.OverviewTab;
     }
 
     #endregion
@@ -257,10 +270,19 @@ sealed class FiefdomUi : IUiExtension
     #region The building buttons
 
     /// <summary>
-    /// The selected building's buttons: its two rules for a building that can take rules, the storage mark for a storage box; nothing for anything
-    /// else or anything outside a Fiefdom town.
+    /// The selected building's buttons as the panel shows them: Fiefdom's own, shaped by the window hooks when any is registered.
     /// </summary>
     static IEnumerable<UiBuildingAction> BuildingButtons(UiBuildingContext context)
+    {
+        var own = OwnBuildingButtons(context);
+        return FiefdomWindow.HasHooks ? FiefdomWindow.ShapeBuildingButtons(context, own) : own;
+    }
+
+    /// <summary>
+    /// The selected building's own Fiefdom buttons: its two rules for a building that can take rules, the storage mark for a storage box; nothing
+    /// for anything else or anything outside a Fiefdom town.
+    /// </summary>
+    static IEnumerable<UiBuildingAction> OwnBuildingButtons(UiBuildingContext context)
     {
         var building = context.Building;
         var view = FiefdomSystem.View;
@@ -323,7 +345,7 @@ sealed class FiefdomUi : IUiExtension
         return new UiBuildingAction(caption, tip, () =>
         {
             s_window = new Window(shop.Town);
-            s_tab = 1; // Work tab
+            s_tabId = FiefdomWindow.WorkTab;
             s_workSearch = "";
             s_workFilter = 0;
             s_workCat = 0;
@@ -360,7 +382,7 @@ sealed class FiefdomUi : IUiExtension
                 () =>
                 {
                     s_window = new Window(bed.Town);
-                    s_tab = 2; // Residents tab
+                    s_tabId = FiefdomWindow.ResidentsTab;
                     s_resSubTab = 1; // Homes sub-tab
                     s_bedPickSite = bed.Site;
                 }));
@@ -444,7 +466,7 @@ sealed class FiefdomUi : IUiExtension
 
             int town = area.Town;
             var id = target.Id;
-            if (!view.Residents.ContainsKey(id) && !view.Animals.ContainsKey(id))
+            if (view.Settleable.Contains(id))
                 rows.Add(new UiMenuVerb("Settle in town", () => Send(new SettleMember(town, id) { Tick = 0 })));
             bool steward = view.Details.TryGetValue(town, out var detail) && detail.StewardId == id;
             if (steward)
@@ -457,9 +479,9 @@ sealed class FiefdomUi : IUiExtension
             else if (!target.Animal)
                 rows.Add(new UiMenuVerb("Make guard captain", () => Send(new AppointCaptain(town, id) { Tick = 0 })));
             if (!target.Animal)
-                rows.Add(new UiMenuVerb("Make their outfit the guard uniform", () => Send(new SetUniform(town, id) { Tick = 0 })));
+                rows.Add(new UiMenuVerb("Set as guard uniform", () => Send(new SetUniform(town, id) { Tick = 0 })));
             if (detail is { Uniform.Length: > 0 })
-                rows.Add(new UiMenuVerb("Stop the guard uniform", () => Send(new SetUniform(town, CharacterId.None) { Tick = 0 })));
+                rows.Add(new UiMenuVerb("Clear guard uniform", () => Send(new SetUniform(town, CharacterId.None) { Tick = 0 })));
             break;
         }
         return rows;
@@ -504,6 +526,18 @@ sealed class FiefdomUi : IUiExtension
     #region Actions
 
     /// <summary>
+    /// Chooses the window's tab <paramref name="tabId"/> (a click on a tab button, or <see cref="FiefdomWindow.SelectTab"/>), closing the Work tab's
+    /// name picker and title editors.
+    /// </summary>
+    internal static void SelectTab(string tabId)
+    {
+        s_tabId = tabId;
+        s_picking = false;
+        s_editCaptainTitle = false;
+        s_titleDrafts.Clear();
+    }
+
+    /// <summary>
     /// The window's, the notice's and the question's buttons, by their argument.
     /// </summary>
     static void Do(string argument)
@@ -515,10 +549,10 @@ sealed class FiefdomUi : IUiExtension
         switch (verb)
         {
             case "tab":
-                s_tab = Math.Clamp(Number(value), 0, Tabs.Length - 1);
-                s_picking = false;
-                s_editCaptainTitle = false;
-                s_titleDrafts.Clear();
+                SelectTab(TabIds[Math.Clamp(Number(value), 0, Tabs.Length - 1)]);
+                break;
+            case "tab-id":
+                SelectTab(value);
                 break;
             case "group" when town is not null:
                 var members = town.Races.Where(r => r.Group == value).ToList();
@@ -574,7 +608,7 @@ sealed class FiefdomUi : IUiExtension
                 break;
             case "show":
                 Open(Number(value));
-                s_tab = 0; // Overview pins waiting groups at the top
+                s_tabId = FiefdomWindow.OverviewTab; // Overview pins waiting groups at the top
                 break;
             case "evict" when s_confirm is { } confirm:
                 s_confirm = null;
@@ -599,6 +633,9 @@ sealed class FiefdomUi : IUiExtension
                 break;
             case "res-sub":
                 s_resSubTab = Math.Clamp(Number(value), 0, 5);
+                break;
+            case "policy-kind":
+                s_policyFactions = value == "1";
                 break;
             case "res-filter":
                 s_resFilter = Math.Clamp(Number(value), 0, 2);
@@ -713,8 +750,11 @@ sealed class FiefdomUi : IUiExtension
             case "take-off" when town is not null && ActiveLine(town) is { } from && Pick(from.Holders, Number(value)) is { } leaver:
                 Send(new ClearPost(leaver.Id) { Tick = 0 });
                 break;
-            case "attack" when town is not null && Pick(town.Policies, Number(value)) is { } policy:
-                Send(new SetAttackOnSight(town.Number, policy.Race, !policy.Attack) { Tick = 0 });
+            case "attack" when town is not null && town.Policies.FirstOrDefault(p => !p.Faction && p.Id == value) is { } race:
+                Send(new SetAttackOnSight(town.Number, race.Id, !race.Attack) { Tick = 0 });
+                break;
+            case "attack-faction" when town is not null && town.Policies.FirstOrDefault(p => p.Faction && p.Id == value) is { } faction:
+                Send(new SetFactionAttack(town.Number, faction.Id, !faction.Attack) { Tick = 0 });
                 break;
             case "duty" when town is not null && Pick(town.Lines, Number(value)) is { } guarded:
                 Send(new SetDuty(guarded.Sites[0], !guarded.Gate) { Tick = 0 });
@@ -737,6 +777,16 @@ sealed class FiefdomUi : IUiExtension
             case "enslave" when town is not null:
                 Send(new SetEnslavePolicy(town.Number, !town.EnslavePrisoners) { Tick = 0 });
                 break;
+            case "law" when town is not null:
+                Send(new SetLawPolicy(town.Number, (LawPolicy)Math.Clamp(Number(value), 0, 4)) { Tick = 0 });
+                break;
+            case "crime" when town is not null:
+            {
+                string[] parts = value.Split(':');
+                if (parts.Length == 2 && int.TryParse(parts[0], out int serial) && int.TryParse(parts[1], out int act))
+                    Send(new ResolveCrime(town.Number, serial, (CrimeAction)act) { Tick = 0 });
+                break;
+            }
             case "set-uniform" when town is not null && value.Length > 0:
                 Send(new SetJobUniform(town.Number, value, CharacterId.None, Clear: false) { Tick = 0 });
                 break;
@@ -1089,27 +1139,60 @@ sealed class FiefdomUi : IUiExtension
         });
         panel.Children.Add(header);
 
-        // Five top-level tabs
-        const float tabY = 48f, tabH = 28f, tabGap = 6f;
-        float tabW = (winW - pad * 2 - tabGap * (Tabs.Length - 1)) / Tabs.Length;
-        for (int i = 0; i < Tabs.Length; i++)
-        {
-            panel.Children.Add(new UiNode(keys.Node($"tab-{i}"), UiNodeKind.Button)
-            {
-                Placement = P(tabW, tabH, pad + i * (tabW + tabGap), tabY),
-                Style = i == s_tab ? keys.Chosen : keys.Button,
-                Text = Tabs[i],
-                Action = keys.Do,
-                Argument = $"tab:{i}",
-            });
-        }
-
-        // Body container
-        const float bodyY = tabY + tabH + 8f;
+        // Body container (made before the tab buttons for the window hooks, which get it; it joins the panel after them either way)
+        const float bodyY = TabY + TabH + 8f;
         float bodyW = winW - pad * 2;
         float bodyH = winH - bodyY - 10f;
         var body = new UiNode(keys.Node("win-body")) { Placement = P(bodyW, bodyH, pad, bodyY), Pickable = false };
-        switch (s_tab)
+
+        // With a window hook registered the tabs and the window are shaped by the hooks; a hook that fails is switched off and the window is
+        // built again without it.
+        if (FiefdomWindow.HasHooks) return BuildShapedWindow(frame, keys, fiefdom, window, town, panel, body, winW, bodyW, bodyH) ?? BuildWindow(frame, keys);
+
+        // Five top-level tabs
+        int tab = Array.IndexOf(TabIds, s_tabId);
+        if (tab < 0)
+        {
+            tab = 0;
+            s_tabId = TabIds[0];
+        }
+        for (int i = 0; i < Tabs.Length; i++) AddTabButton(panel, keys, winW, i, Tabs.Length, Tabs[i], i == tab, $"tab:{i}");
+
+        BuildOwnTab(tab, body, bodyW, bodyH, keys, fiefdom, window, town);
+        panel.Children.Add(body);
+        return WindowRoot(keys, panel);
+    }
+
+    /// <summary>
+    /// The tab bar's top and height and the gap between its buttons, in layout pixels.
+    /// </summary>
+    const float TabY = 48f, TabH = 28f, TabGap = 6f;
+
+    /// <summary>
+    /// Adds tab button <paramref name="i"/> of <paramref name="count"/> (node id <c>tab-</c>i) to <paramref name="panel"/>, a window
+    /// <paramref name="winW"/> wide: <paramref name="caption"/>, lit when <paramref name="chosen"/>, running Fiefdom's action with
+    /// <paramref name="argument"/>.
+    /// </summary>
+    static void AddTabButton(UiNode panel, Keys keys, float winW, int i, int count, string caption, bool chosen, string argument)
+    {
+        const float pad = 10f;
+        float tabW = (winW - pad * 2 - TabGap * (count - 1)) / count;
+        panel.Children.Add(new UiNode(keys.Node($"tab-{i}"), UiNodeKind.Button)
+        {
+            Placement = P(tabW, TabH, pad + i * (tabW + TabGap), TabY),
+            Style = chosen ? keys.Chosen : keys.Button,
+            Text = caption,
+            Action = keys.Do,
+            Argument = argument,
+        });
+    }
+
+    /// <summary>
+    /// Fills <paramref name="body"/> with Fiefdom's own tab number <paramref name="tab"/> (an index into <see cref="TabIds"/>).
+    /// </summary>
+    static void BuildOwnTab(int tab, UiNode body, float bodyW, float bodyH, Keys keys, FiefdomView fiefdom, Window window, TownView town)
+    {
+        switch (tab)
         {
             case 1:
                 BuildWorkTab(body, bodyW, bodyH, keys, town);
@@ -1127,10 +1210,100 @@ sealed class FiefdomUi : IUiExtension
                 BuildOverviewTab(body, bodyW, bodyH, keys, fiefdom.Counts.GetValueOrDefault(window.Town), town);
                 break;
         }
-        panel.Children.Add(body);
+    }
 
+    /// <summary>
+    /// The window's root: the clear backdrop that closes the window on a click outside it, holding <paramref name="panel"/>.
+    /// </summary>
+    static UiNode WindowRoot(Keys keys, UiNode panel)
+    {
         var root = new UiNode(keys.Node("window-backdrop")) { Style = keys.Backdrop, Action = keys.Do, Argument = "close" };
         root.Children.Add(panel);
+        return root;
+    }
+
+    /// <summary>
+    /// The rest of the window while window hooks are registered: the hooks shape the tab list, the chosen tab fills <paramref name="body"/> (its own
+    /// builder, else Fiefdom's for one of Fiefdom's ids), and the hooks shape the finished window. Null when a hook failed: it is switched off by
+    /// then, and the caller builds the window again without it.
+    /// </summary>
+    static UiNode? BuildShapedWindow(UiFrameContext frame, Keys keys, FiefdomView fiefdom, Window window, TownView town, UiNode panel, UiNode body,
+        float winW, float bodyW, float bodyH)
+    {
+        var hooks = FiefdomWindow.Hooks;
+        int shapeFrame = FiefdomWindow.NextFrame();
+        var context = new FiefdomWindowContext(frame, town, body, bodyW, bodyH, s_tabId);
+        var tabs = new List<FiefdomWindowTab>(Tabs.Length + 2);
+        for (int i = 0; i < Tabs.Length; i++) tabs.Add(new FiefdomWindowTab(TabIds[i], Tabs[i]));
+
+        foreach (var (id, hook) in hooks)
+        {
+            try
+            {
+                hook.ShapeTabs(context, tabs);
+                if (tabs.Contains(null!)) throw new InvalidOperationException("The tab list holds a null tab.");
+            }
+            catch (Exception e)
+            {
+                FiefdomWindow.SwitchOff(id, hook, nameof(IFiefdomWindowHook.ShapeTabs), e);
+                return null;
+            }
+            FiefdomWindow.ClaimBuilders(tabs, id, shapeFrame);
+        }
+
+        int chosen = tabs.FindIndex(t => t.Id == s_tabId);
+        if (chosen < 0 && tabs.Count > 0)
+        {
+            chosen = 0;
+            s_tabId = tabs[0].Id;
+        }
+        for (int i = 0; i < tabs.Count; i++) AddTabButton(panel, keys, winW, i, tabs.Count, tabs[i].Caption, i == chosen, $"tab-id:{tabs[i].Id}");
+
+        context.SelectedTab = chosen >= 0 ? tabs[chosen].Id : "";
+        if (chosen >= 0 && tabs[chosen] is { } shown)
+        {
+            if (shown.Build is { } build)
+            {
+                try
+                {
+                    build(context);
+                }
+                catch (Exception e)
+                {
+                    // Every builder in the list was claimed this frame by the hook that left it there, so the owner is one of these hooks.
+                    var (owner, builder) = hooks.FirstOrDefault(h => h.Id == shown.BuildOwner);
+                    if (builder is null)
+                    {
+                        body.Children.Clear();
+                        FiefdomSystem.Log($"window tab {shown.Id}: its builder failed: {e}");
+                    }
+                    else
+                    {
+                        FiefdomWindow.SwitchOff(owner, builder, $"builder for tab {shown.Id}", e);
+                        return null;
+                    }
+                }
+            }
+            else if (Array.IndexOf(TabIds, shown.Id) is var own and >= 0)
+            {
+                BuildOwnTab(own, body, bodyW, bodyH, keys, fiefdom, window, town);
+            }
+        }
+        panel.Children.Add(body);
+
+        var root = WindowRoot(keys, panel);
+        foreach (var (id, hook) in hooks)
+        {
+            try
+            {
+                hook.ShapeWindow(context, root);
+            }
+            catch (Exception e)
+            {
+                FiefdomWindow.SwitchOff(id, hook, nameof(IFiefdomWindowHook.ShapeWindow), e);
+                return null;
+            }
+        }
         return root;
     }
 
@@ -2239,6 +2412,8 @@ sealed class FiefdomUi : IUiExtension
         if (!showSlaves && s_resSubTab == 3) s_resSubTab = 0;
         bool showPrisoners = town.Prisoners.Count > 0;
         if (!showPrisoners && s_resSubTab == 4) s_resSubTab = 0;
+        bool showLaw = town.Crimes.Count > 0;
+        if (!showLaw && s_resSubTab == 5) s_resSubTab = 0;
 
         // Top sub-tabs + People search/filter
         float x = 0f;
@@ -2250,6 +2425,7 @@ sealed class FiefdomUi : IUiExtension
             ("res-sub-2", $"Animals ({town.Animals.Count}/{town.AnimalCap})", 2, true),
             ("res-sub-3", $"Slaves ({town.Slaves.Count})", 3, showSlaves),
             ("res-sub-4", $"Prisoners ({town.Prisoners.Count})", 4, showPrisoners),
+            ("res-sub-5", $"Law ({town.Crimes.Count})", 5, showLaw),
         ];
         foreach (var s in subs)
         {
@@ -2325,6 +2501,11 @@ sealed class FiefdomUi : IUiExtension
         {
             rhead.Children.Add(new UiNode(keys.Node("res-ch-1"), UiNodeKind.Label) { Placement = P(new UiLength(-206f, 1f), 20f, 8f, 1f), Style = keys.CardTitle, Text = "PRISONER & SENTENCE" });
             rhead.Children.Add(new UiNode(keys.Node("res-ch-2"), UiNodeKind.Label) { Placement = P(196f, 20f, Right: 8f, Top: 1f), Style = keys.RightText, Text = $"{HexDim}SENTENCE" });
+        }
+        else if (s_resSubTab == 5)
+        {
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-1"), UiNodeKind.Label) { Placement = P(new UiLength(-280f, 1f), 20f, 8f, 1f), Style = keys.CardTitle, Text = "CAUGHT RESIDENT & OFFENSE" });
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-2"), UiNodeKind.Label) { Placement = P(270f, 20f, Right: 8f, Top: 1f), Style = keys.RightText, Text = $"{HexDim}JUDGMENT" });
         }
         else
         {
@@ -2617,6 +2798,79 @@ sealed class FiefdomUi : IUiExtension
                 scroll.Children.Add(row);
             }
         }
+        else if (s_resSubTab == 5)
+        {
+            for (int i = 0; i < town.Crimes.Count; i++)
+            {
+                var cr = town.Crimes[i];
+                var row = new UiNode(keys.Node($"res-crime-row-{i}"))
+                {
+                    Placement = P(UiLength.Fill, 26f), Style = i % 2 == 0 ? keys.RowEven : keys.RowOdd,
+                };
+                row.Children.Add(new UiNode(keys.Node($"res-crime-{i}"), UiNodeKind.Label)
+                {
+                    Placement = P(new UiLength(-286f, 1f), 24f, 8f, 1f), Style = keys.Text,
+                    Text = $"{HexBright}{Esc(cr.CulpritName)} {HexDim}· {HexBad}{Esc(cr.Offense)} {HexDim}(by {Esc(cr.Witness)}; {Esc(cr.SentenceStatus)})",
+                });
+                if (cr.Caged)
+                {
+                    row.Children.Add(new UiNode(keys.Node($"res-crime-rel-{i}"), UiNodeKind.Button)
+                    {
+                        Placement = P(60f, 20f, Right: 214f, Top: 3f), Style = keys.Small, Text = "Release",
+                        Action = keys.Do, Argument = $"crime:{cr.Serial}:{(int)CrimeAction.Release}",
+                    });
+                    row.Children.Add(new UiNode(keys.Node($"res-crime-fine-{i}"), UiNodeKind.Button)
+                    {
+                        Placement = P(52f, 20f, Right: 158f, Top: 3f), Style = keys.Small, Text = "Fine",
+                        Action = keys.Do, Argument = $"crime:{cr.Serial}:{(int)CrimeAction.Fine}",
+                    });
+                    row.Children.Add(new UiNode(keys.Node($"res-crime-keep-{i}"), UiNodeKind.Button)
+                    {
+                        Placement = P(52f, 20f, Right: 102f, Top: 3f), Style = cr.Indefinite ? keys.SmallChosen : keys.Small, Text = "Keep",
+                        Action = keys.Do, Argument = $"crime:{cr.Serial}:{(int)CrimeAction.KeepCaged}",
+                    });
+                    row.Children.Add(new UiNode(keys.Node($"res-crime-exile-{i}"), UiNodeKind.Button)
+                    {
+                        Placement = P(46f, 20f, Right: 52f, Top: 3f), Style = keys.Small, Text = "Exile",
+                        Action = keys.Do, Argument = $"crime:{cr.Serial}:{(int)CrimeAction.Exile}",
+                    });
+                    row.Children.Add(new UiNode(keys.Node($"res-crime-enslave-{i}"), UiNodeKind.Button)
+                    {
+                        Placement = P(46f, 20f, Right: 4f, Top: 3f), Style = keys.Danger, Text = "Slave",
+                        Action = keys.Do, Argument = $"crime:{cr.Serial}:{(int)CrimeAction.Enslave}",
+                    });
+                }
+                else
+                {
+                    row.Children.Add(new UiNode(keys.Node($"res-crime-fine-{i}"), UiNodeKind.Button)
+                    {
+                        Placement = P(52f, 20f, Right: 214f, Top: 3f), Style = keys.Small, Text = "Fine",
+                        Action = keys.Do, Argument = $"crime:{cr.Serial}:{(int)CrimeAction.Fine}",
+                    });
+                    row.Children.Add(new UiNode(keys.Node($"res-crime-strip-{i}"), UiNodeKind.Button)
+                    {
+                        Placement = P(52f, 20f, Right: 158f, Top: 3f), Style = keys.Small, Text = "Strip",
+                        Action = keys.Do, Argument = $"crime:{cr.Serial}:{(int)CrimeAction.StripPost}",
+                    });
+                    row.Children.Add(new UiNode(keys.Node($"res-crime-cage-{i}"), UiNodeKind.Button)
+                    {
+                        Placement = P(50f, 20f, Right: 104f, Top: 3f), Style = keys.Small, Text = "Cage",
+                        Action = keys.Do, Argument = $"crime:{cr.Serial}:{(int)CrimeAction.Arrest}",
+                    });
+                    row.Children.Add(new UiNode(keys.Node($"res-crime-exile-{i}"), UiNodeKind.Button)
+                    {
+                        Placement = P(48f, 20f, Right: 52f, Top: 3f), Style = keys.Small, Text = "Exile",
+                        Action = keys.Do, Argument = $"crime:{cr.Serial}:{(int)CrimeAction.Exile}",
+                    });
+                    row.Children.Add(new UiNode(keys.Node($"res-crime-drop-{i}"), UiNodeKind.Button)
+                    {
+                        Placement = P(44f, 20f, Right: 4f, Top: 3f), Style = keys.Small, Text = "Drop",
+                        Action = keys.Do, Argument = $"crime:{cr.Serial}:{(int)CrimeAction.Dismiss}",
+                    });
+                }
+                scroll.Children.Add(row);
+            }
+        }
         else
         {
             if (town.Slaves.Count == 0)
@@ -2837,8 +3091,10 @@ sealed class FiefdomUi : IUiExtension
 
     static void BuildPoliciesTab(UiNode parent, float w, float h, Keys keys, TownView town)
     {
-        // Compact top card: Enslavement toggle + Slave uniform
-        const float topH = 66f;
+        // Compact top card: Enslavement toggle + Slave uniform + Town Law policy
+        // The Town law row shows only while crime can happen (a mod supplies resident traits) or a caught case is still open.
+        bool lawShown = town.LawShown;
+        float topH = lawShown ? 94f : 66f;
         var top = new UiNode(keys.Node("pol-top")) { Placement = P(w, topH, 0f, 0f), Style = keys.Card };
         var r1 = new UiNode(keys.Node("pol-r1")) { Placement = P(w - 12f, 26f, 6f, 6f), Style = keys.RowEven };
         r1.Children.Add(new UiNode(keys.Node("pol-ens-lbl"), UiNodeKind.Label)
@@ -2874,11 +3130,56 @@ sealed class FiefdomUi : IUiExtension
             });
         }
         top.Children.Add(r2);
+
+        if (lawShown)
+        {
+            var r3 = new UiNode(keys.Node("pol-r3")) { Placement = P(w - 12f, 26f, 6f, 62f), Style = keys.RowEven };
+            r3.Children.Add(new UiNode(keys.Node("policy-law-lbl"), UiNodeKind.Label)
+            {
+                Placement = P(new UiLength(-316f, 1f), 24f, 8f, 1f), Style = keys.Text,
+                Text = $"{HexBright}Town law  {HexDim}· When a resident is caught committing a crime:",
+            });
+            LawPolicy[] lawChoices = [LawPolicy.NotifyOnly, LawPolicy.FineAuto, LawPolicy.Exile, LawPolicy.ArrestAndCage, LawPolicy.StewardDecides];
+            for (int li = 0; li < lawChoices.Length; li++)
+            {
+                var lp = lawChoices[li];
+                float rightOffset = 4f + (lawChoices.Length - 1 - li) * 62f;
+                r3.Children.Add(new UiNode(keys.Node($"policy-law-{(int)lp}"), UiNodeKind.Button)
+                {
+                    Placement = P(58f, 22f, Right: rightOffset, Top: 2f), Style = town.Law == lp ? keys.SmallChosen : keys.Small,
+                    Text = CrimeRecord.PolicyLabel(lp), Action = keys.Do, Argument = $"law:{(int)lp}",
+                });
+            }
+            top.Children.Add(r3);
+        }
         parent.Children.Add(top);
 
-        // Search toolbar
-        const float barY = topH + 8f, barH = 26f;
+        // Races or factions, then the search toolbar
+        float barY = topH + 8f;
+        const float barH = 26f;
         float sx = 0f;
+        int raceCount = 0, factionCount = 0;
+        foreach (var line in town.Policies)
+        {
+            if (line.Faction) factionCount++;
+            else raceCount++;
+        }
+        (string Id, string Label, bool Factions)[] kinds =
+        [
+            ("policy-kind-0", $"Races ({raceCount})", false),
+            ("policy-kind-1", $"Factions ({factionCount})", true),
+        ];
+        foreach (var k in kinds)
+        {
+            float kw = Math.Max(78f, k.Label.Length * 7.5f + 18f);
+            parent.Children.Add(new UiNode(keys.Node(k.Id), UiNodeKind.Button)
+            {
+                Placement = P(kw, barH, sx, barY), Style = s_policyFactions == k.Factions ? keys.SmallChosen : keys.Small,
+                Text = k.Label, Action = keys.Do, Argument = $"policy-kind:{(k.Factions ? 1 : 0)}",
+            });
+            sx += kw + 4f;
+        }
+        sx += 8f;
         parent.Children.Add(new UiNode(keys.Node("policy-search-lbl"), UiNodeKind.Label)
         {
             Placement = P(58f, barH, sx, barY), Style = keys.Note, Text = "Search:",
@@ -2901,17 +3202,19 @@ sealed class FiefdomUi : IUiExtension
         parent.Children.Add(new UiNode(keys.Node("policy-how"), UiNodeKind.Label)
         {
             Placement = P(w - sx - 4f, barH, sx + 6f, barY), Style = keys.Note,
-            Text = "Guards attack marked races on sight inside town (costs faction relations).",
+            Text = s_policyFactions
+                ? "Guards attack anyone of a marked faction on sight inside town, whatever their race (costs relations)."
+                : "Guards attack marked races on sight inside town (costs faction relations).",
         });
 
-        // Scrollable race list
-        const float listY = barY + barH + 8f;
+        // Scrollable race or faction list
+        float listY = barY + barH + 8f;
         float listH = Math.Max(80f, h - listY);
         var card = new UiNode(keys.Node("pol-card")) { Placement = P(w, listH, 0f, listY), Style = keys.Card };
         var phead = new UiNode(keys.Node("pol-col-head")) { Placement = P(w - 6f, 22f, 3f, 3f), Style = keys.HeaderBar, Pickable = false };
         phead.Children.Add(new UiNode(keys.Node("pol-ch-1"), UiNodeKind.Label)
         {
-            Placement = P(new UiLength(-136f, 1f), 20f, 8f, 1f), Style = keys.CardTitle, Text = "RACE & LAST SEEN",
+            Placement = P(new UiLength(-136f, 1f), 20f, 8f, 1f), Style = keys.CardTitle, Text = s_policyFactions ? "FACTION & LAST SEEN" : "RACE & LAST SEEN",
         });
         phead.Children.Add(new UiNode(keys.Node("pol-ch-2"), UiNodeKind.Label)
         {
@@ -2929,6 +3232,7 @@ sealed class FiefdomUi : IUiExtension
         for (int i = 0; i < town.Policies.Count; i++)
         {
             var p = town.Policies[i];
+            if (p.Faction != s_policyFactions) continue;
             if (q.Length > 0 && !p.Name.Contains(q, StringComparison.OrdinalIgnoreCase)) continue;
             var row = new UiNode(keys.Node($"policy-row-{i}"))
             {
@@ -2942,7 +3246,7 @@ sealed class FiefdomUi : IUiExtension
             row.Children.Add(new UiNode(keys.Node($"policy-attack-{i}"), UiNodeKind.Button)
             {
                 Placement = P(122f, 22f, Right: 4f, Top: 2f), Style = p.Attack ? keys.SmallChosen : keys.Small,
-                Text = p.Attack ? "Attack on sight" : "Leave be", Action = keys.Do, Argument = $"attack:{i}",
+                Text = p.Attack ? "Attack on sight" : "Leave be", Action = keys.Do, Argument = p.Faction ? $"attack-faction:{p.Id}" : $"attack:{p.Id}",
             });
             scroll.Children.Add(row);
             shown++;
@@ -2952,7 +3256,8 @@ sealed class FiefdomUi : IUiExtension
             scroll.Children.Add(new UiNode(keys.Node("policy-none"), UiNodeKind.Label)
             {
                 Placement = P(UiLength.Fill, 26f), Style = keys.Note,
-                Text = town.Policies.Count == 0 ? "  Nobody outside your faction has come near the town lately." : "  No races match your search.",
+                Text = (s_policyFactions ? factionCount : raceCount) == 0 ? "  Nobody outside your faction has come near the town lately."
+                    : s_policyFactions ? "  No factions match your search." : "  No races match your search.",
             });
         }
 

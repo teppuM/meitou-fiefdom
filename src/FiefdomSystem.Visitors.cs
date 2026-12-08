@@ -223,9 +223,10 @@ public sealed partial class FiefdomSystem
                 var st = entry.Stop;
                 if (st.Stock.Items.Count == 0) continue;
 
-                // Attempt 0 is the visitor's normal purchase at this counter; if a Silver-tongued merchant makes the sale, attempt 1 lets the
-                // visitor buy at most one extra item at this same counter (never pushing them to extra stops elsewhere).
-                for (int pass = 0; pass < 2; pass++)
+                // Attempt 0 is the visitor's normal purchase at this counter; when another mod's decision on that sale says so, the visitor
+                // buys that many extra items at this same counter (never pushing them to extra stops elsewhere).
+                int extraItems = 0;
+                for (int pass = 0; pass <= extraItems; pass++)
                 {
                     if (st.Stock.Items.Count == 0) break;
 
@@ -248,20 +249,50 @@ public sealed partial class FiefdomSystem
                     inv.AddTo(Carried, one);
                     squad.Money -= price;
 
-                    bool charmedExtra = false;
                     if (st.Merchant is { } merchantSquad)
                     {
                         long cut = price * cutPercent / 100;
+                        ulong? merchantLid = MerchantOf(world, st.SiteId);
+                        if (merchantLid is { } dlid && FiefdomApi.DecisionHooks.Length > 0)
+                        {
+                            var (decidedCut, extra) = DecideSaleSplit(world, state.Key, dlid, price, cut);
+                            cut = decidedCut;
+                            if (pass == 0) extraItems = Math.Min(extra, 5);
+                        }
+                        // While town crime is on, a merchant a crime hook gives a chance of skimming may take half the player's cut, at most
+                        // once per crime cooldown and never while a skimming case against them is open; the merchant receives (price - cut),
+                        // which then holds the skimmed half.
+                        if (CrimeActive && merchantLid is { } mlid && cut >= 2 && CanLogCrime(mlid, CrimeKind.Skimming, world.GameHours)
+                            && world.LastingIds.Find(new LastingId(mlid)) is var mcid && !mcid.IsNone
+                            && world.Characters.TryResolveNext(mcid, out int ms) && world.Characters.Cold(ms) is { } mc)
+                        {
+                            int risk = FiefdomApi.HasBehaviorProviders ? ExternalBehaviorOf(world, mlid, state.Key).CrimeRiskPercent : 100;
+                            int chance = ScaledCrimeChance(AskCrimeChance(world, mlid, state.Key, CrimeKind.Skimming), risk);
+                            ulong skimRoll = Rng.Hash(world.Seed, mlid, RollPurpose, (ulong)world.Tick + 0x5C1BUL);
+                            if (chance > 0 && Rng.Int(skimRoll, 1000) < chance)
+                            {
+                                long skim = cut / 2;
+                                cut -= skim;
+                                _lastCrimeAt[mlid] = world.GameHours;
+                                ReportOrHideCrime(world, town, state, mlid, mc.Name, world.Characters.Next[ms].Position, CrimeKind.Skimming, skim);
+                            }
+                        }
                         world.Player.Money += cut;
                         merchantSquad.Money += price - cut;
                         playerCutTotal += cut;
                         RecordPlayerCut(state.Key, cut);
+                        if (FiefdomApi.HasTownEventListeners)
+                            EmitTownEvent(world, FiefdomTownEventKind.SaleMade, state.Key, town.Name, actorLastingId: merchantLid ?? 0,
+                                targetLastingId: BuyerLid(table, slot), detail: one.Name, amount: price);
                         Log($"group {group.Serial}: {table.Cold(slot)!.Name} bought {one.Name} from merchant squad {merchantSquad.Id} for {price} (player cut {cut}, merchant purse {merchantSquad.Money})");
                     }
                     else
                     {
                         world.Player.Money += price;
                         RecordDirectTaking(state.Key, price);
+                        if (FiefdomApi.HasTownEventListeners)
+                            EmitTownEvent(world, FiefdomTownEventKind.SaleMade, state.Key, town.Name, targetLastingId: BuyerLid(table, slot), detail: one.Name,
+                                amount: price);
                         touchedCounters = true;
                         Log($"group {group.Serial}: {table.Cold(slot)!.Name} bought {one.Name} from player counter for {price}");
                     }
@@ -269,7 +300,6 @@ public sealed partial class FiefdomSystem
                     bought++;
                     if (pass == 0) boughtByMember++;
                     spent += price;
-                    if (!charmedExtra) break;
                 }
             }
         }
@@ -297,7 +327,7 @@ public sealed partial class FiefdomSystem
         if (!town.Public || baseEvery <= 0) return;
 
         var (every, maxConcurrent, _) = VisitorCadenceOf(world, town);
-        int activeVisits = _groups.Values.Count(g => g.Town == state.Key && g.Visiting);
+        int activeVisits = _groups.Values.Count(g => g.Town == state.Key && g.Visiting && !g.Trading);
         if (activeVisits >= maxConcurrent) return;
 
         double now = world.GameHours;
@@ -451,7 +481,7 @@ public sealed partial class FiefdomSystem
             if (_ai is not null && _data.Db.Find(VisitorPackage) is not null)
                 _ai.Inputs(world, [new ChangeAi(squad.Id, VisitorPackage) { Tick = world.Tick }]);
             string name = _data.Db.Find(group.Template)?.Name ?? "travellers";
-            state.Tell(now, $"visitors ({name}) came to town");
+            state.Tell(now, group.Trading ? $"a caravan ({name}) came to trade" : $"visitors ({name}) came to town");
             EmitTownEvent(world, FiefdomTownEventKind.VisitorGroupArrived, state.Key, town.Name, detail: name);
             Log($"group {group.Serial}: visitors in {town.Name}, package {group.Package} -> {VisitorPackage}, squad {squad.Id} of {squad.Members.Count}, purse {squad.Money}");
             _dirty = true;
@@ -464,6 +494,11 @@ public sealed partial class FiefdomSystem
             return;
         }
         if (squad is null) return;
+        if (group.Trading)
+        {
+            StepTradingVisit(world, town, state, group, squad);
+            return;
+        }
         if (!group.Shopped)
         {
             if (ShopBuilding(world, town) is { } shop)
@@ -617,4 +652,32 @@ public sealed partial class FiefdomSystem
         }
         Release(world, group, state, reason);
     }
+
+    /// <summary>
+    /// A trader caravan in town: walks to the shops and trades with the merchants once, then waits about there and leaves two hours later.
+    /// </summary>
+    void StepTradingVisit(World world, PlayerTown town, TownState state, SettlerGroup group, Squad squad)
+    {
+        if (group.Shopped) return;
+        if (ShopBuilding(world, town) is { } shop)
+        {
+            if (!Arrived(world, town, group, squad, new System.Numerics.Vector2(shop.Position.X, shop.Position.Z), 80)) return;
+            foreach (var id in squad.Members)
+                if (world.Characters.TryResolveNext(id, out int slot)) StopWalk(world, slot);
+        }
+        bool leader = LeaderOf(world, squad, out _, out ulong lid);
+        Log($"group {group.Serial}: caravan at the shops; leader {(leader ? lid.ToString() : "none up")}, goods {(squad.Shop is { } goods ? goods.Stock.Items.Count.ToString() : "none")}, purse {squad.Money}");
+        if (leader) CaravanTrade(world, town, state, squad, lid);
+        group.Shopped = true;
+        group.StayedNight = true;
+        double leaveAt = double.IsNaN(group.LeaveAt) ? group.ArrivedAt + VisitHours : group.LeaveAt;
+        group.LeaveAt = Math.Min(leaveAt, world.GameHours + 2);
+        _dirty = true;
+    }
+
+    /// <summary>
+    /// A buyer's lasting id for a sale report, or 0 when they have none.
+    /// </summary>
+    static ulong BuyerLid(CharacterTable table, int slot) =>
+        table.Cold(slot) is { LastingId.IsNone: false } buyer ? buyer.LastingId.Value : 0;
 }

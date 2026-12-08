@@ -385,10 +385,11 @@ public sealed partial class FiefdomSystem
         string townName,
         ulong actorLastingId = 0,
         ulong targetLastingId = 0,
-        string detail = "")
+        string detail = "",
+        long amount = 0)
     {
         if (!FiefdomApi.HasTownEventListeners) return;
-        var ev = new FiefdomTownEvent(kind, townKey, townName, actorLastingId, targetLastingId, detail);
+        var ev = new FiefdomTownEvent(kind, townKey, townName, actorLastingId, targetLastingId, detail) { Amount = amount };
         foreach (var (id, listener) in FiefdomApi.SnapshotEventListeners())
         {
             try { listener.OnTownEvent(world, in ev); }
@@ -404,6 +405,7 @@ public sealed partial class FiefdomSystem
         if (!FiefdomApi.HasBehaviorProviders || lastingId == 0) return ResidentBehaviorModifiers.Default;
         long wagePct = 100;
         int patienceDelta = 0;
+        long crimePct = 100;
         foreach (var (id, provider) in FiefdomApi.SnapshotBehaviorProviders())
         {
             try
@@ -411,6 +413,7 @@ public sealed partial class FiefdomSystem
                 var m = provider.GetModifiers(world, lastingId, townKey) ?? ResidentBehaviorModifiers.Default;
                 wagePct = Math.Min(100_000L, wagePct * Math.Clamp(m.WagePercent, 25, 300) / 100);
                 patienceDelta += Math.Clamp(m.UnpaidPatienceDaysDelta, -2, 10);
+                crimePct = Math.Min(100_000L, crimePct * Math.Clamp(m.CrimeRiskPercent, 0, 300) / 100);
             }
             catch (Exception ex)
             {
@@ -419,7 +422,8 @@ public sealed partial class FiefdomSystem
         }
         return new ResidentBehaviorModifiers(
             Math.Clamp((int)wagePct, 25, 300),
-            Math.Clamp(patienceDelta, -2, 10));
+            Math.Clamp(patienceDelta, -2, 10),
+            Math.Clamp((int)crimePct, 0, 300));
     }
 
     /// <summary>
@@ -430,24 +434,37 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// Returns a read-only summary for one Fiefdom town resident, or null if not registered.
     /// </summary>
-    internal ResidentSummary? GetResidentSummary(ulong lastingId)
+    internal ResidentSummary? GetResidentSummary(World world, ulong lastingId)
     {
         if (lastingId == 0 || !_residents.TryGetValue(lastingId, out var r)) return null;
         var state = _towns.GetValueOrDefault(r.Town);
-        return new ResidentSummary(
+        return WithWork(world, new ResidentSummary(
             lastingId,
             r.Town,
             r.Home,
             r.Name,
             IsGuardOrCustomGuard(lastingId),
             state is not null && state.Steward == lastingId,
-            state is not null && state.Captain == lastingId);
+            state is not null && state.Captain == lastingId));
     }
+
+    /// <summary>
+    /// Fills in a summary's post, shift, unpaid days, purse, whether they are at work and their errand.
+    /// </summary>
+    ResidentSummary WithWork(World world, ResidentSummary summary) => summary with
+    {
+        PostSite = _holders.TryGetValue(summary.LastingId, out var h) ? h.Site : "",
+        Shift = h?.Shift ?? Shift.Always,
+        UnpaidDays = _pay.TryGetValue(summary.LastingId, out var p) ? p.Unpaid : 0,
+        Purse = PurseOf(world, summary.LastingId)?.Money ?? 0,
+        AtWork = AtWorkBySchedule(world, summary.LastingId, summary.TownKey),
+        Errand = _errands.TryGetValue(summary.LastingId, out var e) ? e.Site : "",
+    };
 
     /// <summary>
     /// Returns read-only summaries for all residents belonging to <paramref name="townKey"/>.
     /// </summary>
-    internal IReadOnlyList<ResidentSummary> GetTownResidentSummaries(string townKey)
+    internal IReadOnlyList<ResidentSummary> GetTownResidentSummaries(World world, string townKey)
     {
         if (string.IsNullOrEmpty(townKey)) return [];
         var state = _towns.GetValueOrDefault(townKey);
@@ -455,14 +472,14 @@ public sealed partial class FiefdomSystem
         foreach (var (lid, r) in _residents)
         {
             if (r.Town != townKey) continue;
-            list.Add(new ResidentSummary(
+            list.Add(WithWork(world, new ResidentSummary(
                 lid,
                 r.Town,
                 r.Home,
                 r.Name,
                 IsGuardOrCustomGuard(lid),
                 state is not null && state.Steward == lid,
-                state is not null && state.Captain == lid));
+                state is not null && state.Captain == lid)));
         }
         return list;
     }

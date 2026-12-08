@@ -32,7 +32,8 @@ public sealed record FiefdomView(
     HireTalkView? HireTalk,
     IReadOnlyDictionary<CharacterId, int> Slaves,
     IReadOnlyDictionary<CharacterId, (int Town, bool FromPlayer)> Animals,
-    IReadOnlyDictionary<string, BedView> Beds)
+    IReadOnlyDictionary<string, BedView> Beds,
+    IReadOnlySet<CharacterId> Settleable)
 {
     /// <summary>
     /// Nothing yet: no towns.
@@ -41,7 +42,7 @@ public sealed record FiefdomView(
         new Dictionary<string, StorageMark>(), new HashSet<string>(), new Dictionary<int, TownCounts>(), new Dictionary<int, TownView>(),
         new Dictionary<CharacterId, int>(), new HashSet<CharacterId>(), [], new Dictionary<string, CounterShopView>(),
         new Dictionary<string, JobTitle>(), new HashSet<string>(), new HashSet<string>(), null, new Dictionary<CharacterId, int>(),
-        new Dictionary<CharacterId, (int, bool)>(), new Dictionary<string, BedView>());
+        new Dictionary<CharacterId, (int, bool)>(), new Dictionary<string, BedView>(), new HashSet<CharacterId>());
 }
 
 /// <summary>
@@ -144,11 +145,23 @@ public sealed record TownView(
     IReadOnlyList<AnimalLine> FreeAnimals,
     string VisitorDrawNote,
     IReadOnlyList<PrisonerLine> Prisoners,
+    LawPolicy Law,
+    bool LawShown,
+    IReadOnlyList<CrimeLine> Crimes,
     IReadOnlyList<BedView> TownBeds,
     IReadOnlyList<(ulong Id, string Name)> BedEligibleResidents,
     IReadOnlyList<CustomJobView> CustomJobs,
     IReadOnlyList<CustomDutyOption> CustomDutyOptions,
-    IReadOnlyList<CustomJobBaseline> CustomJobBaselines);
+    IReadOnlyList<CustomJobBaseline> CustomJobBaselines)
+{
+    /// <summary>The town's lasting key, the one every <see cref="FiefdomApi"/> call and town event uses.</summary>
+    public string Key { get; init; } = "";
+}
+
+/// <summary>
+/// One caught internal resident crime for the Residents -> Law sub-tab.
+/// </summary>
+public sealed record CrimeLine(int Serial, string CulpritName, string Offense, string Witness, long Amount, bool Caged, bool Indefinite, string SentenceStatus);
 
 /// <summary>
 /// One prisoner in the town's cages: who they are, whether their faction is the player's enemy, and their sentence (none: the steward decides)
@@ -167,9 +180,10 @@ public sealed record AnimalLine(CharacterId Id, string Name, string Race, string
 public sealed record SlaveLine(CharacterId Id, string Name, string Status);
 
 /// <summary>
-/// A race (people or animals) for the Policies tab: its id and name, whether the guards attack it on sight, and when it was last seen near town.
+/// A race (people or animals) or a faction for the Policies tab: its string id and name, whether the guards attack it on sight, when it was last
+/// seen near town, and whether it is a faction.
 /// </summary>
-public sealed record PolicyLine(string Race, string Name, bool Attack, string Seen);
+public sealed record PolicyLine(string Id, string Name, bool Attack, string Seen, bool Faction = false);
 
 /// <summary>
 /// One line of work: the same furniture in the same building (or outside). Its key, the furniture's name with how many there are, where it
@@ -314,6 +328,22 @@ public sealed partial class FiefdomSystem
     /// </summary>
     FiefdomView Build(World world)
     {
+        FiefdomApi.AskingForDisplay = true;
+        try
+        {
+            return BuildView(world);
+        }
+        finally
+        {
+            FiefdomApi.AskingForDisplay = false;
+        }
+    }
+
+    /// <summary>
+    /// Builds the view; see <see cref="Build"/>.
+    /// </summary>
+    FiefdomView BuildView(World world)
+    {
         var towns = new HashSet<int>();
         var details = new Dictionary<int, TownView>();
         var areas = new List<TownArea>();
@@ -360,7 +390,31 @@ public sealed partial class FiefdomSystem
         return new FiefdomView(towns, siteTown, new Dictionary<string, BuildingRule>(_rules), marks, inStorehouse, Count(siteTown, marks), details,
             ResidentIds(world), ReclaimableIds(world), areas, shops, SnapshotTitles(),
             new HashSet<string>(_cosmeticPosts, StringComparer.Ordinal), cosmeticEligible, BuildHireTalkView(world), SlaveIds(world), AnimalIds(world),
-            beds);
+            beds, SettleableIds(world));
+    }
+
+    /// <summary>
+    /// Living, uncaged characters currently in a controllable (non-independent) player-faction squad who are not already held by Fiefdom in any
+    /// role. Matches the eligibility of <see cref="Settle"/> and <see cref="SettleAnimal"/> so the right-click menu never offers
+    /// "Settle in town" on someone already settled, lent, or in any independent squad.
+    /// </summary>
+    HashSet<CharacterId> SettleableIds(World world)
+    {
+        var ids = new HashSet<CharacterId>();
+        var table = world.Characters;
+        foreach (var squad in world.Squads.All)
+        {
+            if (squad.Dead || squad.Independent || squad.Faction != world.Player.Faction) continue;
+            if (squad.ModTags.ContainsKey(ModId)) continue;
+            foreach (var c in squad.Members)
+            {
+                if (!table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) continue;
+                if (table.Cold(slot) is not { IsPlayer: true, DiedTick: < 0, IsImprisoned: false } cold) continue;
+                if (!cold.LastingId.IsNone && (_residents.ContainsKey(cold.LastingId.Value) || _animals.ContainsKey(cold.LastingId.Value))) continue;
+                ids.Add(c);
+            }
+        }
+        return ids;
     }
 
     Dictionary<CharacterId, (int Town, bool FromPlayer)> AnimalIds(World world)
@@ -498,8 +552,8 @@ public sealed partial class FiefdomSystem
             state.TraderDestination, state.TraderGoods, tradeTowns, SlaveLines(world, state),
             UniformNames(state.JobUniforms.GetValueOrDefault(SlaveUniformKey)),
             state.AnimalCap, animalLines, freeAnimals, VisitorDrawSummary(world, town), PrisonerLines(world, town, state),
-            TownBedViews(world, town), BedEligibleResidentList(world, state),
-            TownCustomJobViews(world, state), TownCustomDutyOptionList(world, town), TownCustomJobBaselineList(world, town, state));
+            state.Law, CrimeActive || _crimes.Values.Any(c => c.Town == state.Key), CrimeLines(world, state), TownBedViews(world, town), BedEligibleResidentList(world, state),
+            TownCustomJobViews(world, state), TownCustomDutyOptionList(world, town), TownCustomJobBaselineList(world, town, state)) { Key = state.Key };
     }
 
     CustomJobView MakeCustomJobView(World world, CustomJobDef def)
@@ -642,6 +696,21 @@ public sealed partial class FiefdomSystem
             int c = StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
             return c != 0 ? c : a.Id.CompareTo(b.Id);
         });
+        return list;
+    }
+
+    List<CrimeLine> CrimeLines(World world, TownState state)
+    {
+        var list = new List<CrimeLine>();
+        foreach (var rec in _crimes.Values)
+        {
+            if (rec.Town != state.Key) continue;
+            string status = !rec.Caged ? "awaiting decision"
+                : rec.Indefinite ? "caged indefinitely"
+                : double.IsNaN(rec.ReleaseAt) ? "caged"
+                : $"caged ({Math.Max(0, (int)Math.Ceiling(rec.ReleaseAt - world.GameHours))}h left)";
+            list.Add(new CrimeLine(rec.Serial, rec.CulpritName, CrimeRecord.KindLabel(rec.Kind), rec.Witness, rec.Amount, rec.Caged, rec.Indefinite, status));
+        }
         return list;
     }
 
@@ -1100,9 +1169,9 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// The races seen near the town lately and those its guards attack on sight, by name.
+    /// The races seen near the town lately and those its guards attack on sight, by name, then the factions the same way.
     /// </summary>
-    static List<PolicyLine> PolicyLines(World world, TownState state)
+    List<PolicyLine> PolicyLines(World world, TownState state)
     {
         var races = new SortedSet<string>(state.Seen.Keys, StringComparer.Ordinal);
         races.UnionWith(state.AttackOnSight);
@@ -1114,7 +1183,25 @@ public sealed partial class FiefdomSystem
                 ? world.GameHours - at < 1 ? "here now" : world.GameHours - at < 24 ? "seen today" : $"seen {Math.Floor((world.GameHours - at) / 24)} days ago"
                 : own.Contains(id) ? "in your faction" : "not seen lately";
             return new PolicyLine(id, SettlerData.RaceName(id), state.AttackOnSight.Contains(id), seen);
-        }).OrderBy(p => p.Name, StringComparer.Ordinal)];
+        }).OrderBy(p => p.Name, StringComparer.Ordinal), .. FactionPolicyLines(world, state)];
+    }
+
+    /// <summary>
+    /// The factions (other than the player's) seen near the town lately and those its guards attack on sight, by name. A marked faction whose mod
+    /// was taken out stays listed by its id, so the player can clear it.
+    /// </summary>
+    IEnumerable<PolicyLine> FactionPolicyLines(World world, TownState state)
+    {
+        var factions = new SortedSet<string>(state.SeenFactions.Keys, StringComparer.Ordinal);
+        factions.UnionWith(state.AttackFactions);
+        return factions.Select(id =>
+        {
+            string seen = state.SeenFactions.TryGetValue(id, out double at)
+                ? world.GameHours - at < 1 ? "here now" : world.GameHours - at < 24 ? "seen today" : $"seen {Math.Floor((world.GameHours - at) / 24)} days ago"
+                : "not seen lately";
+            string name = FactionName(id) is { } known ? known : $"{id} (not in this game)";
+            return new PolicyLine(id, name, state.AttackFactions.Contains(id), seen, Faction: true);
+        }).OrderBy(p => p.Name, StringComparer.Ordinal);
     }
 
     /// <summary>

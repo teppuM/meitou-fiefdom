@@ -50,6 +50,12 @@ public sealed class FiefdomSettings
     public int VisitorHours { get; set; } = 24;
 
     /// <summary>
+    /// How often a trader caravan from the region comes to trade with a town's merchants.
+    /// </summary>
+    [Setting("Caravans: hours between visits", Hint = "While a town is open to the public and has a staffed merchant shop, a trader caravan from the region comes about this often to buy the merchants' spare goods and sell them new ones. Caravans that pass through on their own trade too. 0: Fiefdom brings none.", Min = 0, Max = 240, Step = 12)]
+    public int CaravanHours { get; set; } = 48;
+
+    /// <summary>
     /// How long a resident goes starving before leaving the town.
     /// </summary>
     [Setting("Days starving before a resident leaves", Hint = "A resident who stays starving this long leaves the town rather than starve in the street.", Min = 0.25, Max = 5, Step = 0.25)]

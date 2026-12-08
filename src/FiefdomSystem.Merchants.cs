@@ -532,10 +532,11 @@ public sealed partial class FiefdomSystem : IChooserOwner
                 boxes ??= [.. TownStock(world, town.Number)];
                 reserve ??= ReserveOf(world, town.Number, state.Key, boxes);
                 var sells = SellsAt(holder.Site);
+                int surplusPct = SurplusPercent(world, holderId, state.Key);
                 foreach (var (site, stock) in boxes)
                 {
                     if (IsArmory(site)) continue;   // the guards' armory is never sold from
-                    if (stock.Items.Any(i => Wanted(i, sells, reserve) && shop.Stock.HasRoomIn("main", i) && WholesalePriceOf(i, holderId) <= squad.Money))
+                    if (stock.Items.Any(i => Wanted(i, sells, reserve) && shop.Stock.HasRoomIn("main", i) && WholesalePriceOf(i, surplusPct) <= squad.Money))
                     {
                         _restockFrom[holder.Site] = site.Id;
                         break;
@@ -546,14 +547,19 @@ public sealed partial class FiefdomSystem : IChooserOwner
     }
 
     /// <summary>
-    /// Wholesale price a merchant pays the player for one unit of <paramref name="item"/> bought from town stock.
-    /// Shrewd merchants buy 10 percentage points under the wholesale rate.
+    /// The percent of the usual price a merchant pays the player for town surplus: the wholesale setting, as other mods' decisions adjust it.
     /// </summary>
-    long WholesalePriceOf(ItemInstance item, ulong merchantLid = 0)
+    int SurplusPercent(World world, ulong merchantLid, string townKey)
     {
         int pct = Math.Clamp(FiefdomSettings.Current.MerchantWholesalePercent, 1, 100);
-        return Math.Max(1, PriceOf(item) * pct / 100);
+        return merchantLid != 0 && FiefdomApi.DecisionHooks.Length > 0 ? DecideSurplusPrice(world, townKey, merchantLid, pct) : pct;
     }
+
+    /// <summary>
+    /// Wholesale price a merchant pays the player for one unit of <paramref name="item"/> bought from town stock, at <paramref name="pct"/>
+    /// percent of its price (<see cref="SurplusPercent"/>).
+    /// </summary>
+    long WholesalePriceOf(ItemInstance item, int pct) => Math.Max(1, PriceOf(item) * pct / 100);
 
     /// <summary>
     /// Whether an item is one the counter sells and some of it is above the town's reserve.
@@ -654,7 +660,7 @@ public sealed partial class FiefdomSystem : IChooserOwner
                     if (!Wanted(item, sells, reserve)) continue;
                     if (!shopRoom.Stock.HasRoomIn("main", item) || !inv.HasRoomIn(Carried, item)) continue;
 
-                    long unitWholesale = WholesalePriceOf(item, id);
+                    long unitWholesale = WholesalePriceOf(item, SurplusPercent(world, id, holder.Town));
                     int affordable = (int)Math.Min(reserve.Spare(item), squad.Money / unitWholesale);
                     if (affordable <= 0) continue;
 

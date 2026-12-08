@@ -68,7 +68,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     /// The save data's format number. Each format adds to the one before and older ones still load; FEATURES.md "How it is built" lists what
     /// each adds.
     /// </summary>
-    const int SaveVersion = 32;
+    const int SaveVersion = 34;
 
     /// <summary>
     /// How often, in ticks, the view is rebuilt when nothing the system knows of has changed.
@@ -197,6 +197,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     /// </summary>
     public void Inputs(World world, IReadOnlyList<SimCommand> commands)
     {
+        _hookWorld = world;
         foreach (var command in commands)
         {
             switch (command)
@@ -241,7 +242,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
                     ApplyCloseHireTalk(world);
                     break;
                 default:
-                    if (!ApplyBedCommand(world, command))
+                    if (!ApplyCrimeCommand(world, command) && !ApplyBedCommand(world, command) && !ApplyActionCommand(world, command))
                         ApplyCustomJobCommand(world, command);
                     break;
             }
@@ -411,6 +412,16 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     /// </summary>
     public void SlowWorld(World world)
     {
+        SlowWorldSteps(world);
+        ReportAllRoleChanges(world);
+    }
+
+    /// <summary>
+    /// The slow step's work; see <see cref="SlowWorld"/>.
+    /// </summary>
+    void SlowWorldSteps(World world)
+    {
+        _hookWorld = world;
         bool settle = world.Tick % SettlerEvery == 0;
         if (_captiveJobs.Count > 0) CatchCaptivePickups(world);
         if (settle)
@@ -426,6 +437,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             StepPatrols(world);
             StepStewards(world);
             StepAnimals(world);
+            StepCrimes(world);
             StepBeds(world);
             StepCustomJobs(world);
         }
@@ -483,6 +495,12 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     /// </summary>
     public void Ready(World world, bool fromSave)
     {
+        _hookWorld = world;
+        _brokenDecisions.Clear();
+        _brokenCrime.Clear();
+        _testingThieves.Clear();
+        FiefdomApi.UnregisterCrime(TestingCrimeId);
+        _reportedRoles.Clear();
         FiefdomApi.Bind(world, this);
         _dirty = true;
         _platoons.Clear();
@@ -509,10 +527,12 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _bedHealing.Clear();
         _bedHealingReloadPending = true;
         _hireTalkId = 0;
+        _caravanLook = 0;
         _reattach = true;
         ReattachLent(world);
         BuildStores(world);
         RebuildBedFilter();
+        View = Build(world);
     }
 
     /// <summary>
@@ -722,6 +742,9 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         WriteGuards(w);
         WriteBeds(w);
         WriteCustomJobs(w);
+        WriteCrimes(w);
+        WriteCaravanTrade(w);
+        WriteErrands(w);
     }
 
     /// <summary>
@@ -787,8 +810,12 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _sentences.Clear();
         _stewardDuty.Clear();
         _sentenceOutSince.Clear();
+        ClearCrimeState();
         ClearBedState();
         ClearCustomJobState();
+        _errands.Clear();
+        _caravanTradedAt.Clear();
+        _caravanLook = 0;
         _caravansFromOldSave = false;
         _caravanAnimalsFromOldSave = false;
         _traderTrips.Clear();
@@ -930,6 +957,12 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         else MigrateOldGuards();
         if (version >= 31) ReadBeds(r);
         if (version >= 32) ReadCustomJobs(r);
+        if (version >= 33) ReadCrimes(r);
+        if (version >= 34)
+        {
+            ReadCaravanTrade(r);
+            ReadErrands(r);
+        }
         _dirty = true;
     }
 
@@ -954,6 +987,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     {
         HashSentences(ref hasher);
         HashGuards(ref hasher);
+        HashCrimes(ref hasher);
         HashBeds(ref hasher);
         HashCustomJobs(ref hasher);
         foreach (var (id, rules) in _rules)
@@ -975,6 +1009,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             hasher.Add(group.Accepted);
             hasher.Add(group.Walks);
             hasher.Add(group.Visiting);
+            hasher.Add(group.Trading);
             hasher.Add(group.Shopped);
             hasher.Add(group.StayedNight);
             hasher.Add(double.IsNaN(group.LeaveAt) ? -1.0 : group.LeaveAt);
@@ -1119,6 +1154,8 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         HashCaravans(ref hasher);
         HashPatrols(ref hasher);
         HashRoads(ref hasher);
+        HashCaravanTrade(ref hasher);
+        HashErrands(ref hasher);
     }
 
     #endregion

@@ -251,13 +251,13 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Whether <paramref name="cold"/> counts as hostile for caging: an escaped slave of the player's, the player's enemy, a race the town attacks
-    /// on sight, or someone seen fighting the player's people near a town.
+    /// Whether <paramref name="cold"/> counts as hostile for caging: an escaped slave of the player's, the player's enemy, of a race or faction
+    /// the town attacks on sight, or someone seen fighting the player's people near a town.
     /// </summary>
     bool CageableHostile(CharacterId id, CharacterCold cold, TownState state, int playerFaction) =>
         (cold.SlaveState == 2 && cold.SlaveOwner == playerFaction)
         || (_aggro is not null && AggroSystem.IsEnemy(_aggro.Relations, playerFaction, cold.Faction))
-        || (cold.Race is { StringId: { } raceId } && state.AttackOnSight.Contains(raceId))
+        || MarkedOnSight(state, cold)
         || _foughtTown.ContainsKey(id);
 
     /// <summary>

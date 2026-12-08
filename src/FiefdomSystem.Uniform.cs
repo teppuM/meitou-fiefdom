@@ -411,18 +411,18 @@ public sealed partial class FiefdomSystem
                 break;
             }
         }
-        (Squad Merchant, long Price)? sale = null;
+        (Squad Merchant, long Price, string Counter)? sale = null;
         if (piece is null)
         {
             if (world.Squads.Find(cold.SquadId) is not { OwnPurse: true } guardSquad) return false;
-            foreach (var (_, merchantSquad, stock) in ActiveMerchantShops(world, town))
+            foreach (var (counter, merchantSquad, stock) in ActiveMerchantShops(world, town))
             {
                 if (stock.Items.FirstOrDefault(i => i.Record == record) is not { } found) continue;
                 long price = PriceOf(found);
                 if (guardSquad.Money < price) continue;
                 piece = found;
                 source = stock;
-                sale = (merchantSquad, price);
+                sale = (merchantSquad, price, counter.Id);
                 from = $"a town shop for {price} cats";
                 break;
             }
@@ -483,6 +483,7 @@ public sealed partial class FiefdomSystem
             long cut = bought.Price * cutPercent / 100;
             world.Player.Money += cut;
             bought.Merchant.Money += bought.Price - cut;
+            ReportSale(world, state.Key, town.Name, bought.Counter, cold, one.Name, bought.Price);
             RecordPlayerCut(state.Key, cut);
         }
         Log($"{cold.Name}: put on the uniform's {one.Name} from {from}{(old is not null ? $"; own {old.Name} to {putOld}" : "")}");
@@ -706,17 +707,17 @@ public sealed partial class FiefdomSystem
                 break;
             }
         }
-        (Squad Merchant, long Price)? sale = null;
+        (Squad Merchant, long Price, string Counter)? sale = null;
         if (piece is null && allowBuy && world.Squads.Find(cold.SquadId) is { OwnPurse: true } workerSquad)
         {
-            foreach (var (_, merchantSquad, stock) in ActiveMerchantShops(world, town))
+            foreach (var (counter, merchantSquad, stock) in ActiveMerchantShops(world, town))
             {
                 if (stock.Items.FirstOrDefault(i => i.Record == record) is not { } found) continue;
                 long price = PriceOf(found);
                 if (workerSquad.Money < price) continue;
                 piece = found;
                 source = stock;
-                sale = (merchantSquad, price);
+                sale = (merchantSquad, price, counter.Id);
                 from = $"a town shop for {price} cats";
                 break;
             }
@@ -775,6 +776,7 @@ public sealed partial class FiefdomSystem
             long cut = bought.Price * cutPercent / 100;
             world.Player.Money += cut;
             bought.Merchant.Money += bought.Price - cut;
+            ReportSale(world, state.Key, town.Name, bought.Counter, cold, one.Name, bought.Price);
             RecordPlayerCut(state.Key, cut);
         }
         Log($"{cold.Name}: put on the job uniform's {one.Name} from {from}{(old is not null ? $"; own {old.Name} to {putOld}" : "")}");

@@ -224,7 +224,7 @@ public sealed partial class FiefdomSystem
                 continue;
             }
 
-            long wage = TraitWage(id, ShiftWageOf(holder), world, holder.Town);
+            long wage = TownWage(id, ShiftWageOf(holder), world, holder.Town);
             if (wage <= 0)
             {
                 pay.Unpaid = 0;
@@ -242,9 +242,13 @@ public sealed partial class FiefdomSystem
             if (owed > 0 && world.Player.Money >= owed)
             {
                 world.Player.Money -= owed;
-                if (world.Squads.Find(cold.SquadId) is { OwnPurse: true } home) home.Money += owed;
+                long takeHome = DockFineFromWage(world, id, owed);
+                if (world.Squads.Find(cold.SquadId) is { OwnPurse: true } home) home.Money += takeHome;
                 if (pay.Unpaid > 0) TownOf(holder.Town).Tell(world.GameHours, $"{name} was paid and is back at work");
                 pay.Unpaid = 0;
+                if (FiefdomApi.HasTownEventListeners)
+                    EmitTownEvent(world, FiefdomTownEventKind.WagesPaid, holder.Town, FindTown(world, holder.Town)?.Name ?? holder.Town, actorLastingId: id,
+                        amount: owed);
                 _lastBill[holder.Town] = (bill.Paid + owed, bill.Unpaid);
             }
             else if (owed > 0 || pay.Unpaid > 0)
@@ -283,13 +287,13 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Pays one non-post town role (guard, porter, jailor, steward, trader, handler, road patrol) with trait wage adjustment, fine docking,
-    /// trait reveal tracking, and trait-adjusted unpaid leave thresholds. Returns true if paid, false if unpaid (with <paramref name="shouldLeave"/>
+    /// Pays one non-post town role (guard, porter, jailor, steward, trader, handler, road patrol), with the wage and unpaid patience other
+    /// mods' decisions give, and any fine owed docked. Returns true if paid, false if unpaid (with <paramref name="shouldLeave"/>
     /// set when the unpaid day count reached the character's personal limit and they can leave).
     /// </summary>
     bool TryPayRoleWage(World world, ulong id, string townKey, long baseWage, PayState pay, Meitou.Simulation.Factions.Squad? squad, out long owed, out bool shouldLeave)
     {
-        owed = TraitWage(id, baseWage, world, townKey);
+        owed = TownWage(id, baseWage, world, townKey);
         shouldLeave = false;
         if (owed <= 0) { pay.Unpaid = 0; return true; }
 
@@ -297,8 +301,11 @@ public sealed partial class FiefdomSystem
         if (world.Player.Money >= owed)
         {
             world.Player.Money -= owed;
-            if (squad is { OwnPurse: true }) squad.Money += owed;
+            long takeHome = DockFineFromWage(world, id, owed);
+            if (squad is { OwnPurse: true }) squad.Money += takeHome;
             pay.Unpaid = 0;
+            if (FiefdomApi.HasTownEventListeners)
+                EmitTownEvent(world, FiefdomTownEventKind.WagesPaid, townKey, FindTown(world, townKey)?.Name ?? townKey, actorLastingId: id, amount: owed);
             _lastBill[townKey] = (bill.Paid + owed, bill.Unpaid);
             return true;
         }
@@ -723,7 +730,16 @@ public sealed partial class FiefdomSystem
         return shift switch { Shift.Day => day, Shift.Night => !day, _ => true };
     }
 
-    bool OnShiftFor(World world, ulong lid, Shift shift, double hours, bool healthyAndFed) => OnShift(shift, hours);
+    /// <summary>
+    /// Whether a worker is at their post at <paramref name="hours"/>: their shift's hours, as other mods' decisions adjust them.
+    /// <paramref name="healthyAndFed"/> is kept for callers; the decision hooks read the worker's state for themselves.
+    /// </summary>
+    bool OnShiftFor(World world, ulong lid, Shift shift, double hours, bool healthyAndFed)
+    {
+        if (FiefdomApi.DecisionHooks.Length == 0) return OnShift(shift, hours);
+        string townKey = _residents.TryGetValue(lid, out var r) ? r.Town : "";
+        return DecideOnDuty(world, lid, townKey, shift, hours);
+    }
 
     /// <summary>
     /// Whether a holder of <paramref name="shift"/> and one of <paramref name="other"/> work at the same time.
@@ -1023,8 +1039,8 @@ public sealed partial class FiefdomSystem
 
     /// <summary>
     /// Fills <see cref="_wanted"/> with the jobs a holder of <paramref name="post"/> should have: none off shift; on shift the post's own job, then
-    /// the same kind of work on every other post of the town (<see cref="WorkPost.Cover"/>), as a player's worker with several jobs has them. A
-    /// Jack of all trades also covers other open machine types in town after their own cover group.
+    /// the same kind of work on every other post of the town (<see cref="WorkPost.Cover"/>), as a player's worker with several jobs has them.
+    /// Another mod's decision may narrow that to the post alone, or widen it to every open machine in town after the same kind.
     /// </summary>
     void WantedJobs(World world, int town, WorkPost post, bool on, ulong holderId = 0)
     {
@@ -1034,9 +1050,21 @@ public sealed partial class FiefdomSystem
         _wanted.Add((new GivenJob(post.Job, post.Site.Id), post.Order));
         if (post.Cover is null) return;
 
+        var scope = holderId != 0 && FiefdomApi.DecisionHooks.Length > 0
+            ? DecideCover(world, holderId, _residents.TryGetValue(holderId, out var hr) ? hr.Town : "")
+            : CoverScope.SameKind;
+        if (scope == CoverScope.OwnPostOnly) return;
+        bool jack = scope == CoverScope.AnyMachine;
         foreach (var other in PostsOf(world, town))
-            if (other.Site.Id != post.Site.Id && other.Cover == post.Cover)
+        {
+            if (other.Site.Id == post.Site.Id || other.Cover is null) continue;
+            if (other.Cover == post.Cover)
                 _wanted.Add((new GivenJob(other.Job, other.Site.Id), other.Order));
+            else if (jack && other.Kind == PostKind.Machine)
+            {
+                _wanted.Add((new GivenJob(other.Job, other.Site.Id), other.Order));
+            }
+        }
     }
 
     /// <summary>

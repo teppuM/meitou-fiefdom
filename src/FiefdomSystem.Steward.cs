@@ -100,6 +100,17 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void StopSteward(World world, ulong id) => UnsetSteward(world, id, "is no longer steward");
 
+    /// <summary>
+    /// The word a <see cref="FiefdomTownEventKind.PrisonerSentenced"/> report gives for a sentence.
+    /// </summary>
+    static string SentenceWord(Sentence sentence) => sentence switch
+    {
+        Sentence.Keep => "keep",
+        Sentence.Enslave => "enslave",
+        Sentence.Free => "free",
+        _ => "none",
+    };
+
     void UnsetSteward(World world, ulong id, string why)
     {
         foreach (var state in _towns.Values)
@@ -301,6 +312,7 @@ public sealed partial class FiefdomSystem
         // Reached, or (for a prisoner or an idle townsperson) unreachable after several tries: done from here, so one cage or person the steward
         // cannot walk to never blocks every later duty. Settler groups are judged from afar after their hour instead.
         if (Vector2.Distance(new Vector2(pos.X, pos.Z), new Vector2(duty.At.X, duty.At.Z)) <= duty.Reach
+            || (duty.Kind == DutyKind.Idle && FiefdomApi.DecisionHooks.Length > 0 && DecideStewardFillsFromAfar(world, state.Key, id))
             || duty.Kind != DutyKind.Settlers && duty.PathRetries >= StewardWalkTries)
         {
             if (duty.Kind == DutyKind.Prisoner) SentencePrisoner(world, town, state, slot, cold, duty.Who);
@@ -453,21 +465,32 @@ public sealed partial class FiefdomSystem
         ulong lid = world.LastingIds.GetOrGive(cid).Value;
         if (_sentences.ContainsKey(lid)) return;
 
+        ulong stewardLid = cold.LastingId.IsNone ? 0 : cold.LastingId.Value;
         bool enemy = CageableHostile(cid, pc, state, world.Player.Faction);
         var theirs = world.Squads.Find(pc.SquadId);
         long purse = theirs?.Money ?? 0;
-        var ruling = Steward.Sentence(cold.Personality, enemy, state.EnslavePrisoners, purse, Rng.Hash(world.Seed, lid, RollPurpose, 0x5E47));
+        ulong sentenceRoll = Rng.Hash(world.Seed, lid, RollPurpose, 0x5E47);
+        var ruling = Steward.Sentence(cold.Personality, enemy, state.EnslavePrisoners, purse, sentenceRoll);
+        if (FiefdomApi.DecisionHooks.Length > 0)
+            ruling = DecidePrisonerSentence(world, state.Key, stewardLid, lid, enemy, theirs is null ? 0 : purse, ruling);
+        if (ruling.Sentence == Sentence.Enslave && !state.EnslavePrisoners) ruling = ruling with { Sentence = Sentence.Keep };
         world.Bark(table.IdOf(slot), ruling.Says);
         if (ruling.Bribe > 0 && theirs is not null && world.Squads.Find(cold.SquadId) is { OwnPurse: true } own)
         {
             theirs.Money -= ruling.Bribe;
             own.Money += ruling.Bribe;
+            ReportOrHideCrime(world, town, state, stewardLid, cold.Name, table.Next[slot].Position, CrimeKind.Bribery, ruling.Bribe);
         }
+        bool sentenced = true;
         switch (ruling.Sentence)
         {
             case Sentence.Free:
-                if (world.Fixtures.Release(world, cid, world.Player.Faction, jailer: true))
+                sentenced = world.Fixtures.Release(world, cid, world.Player.Faction, jailer: true);
+                if (sentenced)
+                {
                     state.Tell(world.GameHours, ruling.Bribe > 0 ? $"steward {cold.Name} let {pc.Name} go" : $"steward {cold.Name} let {pc.Name} go free");
+                    EmitTownEvent(world, FiefdomTownEventKind.PrisonerReleased, state.Key, town.Name, targetLastingId: lid);
+                }
                 break;
             default:
                 _sentences[lid] = new SentenceMark(ruling.Sentence, ByPlayer: false);
@@ -475,6 +498,9 @@ public sealed partial class FiefdomSystem
                     ? $"steward {cold.Name} sentenced {pc.Name} to slavery" : $"steward {cold.Name} keeps {pc.Name} caged");
                 break;
         }
+        if (sentenced)
+            EmitTownEvent(world, FiefdomTownEventKind.PrisonerSentenced, state.Key, town.Name, actorLastingId: stewardLid, targetLastingId: lid,
+                detail: SentenceWord(ruling.Sentence));
         Log($"{town.Name}: steward {cold.Name} sentenced {pc.Name} (enemy {enemy}, purse {purse}): {ruling.Sentence}"
             + (ruling.Bribe > 0 ? $", bribe {ruling.Bribe}" : ""));
         _stewardDuty.Remove(cold.LastingId.Value);
@@ -535,13 +561,19 @@ public sealed partial class FiefdomSystem
                 break;
             case Sentence.Free:
                 _sentences.Remove(lid);
-                if (world.Fixtures.Release(world, set.Character, world.Player.Faction, jailer: true)) state.Tell(world.GameHours, $"{cold.Name} was let go");
+                if (world.Fixtures.Release(world, set.Character, world.Player.Faction, jailer: true))
+                {
+                    state.Tell(world.GameHours, $"{cold.Name} was let go");
+                    EmitTownEvent(world, FiefdomTownEventKind.PrisonerReleased, state.Key, town.Name, targetLastingId: lid);
+                }
                 break;
             default:
                 _sentences[lid] = new SentenceMark(set.Sentence, ByPlayer: true);
                 state.Tell(world.GameHours, set.Sentence == Sentence.Enslave ? $"{cold.Name} is sentenced to slavery" : $"{cold.Name} is to be kept caged");
                 break;
         }
+        if (set.Sentence != Sentence.None)
+            EmitTownEvent(world, FiefdomTownEventKind.PrisonerSentenced, state.Key, town.Name, targetLastingId: lid, detail: SentenceWord(set.Sentence));
         Log($"{town.Name}: the player sentenced {cold.Name}: {set.Sentence}");
         _dirty = true;
         return true;

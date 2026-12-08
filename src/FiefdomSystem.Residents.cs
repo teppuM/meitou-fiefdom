@@ -43,6 +43,8 @@ public sealed partial class FiefdomSystem
         _paidDay = day;
         TellShares(world);
         PayWages(world);
+        if (CrimeActive)
+            foreach (var (town, state) in LiveTowns(world)) AuditTownBooks(world, town, state);
         long each = (long)FiefdomSettings.Current.OutsideIncome * days;
         if (each <= 0) return;
 
@@ -61,7 +63,7 @@ public sealed partial class FiefdomSystem
                 ulong lid = c.LastingId.Value;
                 if (!_residents.ContainsKey(lid) || HasRole(lid)) continue;
                 living++;
-                totalAdded += each;
+                totalAdded += DockFineFromWage(world, lid, each);
             }
             squad.Money += totalAdded;
             if (living > 0) Log($"{squad.Name}: {living} resident(s) without a post paid {totalAdded} outside income for {days} day(s), purse now {squad.Money}");
@@ -96,7 +98,8 @@ public sealed partial class FiefdomSystem
                 _starvingSince[id] = now;
                 continue;
             }
-            if (now - since < limit || _player is null || !CanLeaveOrEvict(world, id)) continue;
+            double personalLimit = DecideHungerPatience(world, id, r.Town, limit);
+            if (now - since < personalLimit || _player is null || !CanLeaveOrEvict(world, id)) continue;
 
             if (table.Cold(slot) is { } leavingCold)
             {
@@ -120,36 +123,26 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Adjusts a resident's daily or shift wage for any registered external behavior provider.
+    /// A townsperson's wage for a day's work: the base, adjusted by other mods' decisions and behavior providers.
     /// </summary>
-    internal long TraitWage(ulong lid, long baseWage, World? world = null, string townKey = "")
-    {
-        if (baseWage <= 0) return baseWage;
-        long wage = baseWage;
-        if (world is not null && FiefdomApi.HasBehaviorProviders)
-        {
-            var ext = ExternalBehaviorOf(world, lid, townKey);
-            if (ext.WagePercent != 100) wage = Math.Max(1, wage * ext.WagePercent / 100);
-        }
-        return wage;
-    }
+    internal long TownWage(ulong lid, long baseWage, World? world = null, string townKey = "") =>
+        world is null || baseWage <= 0 ? baseWage : DecideWage(world, lid, townKey, baseWage);
 
     /// <summary>
-    /// How many consecutive unpaid days before this resident leaves town (3 by default), adjusted by any registered external behavior provider.
+    /// How many consecutive unpaid days before this townsperson leaves town (3 unless another mod's decision or a behavior provider says
+    /// otherwise; <see cref="int.MaxValue"/> for never).
     /// </summary>
-    internal int UnpaidLeaveDays(ulong lid, World? world = null, string townKey = "")
-    {
-        int days = 3;
-        if (world is not null && FiefdomApi.HasBehaviorProviders)
-        {
-            var ext = ExternalBehaviorOf(world, lid, townKey);
-            if (ext.UnpaidPatienceDaysDelta != 0) days = Math.Max(1, days + ext.UnpaidPatienceDaysDelta);
-        }
-        return days;
-    }
+    internal int UnpaidLeaveDays(ulong lid, World? world = null, string townKey = "") =>
+        DecideUnpaidPatience(world, lid, townKey).LeaveAfter;
 
     /// <summary>
-    /// Whether this resident has stopped working due to unpaid wages.
+    /// Whether this townsperson has stopped working over unpaid wages (after one unpaid day unless another mod's decision says otherwise).
     /// </summary>
-    internal bool StoppedUnpaid(ulong lid, int unpaidDays) => unpaidDays >= 1;
+    internal bool StoppedUnpaid(ulong lid, int unpaidDays)
+    {
+        if (unpaidDays <= 0) return false;
+        if (FiefdomApi.DecisionHooks.Length == 0 || _hookWorld is not { } world) return unpaidDays >= 1;
+        string townKey = _residents.TryGetValue(lid, out var r) ? r.Town : "";
+        return unpaidDays >= DecideUnpaidPatience(world, lid, townKey).StopAfter;
+    }
 }

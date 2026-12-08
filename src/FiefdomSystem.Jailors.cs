@@ -763,6 +763,7 @@ public sealed partial class FiefdomSystem
             if (!cold.CarriedBy.IsNone || cold.Race is not { Carriable: true }) continue;
             if (cold.Medical is not { Dead: false, Incapacitated: true }) continue;
             if (SquadRegistry.IsAnimal(cold)) continue;
+            if (cold.SlaveState == 1 && cold.SlaveOwner == playerFaction) continue;   // the town's own enslaved workers
 
             var pos = table.Next[s].Position;
             float d2 = (pos.X - centre.X) * (pos.X - centre.X) + (pos.Z - centre.Y) * (pos.Z - centre.Y);
@@ -771,7 +772,7 @@ public sealed partial class FiefdomSystem
             bool escapedSlave = cold.SlaveState == 2 && cold.SlaveOwner == playerFaction;
             bool hostile = escapedSlave
                 || AggroSystem.IsEnemy(_data.Relations, playerFaction, cold.Faction)
-                || (cold.Race is { StringId: { } raceId } && state.AttackOnSight.Contains(raceId));
+                || MarkedOnSight(state, cold);
             if (!hostile) continue;
 
             var cid = table.IdOf(s);
@@ -832,12 +833,14 @@ public sealed partial class FiefdomSystem
     /// </summary>
     (CharacterId Prisoner, string? CageId)? FindHungryPrisoner(World world, int town, string townKey, ulong jailorId = 0)
     {
-        float hungerLimit = Hungry;
+        bool asked = jailorId != 0 && FiefdomApi.DecisionHooks.Length > 0;
         var table = world.Characters;
         for (int s = 0; s < table.HighWater; s++)
         {
             if (!table.Next[s].Alive || table.Cold(s) is not { IsImprisoned: true, InWhat: { } cageId } cold) continue;
-            if (cold.Medical is not { Dead: false } med || med.Hunger >= hungerLimit) continue;
+            if (cold.Medical is not { Dead: false } med) continue;
+            float hungerLimit = asked && !cold.LastingId.IsNone ? DecidePrisonerCare(world, townKey, jailorId, cold.LastingId.Value, Hungry) : Hungry;
+            if (med.Hunger >= hungerLimit) continue;
             if (world.Buildings.Find(cageId) is not { Complete: true } site || site.Owner != world.Player.Faction || TownOf(world, site) != town)
                 continue;
             if (cold.Inventory is null || HasFoodItem(cold.Inventory)) continue;
@@ -853,7 +856,9 @@ public sealed partial class FiefdomSystem
             if (rec.Town != townKey) continue;
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int s) || table.Cold(s) is not { IsImprisoned: false, SlaveState: 1 } cold) continue;
-            if (cold.Medical is not { Dead: false } med || med.Hunger >= hungerLimit) continue;
+            if (cold.Medical is not { Dead: false } med) continue;
+            float slaveLimit = asked ? DecidePrisonerCare(world, townKey, jailorId, id, Hungry) : Hungry;
+            if (med.Hunger >= slaveLimit) continue;
             if (cold.Inventory is null || HasFoodItem(cold.Inventory)) continue;
             if (IsClaimedByOtherJailor(c)) continue;
             return (c, null);
@@ -885,7 +890,9 @@ public sealed partial class FiefdomSystem
         {
             var hostile = FindDownedHostile(world, town, state);
             if (!hostile.IsNone)
+            {
                 return new JailorRound { Task = JailorTask.CageHostile, Target = hostile, CageId = freeCage.Id };
+            }
         }
 
         if (state.EnslavePrisoners && FindPrisonerToEnslave(world, town.Number) is { } toEnslave)

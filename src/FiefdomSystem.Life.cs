@@ -15,6 +15,11 @@ namespace Fiefdom;
 /// </summary>
 public sealed record SetAttackOnSight(int Town, string Race, bool Attack) : SettlerCommand;
 
+/// <summary>
+/// Sets whether a town's guards attack anyone of a faction on sight inside the town, whatever their race (FACTION string id).
+/// </summary>
+public sealed record SetFactionAttack(int Town, string Faction, bool Attack) : SettlerCommand;
+
 public sealed partial class FiefdomSystem
 {
     /// <summary>
@@ -111,6 +116,49 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
+    /// Sets a town's attack-on-sight rule for a faction. Only factions in the merged game data are taken, so the rule always names a real one.
+    /// </summary>
+    void Apply(World world, PlayerTown town, TownState state, SetFactionAttack command)
+    {
+        if (string.IsNullOrEmpty(command.Faction) || (command.Attack && FactionName(command.Faction) is null)) return;
+        if (command.Attack) state.AttackFactions.Add(command.Faction);
+        else state.AttackFactions.Remove(command.Faction);
+        state.Tell(world.GameHours, $"guards {(command.Attack ? "now attack" : "no longer attack")} anyone of {FactionName(command.Faction) ?? command.Faction} on sight");
+        _dirty = true;
+    }
+
+    /// <summary>
+    /// A faction's string id by its index in the merged game data; null for no faction.
+    /// </summary>
+    string? FactionKey(int faction) => faction >= 0 && faction < _data.Factions.Count ? _data.Factions[faction].Id : null;
+
+    /// <summary>
+    /// A faction's name by its string id; null when no faction in the merged game data has that id (its mod was taken out).
+    /// </summary>
+    string? FactionName(string id)
+    {
+        if (_factionNames is null)
+        {
+            _factionNames = new(StringComparer.Ordinal);
+            for (int i = 0; i < _data.Factions.Count; i++)
+                _factionNames.TryAdd(_data.Factions[i].Id, _data.Factions[i].Name is { Length: > 0 } name ? name : _data.Factions[i].Id);
+        }
+        return _factionNames.GetValueOrDefault(id);
+    }
+
+    /// <summary>
+    /// Faction names by string id, built once from the merged game data on first use.
+    /// </summary>
+    Dictionary<string, string>? _factionNames;
+
+    /// <summary>
+    /// Whether the town's guards attack this character on sight: of a race or a faction the town marks.
+    /// </summary>
+    bool MarkedOnSight(TownState state, CharacterCold cold) =>
+        (state.AttackOnSight.Count > 0 && cold.Race is { StringId: { } race } && state.AttackOnSight.Contains(race))
+        || (state.AttackFactions.Count > 0 && FactionKey(cold.Faction) is { } faction && state.AttackFactions.Contains(faction));
+
+    /// <summary>
     /// Every two seconds: notes the races of everyone not of the player's faction in or near each town (for the Policies tab), lets the town's
     /// guard captain muster all guards when hostiles approach, sends guards after attack-on-sight races, and lets residents greet your people.
     /// </summary>
@@ -122,9 +170,10 @@ public sealed partial class FiefdomSystem
             var centre = Centre(town);
             bool captain = _aggro is not null && CaptainHere(world, town, state) is not null;
             float baseNear = town.Radius + 500;
-            float r2 = town.Radius * town.Radius, near2 = baseNear * baseNear;
+            float watchNear = captain ? DecideWatchRange(world, state.Key, town.Radius, baseNear) : baseNear;
+            float r2 = town.Radius * town.Radius, near2 = watchNear * watchNear;
             var table = world.Characters;
-            var outsiders = new List<(int Slot, string Race, float D2)>();
+            var outsiders = new List<(int Slot, float D2)>();
             var hostiles = new List<(int Slot, Vector3 At, int Faction)>();
             var mine = new List<Vector3>();
             // A threat for the muster: a faction the game treats as the player's enemy (hostile and not coexisting) near the town, or anyone not
@@ -141,6 +190,9 @@ public sealed partial class FiefdomSystem
                 if (d2 > near2) continue;
                 if (cold.Race?.StringId is { } race && (!state.Seen.TryGetValue(race, out double last) || world.GameHours - last > 1))
                     state.Seen[race] = world.GameHours;
+                if (!cold.IsPlayer && cold.Faction != playerFaction && FactionKey(cold.Faction) is { } faction
+                    && (!state.SeenFactions.TryGetValue(faction, out double lastFaction) || world.GameHours - lastFaction > 1))
+                    state.SeenFactions[faction] = world.GameHours;
                 if (cold.IsPlayer)
                 {
                     if (d2 <= r2 && world.Squads.Find(cold.SquadId) is { Independent: false } squad && !squad.ModTags.ContainsKey(ModId)) mine.Add(at);
@@ -151,7 +203,7 @@ public sealed partial class FiefdomSystem
                 // inside it always counts.
                 bool held = cold.IsImprisoned || !cold.CarriedBy.IsNone || (cold.SlaveState == 1 && cold.SlaveOwner == playerFaction)
                     || cold.InSomething == Meitou.Simulation.Locks.HeldState.Imprisoned;
-                if (!held && cold.Race?.StringId is { } outsiderRace && d2 <= r2) outsiders.Add((i, outsiderRace, d2));
+                if (!held && d2 <= r2) outsiders.Add((i, d2));
                 if (watch && cold.Medical is { Incapacitated: false } && !held)
                 {
                     if (cold.InCombat && d2 <= r2) hostiles.Add((i, at, cold.Faction));
@@ -164,18 +216,22 @@ public sealed partial class FiefdomSystem
                             long since = _nearSince.TryGetValue(who, out var seen) ? seen.Since : world.Tick;
                             _nearSince[who] = (since, world.Tick);
                             if (world.Tick - since < LoiterTicks || cold.InCombat)
+                            {
                                 hostiles.Add((i, at, cold.Faction));
+                            }
                         }
                     }
                 }
             }
             foreach (var race in state.Seen.Where(p => world.GameHours - p.Value > SeenFor && !state.AttackOnSight.Contains(p.Key)).Select(p => p.Key).ToList())
                 state.Seen.Remove(race);
+            foreach (var faction in state.SeenFactions.Where(p => world.GameHours - p.Value > SeenFor && !state.AttackFactions.Contains(p.Key)).Select(p => p.Key).ToList())
+                state.SeenFactions.Remove(faction);
 
             if (hostiles.Count > 0) _threatSeen[state.Key] = world.Tick;
             StepCaptainMuster(world, town, state, hostiles);
             if (_hunts.Count > 0) CallOffHunts(world, town);
-            if (state.AttackOnSight.Count > 0 && outsiders.Count > 0) Enforce(world, town, state, outsiders);
+            if ((state.AttackOnSight.Count > 0 || state.AttackFactions.Count > 0) && outsiders.Count > 0) Enforce(world, town, state, outsiders);
             if (mine.Count > 0) Greet(world, state, mine);
         }
 
@@ -308,11 +364,44 @@ public sealed partial class FiefdomSystem
                     (left ??= []).Add($"{cold.Name} ({(cold.InCombat ? "fighting" : "bandaging")})");
                     continue;
                 }
-                if (!cold.LastingId.IsNone) _patrolWalks.Remove(cold.LastingId.Value);   // the rally walk is not a patrol leg
+                ulong glid = cold.LastingId.IsNone ? 0 : cold.LastingId.Value;
+                if (glid != 0 && FiefdomApi.DecisionHooks.Length > 0)
+                {
+                    var answer = DecideMuster(world, glid, state.Key, isGuard: true);
+                    if (answer == MusterAnswer.SleepThrough && cold.InSomething != Meitou.Simulation.Locks.HeldState.Bed) answer = MusterAnswer.Stay;
+                    if (answer != MusterAnswer.Join)
+                    {
+                        (left ??= []).Add($"{cold.Name} ({answer switch { MusterAnswer.SleepThrough => "slept through muster", MusterAnswer.Shelter => "sheltered at home", _ => "stayed away" }})");
+                        if (answer == MusterAnswer.Shelter && _residents.TryGetValue(glid, out var gres)
+                            && world.Buildings.Find(gres.Home) is { Complete: true, Destroyed: false } ghome)
+                            world.GiveOrder(m, TaskType.MoveCusOrdered, point: ghome.Position);
+                        continue;
+                    }
+                }
+                if (glid != 0) _patrolWalks.Remove(glid);   // the rally walk is not a patrol leg
                 world.GiveOrder(m, TaskType.MoveCusOrdered, point: rally);
                 mustered.Add(m);
             }
         }
+        // Residents who are not guards stay as they are, unless another mod's decision has them join the defence or shelter at home.
+        if (FiefdomApi.DecisionHooks.Length > 0)
+            foreach (var (rlid, res) in _residents)
+            {
+                if (res.Town != state.Key || IsGuardOrCustomGuard(rlid)) continue;
+                var answer = DecideMuster(world, rlid, state.Key, isGuard: false);
+                if (answer is not (MusterAnswer.Join or MusterAnswer.Shelter)) continue;
+                var rcid = world.LastingIds.Find(new LastingId(rlid));
+                if (rcid.IsNone || !charTable.TryResolveNext(rcid, out int rs) || !charTable.Next[rs].Alive) continue;
+                if (charTable.Cold(rs) is not { IsPlayer: true, Medical: { Dead: false, Incapacitated: false }, InCombat: false, IsImprisoned: false }) continue;
+                if (!InTown(charTable.Next[rs].Position, town)) continue;
+                if (answer == MusterAnswer.Join)
+                {
+                    world.GiveOrder(rcid, TaskType.MoveCusOrdered, point: rally);
+                    mustered.Add(rcid);
+                }
+                else if (world.Buildings.Find(res.Home) is { Complete: true, Destroyed: false } homeSite)
+                    world.GiveOrder(rcid, TaskType.MoveCusOrdered, point: homeSite.Position);
+            }
         if (mustered.Count == 0)
         {
             // Nobody could come: say who and why, once a game hour while it lasts (this runs every two seconds with no muster recorded).
@@ -339,14 +428,20 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Sends the town's free patrol guards (awake, not fighting, not already sent after someone) after the nearest outsider in town of a race the
-    /// town attacks on sight, once. Gate guards keep their gates: their own package fights what comes at them without leaving town.
+    /// Sends the town's free patrol guards (awake, not fighting, not already sent after someone) after the nearest outsider in town of a race or
+    /// a faction the town attacks on sight, once. Gate guards keep their gates: their own package fights what comes at them without leaving town.
     /// </summary>
-    void Enforce(World world, PlayerTown town, TownState state, List<(int Slot, string Race, float D2)> outsiders)
+    void Enforce(World world, PlayerTown town, TownState state, List<(int Slot, float D2)> outsiders)
     {
         var table = world.Characters;
-        var target = outsiders.Where(o => state.AttackOnSight.Contains(o.Race) && table.Cold(o.Slot) is { Medical.Incapacitated: false })
-            .OrderBy(o => o.D2).Select(o => (int?)o.Slot).FirstOrDefault();
+        int? target = null;
+        float best = float.MaxValue;
+        foreach (var (s, d2) in outsiders)
+        {
+            if (d2 >= best || table.Cold(s) is not { Medical.Incapacitated: false } cold || !MarkedOnSight(state, cold)) continue;
+            target = s;
+            best = d2;
+        }
         if (target is not { } slot) return;
         var id = table.IdOf(slot);
 
@@ -362,9 +457,12 @@ public sealed partial class FiefdomSystem
         if (guards.Count == 0) return;
         foreach (var g in guards) _hunts[g] = id;
         world.Commands.Enqueue(new AttackOrder(guards, id) { Tick = world.Tick + 1 });
-        string race = SettlerData.RaceName(table.Cold(slot)!.Race!.StringId);
-        state.Tell(world.GameHours, $"the guards went after {table.Cold(slot)!.Name} ({race}) on sight");
-        Log($"{town.Name}: {guards.Count} guard(s) ordered to attack {table.Cold(slot)!.Name} ({race})");
+        var marked = table.Cold(slot)!;
+        string why = marked.Race is { StringId: { } raceId } && state.AttackOnSight.Contains(raceId)
+            ? SettlerData.RaceName(raceId)
+            : FactionKey(marked.Faction) is { } factionId ? FactionName(factionId) ?? factionId : "";
+        state.Tell(world.GameHours, $"the guards went after {marked.Name} ({why}) on sight");
+        Log($"{town.Name}: {guards.Count} guard(s) ordered to attack {marked.Name} ({why})");
         _dirty = true;
     }
 
@@ -381,14 +479,41 @@ public sealed partial class FiefdomSystem
         foreach (var (guard, target) in _hunts.ToList())
         {
             if (!guards.Contains(guard)) continue;
+            float guardReach = reach;
+            if (FiefdomApi.DecisionHooks.Length > 0 && table.TryResolveNext(guard, out int gs) && table.Cold(gs) is { LastingId.IsNone: false } gcold
+                && KeyOf(town) is { } tkey)
+                guardReach = DecideChaseRange(world, gcold.LastingId.Value, tkey, town.Radius, reach);
             float dist = table.TryResolveNext(target, out int t) && table.Next[t].Alive && table.Cold(t) is { Medical.Incapacitated: false }
                 ? Vector2.Distance(new(table.Next[t].Position.X, table.Next[t].Position.Z), centre)
                 : float.MaxValue;
-            if (dist <= reach) continue;
+            if (dist <= guardReach)
+            {
+                continue;
+            }
             _hunts.Remove(guard);
             if (table.TryResolveNext(guard, out int g) && PlayerOrders.Holds(world, g)) world.Commands.Enqueue(new StopCommand([guard]) { Tick = world.Tick + 1 });
         }
     }
+
+    /// <summary>
+    /// Whether guard <paramref name="lid"/> is currently on shift according to their patrol or gate line schedule.
+    /// </summary>
+    bool GuardOnShift(World world, string townKey, ulong lid)
+    {
+        bool isDay = OnShift(Shift.Day, world.GameHours);
+        if (_patrolGuards.TryGetValue(lid, out _))
+        {
+            var hours = HoursOf(townKey, PatrolGuardLine + townKey);
+            return hours switch { Hours.Day => isDay, Hours.Night => !isDay, _ => true };
+        }
+        if (_gateGuards.TryGetValue(lid, out var gg))
+        {
+            var hours = HoursOf(townKey, GateGuardLine + gg.Gate);
+            return hours switch { Hours.Day => isDay, Hours.Night => !isDay, _ => true };
+        }
+        return true;
+    }
+
 
     /// <summary>
     /// A resident near one of the player's own people, awake and not fighting, who has not greeted anyone today, says a greeting aloud: at most
@@ -417,7 +542,8 @@ public sealed partial class FiefdomSystem
                     TownRole.Post or TownRole.Porter or TownRole.Jailor or TownRole.Trader or TownRole.CaravanGuard or TownRole.BeastHandler or TownRole.Steward => WorkerGreetings,
                     TownRole.None => Greetings,
                 }, id, day);
-            world.Bark(c, line);
+            if (FiefdomApi.DecisionHooks.Length > 0) line = DecideGreeting(world, id, state.Key, line);
+            if (line.Length > 0) world.Bark(c, line);
             Log($"{r.Name} greeted your people: \"{line}\"");
             _greeted[id] = day;
             _lastGreeting[state.Key] = world.Tick;

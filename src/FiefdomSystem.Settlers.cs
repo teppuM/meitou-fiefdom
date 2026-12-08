@@ -101,6 +101,12 @@ public sealed record PlanGuardFurniture(int Town, string Record, Vector3 Offset)
 public sealed record BringVisitors(int Town, int MinSize = 0) : SettlerCommand;
 
 /// <summary>
+/// For testing: the town's next trader caravan is due now and comes from close by (it comes once the town is open to the public and has a
+/// staffed merchant shop).
+/// </summary>
+public sealed record BringCaravan(int Town) : SettlerCommand;
+
+/// <summary>
 /// For testing: sends <paramref name="Character"/> to the first free bed of the town's inns, so the inn is full when visitors come.
 /// </summary>
 public sealed record TakeInnBed(int Town, CharacterId Character) : SettlerCommand;
@@ -296,6 +302,7 @@ public sealed partial class FiefdomSystem
             SetAllowHarmed c => c.Town,
             SetRaceBlocked c => c.Town,
             SetAttackOnSight a => a.Town,
+            SetFactionAttack a => a.Town,
             AppointSteward c => c.Town,
             AppointCaptain c => c.Town,
             SetUniform c => c.Town,
@@ -307,6 +314,7 @@ public sealed partial class FiefdomSystem
             PlanGuardBeds c => c.Town,
             PlanGuardFurniture c => c.Town,
             BringVisitors c => c.Town,
+            BringCaravan c => c.Town,
             TakeInnBed c => c.Town,
             LogMinds c => c.Town,
             TakePosts c => c.Town,
@@ -383,6 +391,13 @@ public sealed partial class FiefdomSystem
                 else _hurryMinSize.Remove(state.Key);
                 Log($"{town.Name}: visitors due now (testing){(town.Public ? "" : "; the town is not open to the public")}");
                 break;
+            case BringCaravan:
+                foreach (var group in _groups.Values.Where(g => g.Town == state.Key && g.Trading && g.Stage == GroupStage.Travelling).ToList())
+                    Release(world, group, state, "was sent on its way for a test");
+                state.NextCaravan = world.GameHours;
+                _hurry.Add(state.Key + CaravanHurry);
+                Log($"{town.Name}: a caravan is due now (testing){(town.Public ? "" : "; the town is not open to the public")}");
+                break;
             case TakeInnBed take:
                 if (OpenInns(world, town) is [var (inn, free), ..])
                 {
@@ -407,6 +422,9 @@ public sealed partial class FiefdomSystem
                 Log($"{town.Name}: planned {pieces.Count} {plan.Record} in its guardhouses (testing)");
                 break;
             case SetAttackOnSight attack:
+                Apply(world, town, state, attack);
+                break;
+            case SetFactionAttack attack:
                 Apply(world, town, state, attack);
                 break;
             case PlanFurniture plan:
@@ -507,7 +525,7 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// Sends a resident away: they leave the player's faction as a dismissed character does.
     /// </summary>
-    void Evict(World world, CharacterId character, FiefdomTownEventKind eventKind = FiefdomTownEventKind.ResidentEvicted)
+    void Evict(World world, CharacterId character, FiefdomTownEventKind eventKind = FiefdomTownEventKind.ResidentEvicted, string reason = "")
     {
         var table = world.Characters;
         if (_player is null || !table.TryResolveNext(character, out int slot) || table.Cold(slot) is not { IsPlayer: true } cold) return;
@@ -525,8 +543,9 @@ public sealed partial class FiefdomSystem
 
         _residents.Remove(cold.LastingId.Value);
         ClearGuardTracking(world, cold.LastingId.Value);
-        TownOf(resident.Town).Tell(world.GameHours, $"{cold.Name} was evicted");
-        EmitTownEvent(world, eventKind, resident.Town, FindTown(world, resident.Town)?.Name ?? resident.Town, actorLastingId: cold.LastingId.Value, detail: cold.Name);
+        TownOf(resident.Town).Tell(world.GameHours, reason.Length > 0 ? $"{cold.Name} left the town: {reason}" : $"{cold.Name} was evicted");
+        EmitTownEvent(world, eventKind, resident.Town, FindTown(world, resident.Town)?.Name ?? resident.Town, actorLastingId: cold.LastingId.Value,
+            detail: reason.Length > 0 ? reason : cold.Name);
     }
 
     /// <summary>
@@ -667,7 +686,9 @@ public sealed partial class FiefdomSystem
         {
             Arrivals(world, town, state);
             Visits(world, town, state);
+            CaravanVisits(world, town, state);
         }
+        StepCaravanTrade(world);
         PayOutsideIncome(world);
         StepPosts(world);
         StepMerchants(world);
@@ -678,6 +699,7 @@ public sealed partial class FiefdomSystem
         StepGuardArmory(world);
         StepJobUniforms(world);
         StepLife(world);
+        StepErrands(world);
         if (world.Tick % (SettlerEvery * 30) == 0)
         {
             CheckHunger(world);
@@ -700,13 +722,17 @@ public sealed partial class FiefdomSystem
     {
         _reattach = false;
         _platoons.Clear();
-        var byTag = new Dictionary<string, Platoon>(StringComparer.Ordinal);
-        foreach (var p in world.Platoons.All)
-            if (p.ModTag.StartsWith(ModId + ":group:", StringComparison.Ordinal)) byTag[p.ModTag] = p;
-
         foreach (var group in _groups.Values.ToList())
         {
-            if (!byTag.TryGetValue(group.Tag, out var p))
+            var p = world.Platoons.FindByTag(ModId, group.Tag);
+            if (p is null && world.Platoons.FindByTag(group.Tag) is { } legacy)
+            {
+                // Migrate a platoon saved by an older Fiefdom build off the shared ModTag onto ModTags[ModId].
+                legacy.ModTags[ModId] = group.Tag;
+                legacy.ModTag = "";
+                p = legacy;
+            }
+            if (p is null)
             {
                 _groups.Remove(group.Serial);
                 Log($"group {group.Serial} not found after the load; dropped");
@@ -722,7 +748,8 @@ public sealed partial class FiefdomSystem
     /// The group's platoon in this world, or null when it is gone.
     /// </summary>
     Platoon? PlatoonOf(World world, SettlerGroup group) =>
-        _platoons.TryGetValue(group.Serial, out int id) && world.Platoons.Find(id) is { } p && p.ModTag == group.Tag ? p : null;
+        _platoons.TryGetValue(group.Serial, out int id) && world.Platoons.Find(id) is { } p
+        && p.ModTags.TryGetValue(ModId, out string? tag) && tag == group.Tag ? p : null;
 
     /// <summary>
     /// A town's centre on the ground.
@@ -896,8 +923,14 @@ public sealed partial class FiefdomSystem
         if (StewardHere(world, town, state) is not { } steward || !StewardMet(world, steward, group, squad)) return;
 
         var cold = world.Characters.Cold(steward)!;
-        var verdict = Steward.Judge(cold.Personality, applicants, Rng.Hash(world.Seed, (ulong)group.Serial, RollPurpose, 0x57E7));
+        ulong stewardLid = cold.LastingId.IsNone ? 0 : cold.LastingId.Value;
+        ulong judgeRoll = Rng.Hash(world.Seed, (ulong)group.Serial, RollPurpose, 0x57E7);
+        var verdict = Steward.Judge(cold.Personality, applicants, judgeRoll);
+        if (FiefdomApi.DecisionHooks.Length > 0)
+            verdict = DecideSettlerVerdict(world, state.Key, stewardLid, applicants, verdict);
         world.Bark(world.Characters.IdOf(steward), verdict.Says);
+        if (verdict.Bribe > 0)
+            ReportOrHideCrime(world, town, state, stewardLid, cold.Name, world.Characters.Next[steward].Position, CrimeKind.Bribery, verdict.Bribe);
         if (LeaderSlot(world, squad) is { } met)
         {
             var sp = world.Characters.Next[steward].Position;
@@ -1103,7 +1136,7 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void ReplaceTravelling(World world, TownState state, bool visiting)
     {
-        foreach (var group in _groups.Values.Where(g => g.Town == state.Key && g.Visiting == visiting && g.Stage == GroupStage.Travelling).ToList())
+        foreach (var group in _groups.Values.Where(g => g.Town == state.Key && g.Visiting == visiting && !g.Trading && g.Stage == GroupStage.Travelling).ToList())
             Release(world, group, state, "was sent on its way for a test");
     }
 
@@ -1134,7 +1167,8 @@ public sealed partial class FiefdomSystem
     {
         PopulationSystem.HoldPlatoon(world, p.Id, false);
         p.ModSpawned = false;
-        p.ModTag = "";
+        p.ModTags.Remove(ModId);
+        if (p.ModTag.StartsWith(ModId + ":group:", StringComparison.Ordinal)) p.ModTag = "";
     }
 
     #endregion
@@ -1170,7 +1204,8 @@ public sealed partial class FiefdomSystem
         {
             ulong roll = Rng.Hash(world.Seed, ((ulong)(uint)town.Number << 32) | (ulong)(uint)(_serial + 1), RollPurpose, 0x5E71);
             double spread = 0.75 + 0.5 * Rng.Float(roll);
-            state.NextArrival = now + Interval(pull, state.Pace) * spread;
+            double waitFactor = FiefdomApi.DecisionHooks.Length > 0 ? DecideSettlerWait(world, state.Key) / 100.0 : 1.0;
+            state.NextArrival = now + Interval(pull, state.Pace) * waitFactor * spread;
             return;
         }
         if (now < state.NextArrival) return;
@@ -1184,6 +1219,7 @@ public sealed partial class FiefdomSystem
     static double Interval(int pull, ArrivalPace pace) =>
         Math.Max(12, FiefdomSettings.Current.SettlerHours) * 100.0 / Math.Max(pull, 1) * pace switch { ArrivalPace.Slow => 2, ArrivalPace.Fast => 0.5, _ => 1 };
 
+
     /// <summary>
     /// The region a town stands in.
     /// </summary>
@@ -1194,38 +1230,70 @@ public sealed partial class FiefdomSystem
     /// The groups of the town's region that may come now: their world states pass, their faction is not hostile to the player now, not all
     /// their races are kept out, the weather would not hurt them (unless the player allows it), and the free beds hold the most they can number.
     /// </summary>
-    List<(SettlerTemplate Template, int Faction)> Candidates(World world, PlayerTown town, TownState state, int beds, int room, bool visiting = false)
+    List<(SettlerTemplate Template, int Faction)> Candidates(World world, PlayerTown town, TownState state, int beds, int room, bool visiting = false,
+        bool trading = false)
     {
         var list = new List<(SettlerTemplate, int)>();
         if (RegionOf(town) is not { } region || _aggro is null || _population is null) return list;
 
         int player = world.Player.Faction;
-        foreach (var t in region.Templates)
+        // A caravan left out is logged with why (caravans are asked for rarely, so the line costs nothing worth counting).
+        List<string>? dropped = trading ? [] : null;
+        foreach (var t in trading ? CaravansFor(town, region) : region.Templates)
         {
-            if (_data.Db.Find(t.TemplateId) is not { } record || !SquadFactory.IsTemplate(record)) continue;
+            if (_data.Db.Find(t.TemplateId) is not { } record || !SquadFactory.IsTemplate(record))
+            {
+                dropped?.Add($"{t.Name}: not a squad template");
+                continue;
+            }
             var template = SquadTemplate.From(record);
-            if (!template.WorldState.All(w => IWorldStates.Passes(_population.States, _data.Db, w.Id, w.V0))) continue;
+            if (!template.WorldState.All(w => IWorldStates.Passes(_population.States, _data.Db, w.Id, w.V0)))
+            {
+                dropped?.Add($"{t.Name}: world state");
+                continue;
+            }
             int faction = _data.SpawnFactionOf(template);
-            if (faction < 0 || faction == player || _aggro.Relations.IsHostile(faction, player) || _aggro.Relations.AtWar(faction, player)) continue;
+            if (faction < 0 || faction == player || _aggro.Relations.IsHostile(faction, player) || _aggro.Relations.AtWar(faction, player))
+            {
+                dropped?.Add($"{t.Name}: faction {(faction < 0 ? "none" : _data.Factions[faction].Name)} hostile or none");
+                continue;
+            }
             // Bandit factions (the game's own faction type, the one it treats as lawless) send nobody, whatever their relation says: Skin Bandits,
             // Skeleton Bandits and Reavers start at 0 and are hostile by what they do. The hungry wanderers of the wastes are the exception.
             var data = _data.Factions[faction];
-            if (data.FundamentalType == Meitou.Data.Gameplay.FundamentalType.Bandit && !DesperateIds.Contains(data.Id)) continue;
+            if (data.FundamentalType == Meitou.Data.Gameplay.FundamentalType.Bandit && !DesperateIds.Contains(data.Id))
+            {
+                dropped?.Add($"{t.Name}: bandit faction");
+                continue;
+            }
             // A faction that dislikes the player either way (a starving bandit mob is not hostile by the game's line, but robs and fights, and
             // the guards go for it): visitors keep their own faction in town, so they are left out; settlers come as Drifters, people who have
             // left their old band to settle, or are left out when the game has no Drifters at peace with the player.
             if (_aggro.Relations.Get(faction, player) < 0 || _aggro.Relations.Get(player, faction) < 0)
             {
-                if (visiting || DriftersFaction(player) is not { } drifters) continue;
+                if (visiting || DriftersFaction(player) is not { } drifters)
+                {
+                    dropped?.Add($"{t.Name}: {data.Name} unfriendly");
+                    continue;
+                }
                 faction = drifters;
             }
-            if (t.Races.Count > 0 && t.Races.All(state.BlockedRaces.Contains)) continue;
-            if (!state.AllowHarmed && t.Unprotected.Count > 0) continue;
+            if (t.Races.Count > 0 && t.Races.All(state.BlockedRaces.Contains))
+            {
+                dropped?.Add($"{t.Name}: races kept out");
+                continue;
+            }
+            if (!state.AllowHarmed && t.Unprotected.Count > 0)
+            {
+                dropped?.Add($"{t.Name}: weather");
+                continue;
+            }
             if (t.MaxSize > room) continue;
             bool allRobots = t.Races.Count > 0 && t.Races.All(IsRobotRace);
             if (!visiting && !allRobots && t.MaxSize > beds) continue;
             list.Add((t, faction));
         }
+        if (dropped is { Count: > 0 }) Log($"{town.Name}: caravans left out: {string.Join("; ", dropped)}");
         return list;
     }
 
@@ -1258,13 +1326,13 @@ public sealed partial class FiefdomSystem
     /// Picks a group by the region's shares and makes it out of sight beyond the town, walking toward it. False when none may come or no place
     /// was found.
     /// </summary>
-    bool Bring(World world, PlayerTown town, TownState state, int beds, int room = int.MaxValue, bool visiting = false)
+    bool Bring(World world, PlayerTown town, TownState state, int beds, int room = int.MaxValue, bool visiting = false, bool trading = false)
     {
-        var candidates = Candidates(world, town, state, beds, room, visiting);
-        if (visiting && _hurryMinSize.Remove(state.Key, out int minSize)) candidates.RemoveAll(c => c.Template.MinSize < minSize);
+        var candidates = Candidates(world, town, state, beds, room, visiting, trading);
+        if (visiting && !trading && _hurryMinSize.Remove(state.Key, out int minSize)) candidates.RemoveAll(c => c.Template.MinSize < minSize);
         if (candidates.Count == 0)
         {
-            Log($"{town.Name}: no group in {RegionOf(town)?.Name ?? "this region"} may come now");
+            Log($"{town.Name}: no {(trading ? "caravan" : "group")} in {RegionOf(town)?.Name ?? "this region"} may come now");
             return false;
         }
 
@@ -1283,7 +1351,7 @@ public sealed partial class FiefdomSystem
 
         var centre = Centre(town);
         long money = (100 + Rng.Int(Rng.Hash(world.Seed, (ulong)serial, RollPurpose, 0x3011), 300)) * (long)chosen.Template.MinSize;
-        bool hurry = _hurry.Remove(state.Key);
+        bool hurry = _hurry.Remove(trading ? state.Key + CaravanHurry : state.Key);
         float near = hurry ? HurryNear : SpawnNear, far = hurry ? HurryFar : SpawnFar;
         int id = Spawns.Platoon(_population!, world, chosen.Faction, chosen.Template.TemplateId, NearestSite(centre), centre, town.Radius + near,
             town.Radius + far, money);
@@ -1293,13 +1361,16 @@ public sealed partial class FiefdomSystem
             return false;
         }
 
-        var group = new SettlerGroup { Serial = serial, Town = state.Key, Template = chosen.Template.TemplateId, Since = world.GameHours, Visiting = visiting };
-        p.ModTag = group.Tag;
+        var group = new SettlerGroup
+        {
+            Serial = serial, Town = state.Key, Template = chosen.Template.TemplateId, Since = world.GameHours, Visiting = visiting, Trading = trading,
+        };
+        p.ModTags[ModId] = group.Tag;
         PopulationSystem.HoldPlatoon(world, id, true);
         PopulationSystem.SendPlatoon(world, id, centre);
         _groups[serial] = group;
         _platoons[serial] = id;
-        Log($"{town.Name}: {chosen.Template.Name} on its way (group {serial}, platoon {id}){(visiting ? ", visiting" : "")}");
+        Log($"{town.Name}: {chosen.Template.Name} on its way (group {serial}, platoon {id}){(trading ? ", trading" : visiting ? ", visiting" : "")}");
         return true;
     }
 
@@ -1583,6 +1654,19 @@ public sealed partial class FiefdomSystem
             int loss = Math.Min(30, left * 10);
             score -= loss;
             reasons.Add($"-{loss} {left} resident{(left == 1 ? "" : "s")} left hungry in the last three days");
+        }
+
+        if (FiefdomApi.DecisionHooks.Length > 0 && state.Key is { Length: > 0 } pullKey)
+        {
+            foreach (var part in DecideTownPullParts(world, pullKey))
+            {
+                score += part.Amount;
+                reasons.Add($"{(part.Amount > 0 ? "+" : "-")}{Math.Abs(part.Amount)} {part.Label}");
+            }
+            int before = Math.Clamp(score, 0, 100);
+            int after = Math.Min(100, DecideTownPull(world, pullKey, before));
+            if (after != before) reasons.Add($"{(after > before ? "+" : "-")}{Math.Abs(after - before)} from other mods");
+            return (after, reasons);
         }
 
         return (Math.Clamp(score, 0, 100), reasons);

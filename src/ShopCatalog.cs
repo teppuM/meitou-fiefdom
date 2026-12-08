@@ -19,7 +19,7 @@ public static class ShopCatalog
     /// <summary>
     /// Item function for money items (never stocked as trade goods).
     /// </summary>
-    const int MoneyFunction = 13;
+    const int MoneyFunction = Meitou.Simulation.Player.PlayerSystem.MoneyFunction;
 
     /// <summary>
     /// Items by single <see cref="Goods"/> bit, sorted by record id.

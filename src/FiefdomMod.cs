@@ -52,6 +52,11 @@ public sealed class FiefdomMod : IMod
         AddRow(context, "Fiefdom: put food in town stock (testing)", FoodNow, hasField: true);
         AddRow(context, "Fiefdom: plan two beds in each guardhouse (testing)", GuardBedsNow);
         AddRow(context, "Fiefdom: bring visitors now (testing)", VisitorsNow, hasField: true);
+        AddRow(context, "Fiefdom: bring a trader caravan now (testing)", context =>
+        {
+            foreach (int town in FiefdomSystem.View.Towns) context.Enqueue(new BringCaravan(town) { Tick = context.Tick });
+            return "A caravan is due now in every town open to the public with a staffed shop.";
+        });
         AddRow(context, "Fiefdom: put first aid kits in town stock (testing)", KitsNow, hasField: true);
         AddRow(context, "Fiefdom: log what townspeople are doing", MindsNow);
         AddRow(context, "Fiefdom: set relations with a faction (testing)", RelationNow, hasField: true);
@@ -138,6 +143,60 @@ public sealed class FiefdomMod : IMod
         AddRow(context, "Fiefdom: log the steward and the prisoners (testing)", LogStewardNow);
         AddRow(context, "Fiefdom: sentence a prisoner: none, keep, enslave or free, and its number (testing)", SentenceNow, hasField: true);
         AddRow(context, "Fiefdom: send the selected character to an inn bed (testing)", InnBedNow, hasField: true);
+        AddRow(context, "Fiefdom: log town crime: who switched it on, testing thieves, open cases (testing)", context =>
+        {
+            context.Enqueue(new DebugLogCrime { Tick = context.Tick });
+            return "Logged town crime.";
+        });
+        AddRow(context, "Fiefdom: mark a character a thief: a name, or the selected character; 'no' first unmarks; switches town crime on (testing)", context =>
+        {
+            string field = (context.Field ?? "").Trim();
+            bool thief = true;
+            if (field.Equals("no", StringComparison.OrdinalIgnoreCase) || field.StartsWith("no ", StringComparison.OrdinalIgnoreCase))
+            {
+                thief = false;
+                field = field[2..].Trim();
+            }
+            if (field.Length == 0 && context.Selected.Count == 0) return "Type a name or select a character first.";
+            var target = field.Length == 0 ? context.Selected[0] : CharacterId.None;
+            context.Enqueue(new DebugMarkThief(target, thief, field) { Tick = context.Tick });
+            string whom = field.Length == 0 ? "the selected character" : field;
+            return thief ? $"Marking {whom} a thief." : $"Unmarking {whom}.";
+        }, hasField: true);
+        AddRow(context, "Fiefdom: set town law policy: notify, fine, exile, cage, steward (testing)", context =>
+        {
+            var policy = (context.Field ?? "").Trim().ToLowerInvariant() switch
+            {
+                "fine" => LawPolicy.FineAuto,
+                "exile" => LawPolicy.Exile,
+                "cage" => LawPolicy.ArrestAndCage,
+                "steward" => LawPolicy.StewardDecides,
+                _ => LawPolicy.NotifyOnly,
+            };
+            foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+            {
+                context.Enqueue(new SetLawPolicy(town.Number, policy) { Tick = context.Tick });
+                return $"{town.Name}: law policy set to {policy}.";
+            }
+            return "No Fiefdom town.";
+        }, hasField: true);
+        AddRow(context, "Fiefdom: trigger test crime on first resident (testing)", context =>
+        {
+            string raw = (context.Field ?? "").Trim().ToLowerInvariant();
+            bool caught = !raw.Contains("unseen");
+            var kind = raw.Contains("skim") ? CrimeKind.Skimming
+                : raw.Contains("bribe") ? CrimeKind.Bribery
+                : raw.Contains("escape") ? CrimeKind.AidingEscape
+                : CrimeKind.Pilfering;
+            foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+            {
+                if (town.People.Count == 0) continue;
+                var culprit = town.People[0];
+                context.Enqueue(new DebugTriggerCrime(town.Number, culprit.Id, kind, ForceCatch: caught, Amount: 150) { Tick = context.Tick });
+                return $"{town.Name}: triggering {kind} on {culprit.Name} (caught={caught}).";
+            }
+            return "No Fiefdom town with residents.";
+        }, hasField: true);
         context.Log($"{FiefdomSystem.RuleRecords.Count} buildings can take rules, {FiefdomSystem.StorageRecords.Count} are storage; {settlers}");
     }
 

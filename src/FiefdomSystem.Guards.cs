@@ -692,7 +692,7 @@ public sealed partial class FiefdomSystem
     {
         var table = world.Characters;
         byte task = table.Next[slot].Task;
-        if (task == (byte)CharacterTask.Sleep || PlayerOrders.Holds(world, slot)) return;
+        if (task == (byte)CharacterTask.Sleep || PlayerOrders.Holds(world, slot) || OnErrand(id)) return;
         if (!IsRobot(cold))
         {
             if (FindFreeAssignedBed(world, id) is { } assigned)

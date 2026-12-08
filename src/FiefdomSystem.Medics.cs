@@ -211,7 +211,7 @@ public sealed partial class FiefdomSystem
     {
         if (world.Squads.Find(cold.SquadId) is not { OwnPurse: true } guardSquad) return false;
         int cutPercent = Math.Clamp(FiefdomSettings.Current.PlayerSalesCutPercent, 0, 100);
-        foreach (var (_, merchantSquad, stock) in ActiveMerchantShops(world, town))
+        foreach (var (counter, merchantSquad, stock) in ActiveMerchantShops(world, town))
         {
             var kit = stock.Items.FirstOrDefault(IsFirstAidKit);
             if (kit is null) continue;
@@ -228,6 +228,7 @@ public sealed partial class FiefdomSystem
             world.Player.Money += cut;
             merchantSquad.Money += price - cut;
             RecordPlayerCut(townKey, cut);
+            ReportSale(world, townKey, town.Name, counter.Id, cold, one.Name, price);
             Log($"{cold.Name}: bought a {one.Name} from town merchant squad {merchantSquad.Id} for {price} cats (guard purse {guardSquad.Money})");
             return true;
         }

@@ -793,6 +793,23 @@ public sealed partial class FiefdomSystem
         {
             case PatrolStage.Outbound:
             {
+                if (p.Leader != 0 && p.Members.Count > 0)
+                {
+                    int downedCount = 0;
+                    foreach (ulong m in p.Members)
+                    {
+                        var mc = world.LastingIds.Find(new LastingId(m));
+                        if (!mc.IsNone && world.Characters.TryResolveNext(mc, out int ms) && world.Characters.Cold(ms) is { Medical.Incapacitated: true })
+                            downedCount++;
+                    }
+                    if (downedCount > 0 && FiefdomApi.DecisionHooks.Length > 0
+                        && DecidePatrolTurnsHome(world, state.Key, p.Leader, downedCount, p.Members.Count))
+                    {
+                        PatrolNews(world, p, $"Road patrol {p.Number} turns home early after a member went down", pos);
+                        BeginPatrolLeg(world, p, PatrolStage.Returning, measured: false);
+                        return;
+                    }
+                }
                 var dest = end!.Value.Pos;
                 float d = Vector2.Distance(new Vector2(pos.X, pos.Z), new Vector2(dest.X, dest.Z));
                 if (d <= PatrolArriveRadius || (cold.WalkEnd == WalkEnd.Finished && d <= PatrolArriveRadius + 300f))

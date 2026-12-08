@@ -109,14 +109,82 @@ public sealed record TakeBackSquadCommand(int SquadId, string Reason = "recalled
 /// </summary>
 public enum FiefdomTownEventKind : byte
 {
+    /// <summary>A settler joined the town: actor the settler.</summary>
     SettlerAdmitted = 0,
+
+    /// <summary>A resident was evicted: actor the resident.</summary>
     ResidentEvicted = 1,
+
+    /// <summary>A resident left over unpaid wages: actor the resident.</summary>
     ResidentLeftUnpaid = 2,
+
+    /// <summary>A resident left starving: actor the resident.</summary>
     ResidentLeftHungry = 3,
+
+    /// <summary>The guard captain mustered the town against a raid: actor the captain, detail where they rally.</summary>
     RaidMuster = 4,
+
+    /// <summary>A resident was caught at a town crime (only while town crime is on): actor the culprit, target whoever caught them (one of the
+    /// player's people, a guard, a resident, or the steward whose audit found it; 0 when none is known), detail what they did.</summary>
+    CrimeDiscovered = 5,
+
+    /// <summary>A caught resident's case moved on: actor the culprit, detail what happened ("fined 150c", "stripped of post", "exiled",
+    /// "caged 24h", "caged indefinitely", "enslaved", "released", "dismissed"). Every case that ends sends one.</summary>
+    CrimeSentenced = 6,
+
+    /// <summary>A caravan set out: actor the trader.</summary>
     CaravanDeparted = 7,
+
+    /// <summary>A caravan came home: actor the trader.</summary>
     CaravanReturned = 8,
+
+    /// <summary>A group of visitors arrived: detail the group.</summary>
     VisitorGroupArrived = 9,
+
+    /// <summary>A caught resident named another to lighten their own sentence: actor the culprit, target the one named, detail the crime.</summary>
+    ResidentInformedOn = 10,
+
+    /// <summary>A townsperson was paid their day's wage: actor the townsperson, <see cref="FiefdomTownEvent.Amount"/> what they were paid
+    /// before any fine was docked. Sent once per paid townsperson per day.</summary>
+    WagesPaid = 11,
+
+    /// <summary>A resident accused another of a crime nobody committed (only while town crime is on): actor the accuser, target the
+    /// accused.</summary>
+    ResidentAccused = 12,
+
+    /// <summary>Hush money changed hands to keep a crime quiet (only while town crime is on): actor the payer, target the receiver,
+    /// <see cref="FiefdomTownEvent.Amount"/> how much.</summary>
+    HushMoneyPaid = 13,
+
+    /// <summary>Something sold at a town shop counter, to visitors, townspeople (their shopping, uniforms, first aid kits) or the game's own
+    /// shoppers: actor the merchant (0 at a counter with none), target the buyer when they have a lasting id (else 0), detail the item,
+    /// <see cref="FiefdomTownEvent.Amount"/> the price. A sale to the game's own shoppers is reported from inside the engine's sale notice, where
+    /// a listener must not change items, characters or other world state directly; it sends a command instead.</summary>
+    SaleMade = 14,
+
+    /// <summary>A prisoner in one of the town's cages was sentenced: actor who sentenced them (the steward; 0 for the player), target the
+    /// prisoner, detail the sentence ("keep", "enslave", "free").</summary>
+    PrisonerSentenced = 15,
+
+    /// <summary>A prisoner was let out of one of the town's cages on a sentence: target the prisoner.</summary>
+    PrisonerReleased = 16,
+
+    /// <summary>The town's steward or guard captain changed: actor the new one (0 when the post is left empty), target the one before (0 for
+    /// none), detail "steward" or "captain".</summary>
+    RoleChanged = 17,
+
+    /// <summary>A trader caravan traded with the town's merchants (one brought by Fiefdom, the game's own caravan visit, or one passing through):
+    /// target the caravan's leader, detail the caravan's name, <see cref="FiefdomTownEvent.Amount"/> what it paid the merchants (each kind of goods
+    /// sold is also reported as a <see cref="SaleMade"/>).</summary>
+    CaravanTraded = 18,
+
+    /// <summary>A resident left the town because another mod said so (<see cref="ResidentLeaves"/>): actor the resident, detail the reason.
+    /// </summary>
+    ResidentLeft = 19,
+
+    /// <summary>A resident's errand ended or was refused (<see cref="ResidentErrand"/>): actor the resident, detail the errand's reason,
+    /// <see cref="FiefdomTownEvent.Amount"/> the whole game minutes they sat in the building (0 when refused or never seated).</summary>
+    ErrandEnded = 20,
 }
 
 /// <summary>
@@ -128,7 +196,11 @@ public readonly record struct FiefdomTownEvent(
     string TownName,
     ulong ActorLastingId = 0,
     ulong TargetLastingId = 0,
-    string Detail = "");
+    string Detail = "")
+{
+    /// <summary>The money the event is about (a wage, a price, hush money), or 0.</summary>
+    public long Amount { get; init; }
+}
 
 /// <summary>
 /// Read-only snapshot of a Fiefdom town resident exposed to external code mods.
@@ -140,7 +212,27 @@ public sealed record ResidentSummary(
     string Name,
     bool IsGuard,
     bool IsSteward,
-    bool IsCaptain);
+    bool IsCaptain)
+{
+    /// <summary>The building id of the post they hold, or empty when they hold none.</summary>
+    public string PostSite { get; init; } = "";
+
+    /// <summary>The shift of the post they hold (<see cref="Shift.Always"/> when they hold none).</summary>
+    public Shift Shift { get; init; } = Shift.Always;
+
+    /// <summary>How many days in a row they have gone unpaid (0 when paid or not on wages).</summary>
+    public int UnpaidDays { get; init; }
+
+    /// <summary>Their spending money: the purse of their squad, where their wages go (0 when their squad keeps none).</summary>
+    public long Purse { get; init; }
+
+    /// <summary>Whether they are at work now by their schedule: a guard by their line's hours, a post holder by their shift (other mods'
+    /// answers on duty are not asked); false for anyone else.</summary>
+    public bool AtWork { get; init; }
+
+    /// <summary>The building of the errand they are on (<see cref="ResidentErrand"/>), or empty.</summary>
+    public string Errand { get; init; } = "";
+}
 
 /// <summary>
 /// Listener interface for external code mods observing Fiefdom town events. Every call is guarded so a throwing listener is logged
@@ -153,14 +245,21 @@ public interface ITownEventListener
 
 /// <summary>
 /// Integer-deterministic behavior modifiers returned by an external <see cref="IBehaviorProvider"/> to steer how a resident
-/// responds to wages and unpaid patience without Fiefdom coupling to any specific personality mod.
+/// responds to wages, unpaid patience, and town crime without Fiefdom coupling to any specific personality mod. Every default changes nothing.
 /// </summary>
 public sealed record ResidentBehaviorModifiers
 {
     public static readonly ResidentBehaviorModifiers Default = new();
 
+    /// <summary>Wage asked, in percent of the usual (25 to 300; several providers multiply).</summary>
     public int WagePercent { get; init; } = 100;
+
+    /// <summary>Days added to how long the resident works on unpaid before leaving (-2 to 10; several providers add).</summary>
     public int UnpaidPatienceDaysDelta { get; init; } = 0;
+
+    /// <summary>How likely the resident is to commit a town crime, in percent of what the crime hooks say (0 never, 100 as they say, up to
+    /// 300; several providers multiply). Has no effect while town crime is off.</summary>
+    public int CrimeRiskPercent { get; init; } = 100;
 
     public ResidentBehaviorModifiers() { }
 
@@ -169,10 +268,19 @@ public sealed record ResidentBehaviorModifiers
         WagePercent = wagePercent;
         UnpaidPatienceDaysDelta = unpaidPatienceDaysDelta;
     }
+
+    public ResidentBehaviorModifiers(int wagePercent, int unpaidPatienceDaysDelta, int crimeRiskPercent)
+    {
+        WagePercent = wagePercent;
+        UnpaidPatienceDaysDelta = unpaidPatienceDaysDelta;
+        CrimeRiskPercent = crimeRiskPercent;
+    }
 }
 
 /// <summary>
-/// Provider interface allowing an external character-behavior mod to modulate Fiefdom's resident behaviors.
+/// Provider interface allowing an external character-behavior mod to modulate Fiefdom's resident behaviors with simple numbers. For anything
+/// more, answer Fiefdom's decisions instead (<see cref="IFiefdomDecisions"/>, <see cref="FiefdomApi.RegisterDecisions"/>). Every call is made
+/// on the simulation thread and must give the same answer for the same world state; a provider that throws is logged and left out of that call.
 /// </summary>
 public interface IBehaviorProvider
 {
@@ -186,7 +294,7 @@ public interface IBehaviorProvider
 /// Public entry points for other code mods integrating with Fiefdom: registering custom work post kinds, registering lender callbacks,
 /// lending or recalling squads, observing town events, querying residents, and steering resident behavior modifiers.
 /// </summary>
-public static class FiefdomApi
+public static partial class FiefdomApi
 {
     static readonly object s_gate = new();
     static readonly List<FiefdomJobKind> s_jobKinds = [];
@@ -313,7 +421,7 @@ public static class FiefdomApi
 
     /// <summary>
     /// Registers an <see cref="ITownEventListener"/> to receive notable Fiefdom town events (admissions, evictions, unpaid/hungry departures,
-    /// raid musters, caravans, and visitor arrivals). Call once during mod initialization.
+    /// raid musters, crimes, caravans, and visitor arrivals). Call once during mod initialization.
     /// </summary>
     public static void RegisterTownEventListener(string listenerId, ITownEventListener listener)
     {
@@ -342,7 +450,8 @@ public static class FiefdomApi
     }
 
     /// <summary>
-    /// Registers an <see cref="IBehaviorProvider"/> to modulate resident behavior (wages, unpaid patience).
+    /// Registers an <see cref="IBehaviorProvider"/> to modulate resident behavior (wages, unpaid patience, crime risk). Registering again
+    /// under the same id replaces the earlier provider.
     /// </summary>
     public static void RegisterBehaviorProvider(string providerId, IBehaviorProvider provider)
     {
@@ -386,7 +495,7 @@ public static class FiefdomApi
     public static ResidentSummary? GetResident(World world, ulong lastingId)
     {
         ArgumentNullException.ThrowIfNull(world);
-        return SystemOf(world)?.GetResidentSummary(lastingId);
+        return SystemOf(world)?.GetResidentSummary(world, lastingId);
     }
 
     /// <summary>
@@ -395,11 +504,13 @@ public static class FiefdomApi
     public static IReadOnlyList<ResidentSummary> GetTownResidents(World world, string townKey)
     {
         ArgumentNullException.ThrowIfNull(world);
-        return SystemOf(world) is { } sys ? sys.GetTownResidentSummaries(townKey) : [];
+        return SystemOf(world) is { } sys ? sys.GetTownResidentSummaries(world, townKey) : [];
     }
+
 
     internal static bool HasTownEventListeners => s_hasEventListeners;
     internal static bool HasBehaviorProviders => s_hasBehaviorProviders;
+
 
     internal static (string Id, ITownEventListener Listener)[] SnapshotEventListeners()
     {

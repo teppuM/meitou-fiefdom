@@ -99,6 +99,11 @@ public sealed class TownState
     public double NextVisit { get; set; } = double.NaN;
 
     /// <summary>
+    /// When the next trader caravan from the region is due, in game hours (NaN: not yet set; saved in format 34).
+    /// </summary>
+    public double NextCaravan { get; set; } = double.NaN;
+
+    /// <summary>
     /// The town's recent news, oldest first: who came and why, who left, who died.
     /// </summary>
     public List<string> News { get; } = [];
@@ -124,6 +129,17 @@ public sealed class TownState
     public SortedDictionary<string, double> Seen { get; } = new(StringComparer.Ordinal);
 
     /// <summary>
+    /// The factions the town's guards attack on sight inside the town, whatever their race (FACTION string ids; saved in format 33).
+    /// </summary>
+    public SortedSet<string> AttackFactions { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The factions of everyone not of the player's faction seen in or near the town lately, with the game hour last seen (for the Policies
+    /// tab; saved in format 33).
+    /// </summary>
+    public SortedDictionary<string, double> SeenFactions { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>
     /// Town policy: when on, town jailors shackle and enslave non-player prisoners held in the town's cages (saved in format 18).
     /// </summary>
     public bool EnslavePrisoners { get; set; }
@@ -142,6 +158,11 @@ public sealed class TownState
     /// Maximum number of town animals in this town (0: no animals; saved in format 22).
     /// </summary>
     public int AnimalCap { get; set; }
+
+    /// <summary>
+    /// Town Law policy for caught internal resident crimes (saved in format 30).
+    /// </summary>
+    public LawPolicy Law { get; set; } = LawPolicy.NotifyOnly;
 
     /// <summary>
     /// Adds a line to the news, dropping the oldest past <see cref="NewsLines"/>.
@@ -200,13 +221,22 @@ public sealed class TownState
             foreach (string entry in entries) w.Write(entry);
         }
         w.Write(AnimalCap);
-        w.Write((byte)0);
+        w.Write((byte)Law);
+        w.Write(AttackFactions.Count);
+        foreach (string faction in AttackFactions) w.Write(faction);
+        w.Write(SeenFactions.Count);
+        foreach (var (faction, at) in SeenFactions)
+        {
+            w.Write(faction);
+            w.Write(at);
+        }
+        w.Write(NextCaravan);
     }
 
     /// <summary>
     /// Reads what <see cref="Write"/> wrote, in the save data's format <paramref name="version"/> (format 2 had no hungry leavings, formats before
     /// 7 no policies, before 8 no visits, before 15 no guard captain, before 16 no uniform, before 18 no enslave policy or trader settings, before
-    /// 21 no per-job uniforms, before 22 no animal cap).
+    /// 21 no per-job uniforms, before 22 no animal cap, before 33 no faction policies, before 34 no caravan time).
     /// </summary>
     public static TownState Read(BinaryReader r, int version)
     {
@@ -249,7 +279,13 @@ public sealed class TownState
             }
         }
         if (version >= 22) town.AnimalCap = r.ReadInt32();
-        if (version >= 30) r.ReadByte();
+        if (version >= 30) town.Law = (LawPolicy)r.ReadByte();
+        if (version >= 33)
+        {
+            for (int n = r.ReadInt32(); n > 0; n--) town.AttackFactions.Add(r.ReadString());
+            for (int n = r.ReadInt32(); n > 0; n--) town.SeenFactions[r.ReadString()] = r.ReadDouble();
+        }
+        if (version >= 34) town.NextCaravan = r.ReadDouble();
         return town;
     }
 
@@ -275,13 +311,17 @@ public sealed class TownState
             foreach (string entry in entries) h.Add(Meitou.Simulation.Rng.StableHash(entry));
         }
         h.Add(AnimalCap);
+        h.Add((int)Law + 30);
         if (!double.IsNaN(NextArrival)) h.Add((long)(NextArrival * 1000));
         if (!double.IsNaN(NextVisit)) h.Add((long)(NextVisit * 1000) + 7);
+        if (!double.IsNaN(NextCaravan)) h.Add((long)(NextCaravan * 1000) + 13);
         h.Add(News.Count);
         h.Add(Killings.Count);
         h.Add(Leavings.Count);
         foreach (string race in AttackOnSight) h.Add(Meitou.Simulation.Rng.StableHash(race) + 1);
         h.Add(Seen.Count);
+        foreach (string faction in AttackFactions) h.Add(Meitou.Simulation.Rng.StableHash(faction) + 3);
+        h.Add(SeenFactions.Count);
         h.Add(EnslavePrisoners ? 1 : 0);
         h.Add(Meitou.Simulation.Rng.StableHash(TraderDestination));
         h.Add((int)TraderGoods);
@@ -354,6 +394,11 @@ public sealed class SettlerGroup
     public bool Visiting { get; init; }
 
     /// <summary>
+    /// Whether a visiting group is a trader caravan that comes to trade with the town's merchants (saved in format 34).
+    /// </summary>
+    public bool Trading { get; init; }
+
+    /// <summary>
     /// A visiting group's own AI package, given back when the visit ends ("" until it arrives).
     /// </summary>
     public string Package { get; set; } = "";
@@ -396,6 +441,7 @@ public sealed class SettlerGroup
         w.Write(Shopped);
         w.Write(StayedNight);
         w.Write(LeaveAt);
+        w.Write(Trading);
     }
 
     /// <summary>
@@ -415,10 +461,11 @@ public sealed class SettlerGroup
         bool shopped = version >= 9 && r.ReadBoolean();
         bool stayedNight = version >= 14 && r.ReadBoolean();
         double leaveAt = version >= 14 ? r.ReadDouble() : double.NaN;
+        bool trading = version >= 34 && r.ReadBoolean();
         return new SettlerGroup
         {
             Serial = serial, Town = town, Template = template, Since = since, Stage = stage, ArrivedAt = arrived, Accepted = accepted, Walks = walks,
-            Visiting = visiting, Package = package, Shopped = shopped, StayedNight = stayedNight, LeaveAt = leaveAt,
+            Visiting = visiting, Trading = trading, Package = package, Shopped = shopped, StayedNight = stayedNight, LeaveAt = leaveAt,
         };
     }
 }

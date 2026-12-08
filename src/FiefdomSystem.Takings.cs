@@ -55,6 +55,11 @@ public sealed partial class FiefdomSystem : ITradeObserver
         if (world.Buildings.Find(sale.Site) is not { } site) return;
         int townNumber = TownOf(world, site);
         if (townNumber < 0 || world.Buildings.FindTown(townNumber) is not { } town || !IsFiefdom(world, town) || KeyOf(town) is not { } key) return;
+        if (FiefdomApi.HasTownEventListeners && world.Machines.Find(sale.Site) is { Data.Function: ShopCounterFunction })
+        {
+            var buyer = world.Characters.TryResolveNext(sale.Buyer.Character, out int bslot) ? world.Characters.Cold(bslot) : null;
+            ReportSale(world, key, town.Name, sale.Site, buyer, _data.Db.Find(sale.Record)?.Name ?? sale.Record, sale.Price);
+        }
         // Skip staffed merchant faction shops: their proceeds go to the merchant squad's purse (player cut is recorded via RecordPlayerCut).
         if (ShopSquadOf(world, sale.Site) is not null) return;
         if (world.Characters.TryResolveNext(sale.Seller.Character, out int ss) && world.Characters.Cold(ss) is { } sc
@@ -65,6 +70,17 @@ public sealed partial class FiefdomSystem : ITradeObserver
             && (world.Squads.Find(bc.SquadId) is not { OwnPurse: true }))
             return;
         RecordDirectTaking(key, sale.Price);
+    }
+
+    /// <summary>
+    /// Sends a <see cref="FiefdomTownEventKind.SaleMade"/> report for a sale at the town counter <paramref name="counter"/> (its merchant as the
+    /// actor, 0 when unstaffed), when some mod listens.
+    /// </summary>
+    void ReportSale(World world, string townKey, string townName, string counter, CharacterCold? buyer, string item, long price)
+    {
+        if (!FiefdomApi.HasTownEventListeners) return;
+        EmitTownEvent(world, FiefdomTownEventKind.SaleMade, townKey, townName, actorLastingId: MerchantOf(world, counter) ?? 0,
+            targetLastingId: buyer is { LastingId.IsNone: false } ? buyer.LastingId.Value : 0, detail: item, amount: price);
     }
 
     /// <summary>

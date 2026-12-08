@@ -27,7 +27,9 @@ public sealed record SettlerTemplate(string TemplateId, string Name, int Weight,
 /// A region (BIOME_GROUP) as Fiefdom sees it: its name, the harmful weather that can fall or burn there, and the wandering groups that could
 /// settle from it.
 /// </summary>
-public sealed record SettlerRegion(string Id, string Name, IReadOnlySet<WeatherAffecting> Harms, IReadOnlyList<SettlerTemplate> Templates);
+/// <param name="Traders">The region's trader caravans (wandering groups with vendor lists), which may come to trade with a town's merchants.</param>
+public sealed record SettlerRegion(string Id, string Name, IReadOnlySet<WeatherAffecting> Harms, IReadOnlyList<SettlerTemplate> Templates,
+    IReadOnlyList<SettlerTemplate> Traders);
 
 /// <summary>
 /// What Fiefdom reads from the merged game data once, when the mod starts: each region's settler groups and harmful weather, and each race's
@@ -46,6 +48,12 @@ public static class SettlerData
     /// The regions by BIOME_GROUP id.
     /// </summary>
     public static IReadOnlyDictionary<string, SettlerRegion> Regions { get; private set; } = new Dictionary<string, SettlerRegion>();
+
+    /// <summary>
+    /// The trader caravans the game sends to visit the player's bases (the <c>squads to use</c> of its trader-visit FACTION_CAMPAIGNs, key 3), each
+    /// with the world states its campaign asks for.
+    /// </summary>
+    public static IReadOnlyList<(string TemplateId, IReadOnlyList<(string Id, int Value)> WorldStates)> VisitCaravans { get; private set; } = [];
 
     /// <summary>
     /// Every race by RACE id.
@@ -128,24 +136,56 @@ public static class SettlerData
         }
 
         var regions = new Dictionary<string, SettlerRegion>(StringComparer.Ordinal);
-        int templates = 0;
+        int templates = 0, caravans = 0;
         foreach (var group in BiomeGroupData.LoadAll(db))
         {
             var harms = harmsByRegion.GetValueOrDefault(group.Id) ?? [];
             var list = new List<SettlerTemplate>();
+            var traders = new List<SettlerTemplate>();
             foreach (var entry in group.HomelessSpawns)
             {
                 if (entry.V0 <= 0 || db.Find(entry.Id) is not { Type: FcsRecordType.SquadTemplate } record) continue;
                 if (Settler(db, record, entry.V0, harms, races, Armour) is { } settler) list.Add(settler);
+                else if (Settler(db, record, entry.V0, harms, races, Armour, trader: true) is { } trader) traders.Add(trader);
             }
             templates += list.Count;
-            regions[group.Id] = new SettlerRegion(group.Id, group.Name, harms, list);
+            caravans += traders.Count;
+            regions[group.Id] = new SettlerRegion(group.Id, group.Name, harms, list, traders);
         }
         Regions = regions;
+
+        var visits = new List<(string, IReadOnlyList<(string, int)>)>();
+        foreach (var c in db.OfType(FcsRecordType.FactionCampaign).OrderBy(c => c.StringId, StringComparer.Ordinal))
+        {
+            if (c.GetInt("key") != 3) continue;
+            var states = c.GetReferences("world state").Select(r => (r.TargetStringId, r.Values.Value0)).ToList();
+            foreach (var r in c.GetReferences("squads to use"))
+                if (r.Values.Value0 > 0 && IsCaravan(db, r.TargetStringId) && !visits.Any(v => v.Item1 == r.TargetStringId)) visits.Add((r.TargetStringId, states));
+        }
+        VisitCaravans = visits;
         foreach (var region in regions.Values.Where(r => r.Harms.Count > 0 && r.Templates.Count > 0).OrderBy(r => r.Name, StringComparer.Ordinal))
             log($"{region.Name}: {string.Join(", ", region.Harms.Select(NameOf))}; {region.Templates.Count} settler groups, "
                 + $"{region.Templates.Count(t => t.Unprotected.Count == 0)} of them safe from it");
-        return $"{regions.Count} regions, {templates} settler groups, {races.Count} races";
+        return $"{regions.Count} regions, {templates} settler groups, {caravans} region caravans, {visits.Count} visiting caravans, {races.Count} races";
+    }
+
+    /// <summary>
+    /// Whether <paramref name="templateId"/> is a trader caravan: a SQUAD_TEMPLATE the game gives goods to trade, as the engine decides it (marked
+    /// <c>is trader</c>, with vendor lists). Asked only of the game's roaming lists (region wanderers, trader visits, towns' roaming squads), where
+    /// such a squad carries its goods with it. The Traders Guild's plain "Caravan" has vendor lists but is not marked a trader, so it carries none.
+    /// </summary>
+    public static bool IsCaravan(GameDatabase db, string templateId) =>
+        db.Find(templateId) is { Type: FcsRecordType.SquadTemplate } record && SquadTemplate.From(record) is { IsTrader: true, Vendors.Count: > 0 };
+
+    /// <summary>
+    /// The entry for trader caravan <paramref name="templateId"/> with the share <paramref name="weight"/>, checked against the harmful weather
+    /// <paramref name="harms"/> of the region it would come to; null when it is not a caravan of people.
+    /// </summary>
+    public static SettlerTemplate? CaravanEntry(GameDatabase db, string templateId, int weight, IReadOnlySet<WeatherAffecting> harms)
+    {
+        if (db.Find(templateId) is not { Type: FcsRecordType.SquadTemplate } record) return null;
+        return Settler(db, record, weight, harms, Races,
+            id => db.Find(id) is { Type: FcsRecordType.Armour } a ? ArmourData.From(a) : null, trader: true);
     }
 
     /// <summary>
@@ -153,9 +193,9 @@ public static class SettlerData
     /// <c>race</c> list, else its faction's <c>races</c> (the template's faction, else the character's own), else the game's default race. Entries of
     /// weight 0 are never drawn.
     /// </summary>
-    static List<string> RacesOf(GameDatabase db, GameRecord template, SquadTemplate t, GameRecord character, Dictionary<string, RaceData> races)
+    static List<string> RacesOf(GameDatabase db, GameRecord template, SquadTemplate t, GameRecord character, IReadOnlyDictionary<string, RaceData> races)
     {
-        static List<string> Drawn(IEnumerable<GameReference> refs, Dictionary<string, RaceData> races) =>
+        static List<string> Drawn(IEnumerable<GameReference> refs, IReadOnlyDictionary<string, RaceData> races) =>
             [.. refs.Where(r => r.Values.Value0 > 0).Select(r => r.TargetStringId).Where(races.ContainsKey)];
 
         var list = Drawn(template.GetReferences("race override"), races);
@@ -172,12 +212,14 @@ public static class SettlerData
 
     /// <summary>
     /// The settler entry for a template, or null when it is not people (it lists animals, or a member that is not a CHARACTER) or is a trader.
+    /// With <paramref name="trader"/>, the entry for a trader caravan instead: a template with vendor lists whose members are people, pack animals
+    /// allowed (its sizes count the people only); null for anything else.
     /// </summary>
     static SettlerTemplate? Settler(GameDatabase db, GameRecord record, int weight, IReadOnlySet<WeatherAffecting> harms,
-        Dictionary<string, RaceData> races, Func<string, ArmourData?> armour)
+        IReadOnlyDictionary<string, RaceData> races, Func<string, ArmourData?> armour, bool trader = false)
     {
         var t = SquadTemplate.From(record);
-        if (t.IsTrader || t.Vendors.Count > 0 || t.Animals.Count > 0 || t.Animals2.Count > 0) return null;
+        if (trader ? !t.IsTrader || t.Vendors.Count == 0 : t.IsTrader || t.Vendors.Count > 0 || t.Animals.Count > 0 || t.Animals2.Count > 0) return null;
 
         var members = new List<RecordLink>();
         if (t.Leader is { } leader) members.Add(leader);

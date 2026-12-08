@@ -657,6 +657,11 @@ public sealed partial class FiefdomSystem
                         {
                             // Held: the caravan waits at home until the player sends it out.
                         }
+                        else if (FiefdomApi.DecisionHooks.Length > 0
+                            && !DecideCaravanMayLeave(world, state.Key, caravan.Number, id, caravan.Members.Count))
+                        {
+                            // Another mod's decision holds the caravan at home for now.
+                        }
                         else if (PickTradeDestination(world, town, state) is { } dest && (hasStock || hasBag))
                         {
                             _traderTrips[id] = new TraderTrip
@@ -1895,6 +1900,26 @@ public sealed partial class FiefdomSystem
         string where = !string.IsNullOrWhiteSpace(shopName) ? $"{shopName} in {trip.DestinationName}" : trip.DestinationName;
         if (proceeds > 0)
         {
+            ulong tLid = cold.LastingId.IsNone ? 0 : cold.LastingId.Value;
+            if (tLid != 0)
+            {
+                if (FiefdomApi.DecisionHooks.Length > 0) proceeds = DecideCaravanProceeds(world, state.Key, tLid, proceeds);
+                if (CrimeActive && proceeds >= 10 && CanLogCrime(tLid, CrimeKind.Skimming, world.GameHours)
+                    && world.Squads.Find(cold.SquadId) is { OwnPurse: true } tsq)
+                {
+                    int risk = FiefdomApi.HasBehaviorProviders ? ExternalBehaviorOf(world, tLid, state.Key).CrimeRiskPercent : 100;
+                    int chance = ScaledCrimeChance(AskCrimeChance(world, tLid, state.Key, CrimeKind.Skimming), risk);
+                    ulong roll = Rng.Hash(world.Seed, tLid, RollPurpose, (ulong)world.Tick + 0x5C1AUL);
+                    if (chance > 0 && Rng.Int(roll, 1000) < chance)
+                    {
+                        long skim = proceeds / 10;
+                        proceeds -= skim;
+                        tsq.Money += skim;
+                        _lastCrimeAt[tLid] = world.GameHours;
+                        ReportOrHideCrime(world, town, state, tLid, cold.Name, world.Characters.Next[slot].Position, CrimeKind.Skimming, skim);
+                    }
+                }
+            }
             world.Player.Money += proceeds;
             RecordTraderProfit(state.Key, proceeds);
             trip.TripProceeds += proceeds;
