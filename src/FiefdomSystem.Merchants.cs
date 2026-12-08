@@ -723,7 +723,13 @@ public sealed partial class FiefdomSystem : IChooserOwner
         string? target = CarriesFor(cold, counter) ? counter
             : _restockFrom.GetValueOrDefault(counter)
             ?? (FarFromCounter(world, slot, counter) ? counter : null);
-        if (target is null || world.Buildings.Find(target) is not { } site) return;
+        if (target is null)
+        {
+            if (world.Buildings.Find(counter) is not { Complete: true }) return;
+            TaskStart.Start(world, slot, new TaskRequest(CharacterTask.Idle, (TaskType)MerchantRow, TaskSource.Job) { Job = k });
+            return;
+        }
+        if (world.Buildings.Find(target) is not { } site) return;
 
         var result = TaskStart.Start(world, slot, new TaskRequest(CharacterTask.GoTo, (TaskType)MerchantRow, TaskSource.Job)
         {
@@ -746,11 +752,15 @@ public sealed partial class FiefdomSystem : IChooserOwner
         {
             var cold = world.Characters.Cold(slot);
             if (cold is null || k >= cold.Jobs.Count || cold.Jobs[k].Site is not { } counter) return DecisionCheck.No("no counter");
-            if (cold.Running is { Row: (TaskType)MerchantRow, Source: TaskSource.Job } run && run.Job == k
-                && world.Characters.Next[slot].Task == (byte)CharacterTask.GoTo) return DecisionCheck.Runs;
-            if (owner.CarriesFor(cold, counter) || owner._restockFrom.ContainsKey(counter) || FarFromCounter(world, slot, counter))
-                return DecisionCheck.Run;
-            return DecisionCheck.No("at stall");
+            if (world.Buildings.Find(counter) is not { Complete: true }) return DecisionCheck.No("counter gone");
+            bool needsWalk = owner.CarriesFor(cold, counter) || owner._restockFrom.ContainsKey(counter) || FarFromCounter(world, slot, counter);
+            if (cold.Running is { Row: (TaskType)MerchantRow, Source: TaskSource.Job } run && run.Job == k)
+            {
+                byte task = world.Characters.Next[slot].Task;
+                if (task == (byte)CharacterTask.GoTo) return DecisionCheck.Runs;
+                if (task == (byte)CharacterTask.Idle && !needsWalk) return DecisionCheck.Runs;
+            }
+            return DecisionCheck.Run;
         }
 
         /// <summary>
