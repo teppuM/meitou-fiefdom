@@ -155,7 +155,7 @@ public sealed partial class FiefdomSystem
 
         _hireTalkBySeat[seat.Id] = rCold.LastingId.Value;
         _dirty = true;
-        View = Build(world);
+        PublishBuiltView(world);
     }
 
     void ApplyHireResident(World world, HireResident cmd)
@@ -166,6 +166,7 @@ public sealed partial class FiefdomSystem
         {
             _hireTalkBySeat.Remove(seat.Id);
             _dirty = true;
+            PublishBuiltView(world);
             return;
         }
 

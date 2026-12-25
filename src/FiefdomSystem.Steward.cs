@@ -16,7 +16,7 @@ namespace Fiefdom;
 /// The player's sentence on a prisoner in one of the town's cages: <see cref="Sentence.None"/> hands the prisoner back to the steward,
 /// <see cref="Sentence.Free"/> lets them go at once.
 /// </summary>
-public sealed record SetSentence(int Town, CharacterId Character, Sentence Sentence) : SettlerCommand;
+public sealed record SetSentence(int Town, CharacterId Character, Sentence Sentence) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// The steward's job: a townsperson who walks about town by day to their duties, at a walk unless the town is under threat. In order: meeting a

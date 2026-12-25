@@ -10,7 +10,7 @@ namespace Fiefdom;
 /// <see cref="BuildingRule.TownStock"/> on that building) or every storage container in <paramref name="Town"/> (<paramref name="BuildingSite"/>
 /// empty, marking every non-armory storage box in the town).
 /// </summary>
-public sealed record BatchSetTownStock(int Town, string BuildingSite, bool TownStock) : SimCommand;
+public sealed record BatchSetTownStock(int Town, string BuildingSite, bool TownStock) : SimCommand, IPausedCommand;
 
 /// <summary>
 /// Creates a new custom job in <paramref name="Town"/> from a saved cross-save preset's town-wide duties (networked so multiplayer clients can
@@ -22,17 +22,17 @@ public sealed record ApplyCustomJobPreset(
     int Capacity,
     bool GuardClass,
     bool StewardFills,
-    IReadOnlyList<CustomDutyKind> Duties) : SimCommand;
+    IReadOnlyList<CustomDutyKind> Duties) : SimCommand, IPausedCommand;
 
 /// <summary>
 /// Marks or unmarks a Town Stock storage container as Never sell (usable by workers, cooks, and porters, but never sold or exported).
 /// </summary>
-public sealed record SetBoxNeverSell(string Site, bool NeverSell) : SimCommand;
+public sealed record SetBoxNeverSell(string Site, bool NeverSell) : SimCommand, IPausedCommand;
 
 /// <summary>
 /// Sets a custom minimum reserve floor (0..99999; 0 reverts to automatic town needs) for a stock pool/category or item record.
 /// </summary>
-public sealed record SetReserveFloor(int Town, bool IsCategory, string Key, int Floor) : SettlerCommand;
+public sealed record SetReserveFloor(int Town, bool IsCategory, string Key, int Floor) : SimCommand, IPausedCommand;
 
 /// <summary>
 /// One row of the Economy &amp; Stock tab's Stock &amp; Reserves breakdown: total units in Town Stock, how many are held back by Fiefdom's reserves

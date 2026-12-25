@@ -23,6 +23,23 @@ public sealed partial class FiefdomSystem
     const string PatrolRoadTag = "patrol:";
 
     /// <summary>
+    /// The tag of an active prisoner/slave transfer convoy's homeless road squad: <c>convoy:&lt;town key&gt;:&lt;serial&gt;</c>.
+    /// Keeps escorts off their home-building squad while on the road so home-town package goals (<c>ShooStrangersOutOfMyBuildingIfPrivate</c>,
+    /// <c>PatrolTown</c>, <c>Putting down</c>) never pull escorts back home mid-march.
+    /// </summary>
+    internal const string ConvoyRoadTag = "convoy:";
+
+    static string ConvoyRoadTagOf(PrisonerConvoy convoy) => $"{ConvoyRoadTag}{convoy.OriginTown}:{convoy.Serial}";
+
+    static (string Town, int Serial)? ParseConvoyRoadTag(string tag)
+    {
+        if (!tag.StartsWith(ConvoyRoadTag, StringComparison.Ordinal)) return null;
+        int cut = tag.LastIndexOf(':');
+        if (cut <= ConvoyRoadTag.Length || !int.TryParse(tag.AsSpan(cut + 1), out int serial)) return null;
+        return (tag[ConvoyRoadTag.Length..cut], serial);
+    }
+
+    /// <summary>
     /// How near the trader a caravan guard must be, once the caravan has set out, to join its road squad (a guard further off, still in town
     /// or out of a bed, catches up by escorting and joins when near).
     /// </summary>
@@ -55,9 +72,18 @@ public sealed partial class FiefdomSystem
     bool GroupOnRoad(TownGroup g) => g is Patrol p ? OnDuty(p) : OnRoad((Caravan)g);
 
     /// <summary>
-    /// The town key in a road squad's tag (a caravan's or a Road patrol's), or null for another tag.
+    /// The town key in a road squad's tag (a caravan's, a Road patrol's, or a prisoner convoy's), or null for another tag.
     /// </summary>
-    static string? TownOfRoadTag(string tag) => ParseRoadTag(tag)?.Town;
+    static string? TownOfRoadTag(string tag) => ParseRoadTag(tag)?.Town ?? ParseConvoyRoadTag(tag)?.Town;
+
+    /// <summary>
+    /// True while <paramref name="squadId"/> is a live caravan, Road patrol, or prisoner convoy road squad.
+    /// </summary>
+    internal bool InRoadSquad(World world, int squadId) =>
+        squadId > 0
+        && world.Squads.Find(squadId) is { Dead: false } sq
+        && sq.ModTags.TryGetValue(ModId, out string? tag)
+        && TownOfRoadTag(tag) is not null;
 
     /// <summary>
     /// Whether a caravan is on a run past loading.
@@ -99,11 +125,12 @@ public sealed partial class FiefdomSystem
                 Log($"{town.Name}: {c.Label} set out as squad {road.Id}, led by {lcold.Name}");
             foreach (ulong m in c.Members)
             {
+                if (IsInPrisonerConvoy(m)) continue;
                 var mc = world.LastingIds.Find(new LastingId(m));
-                if (mc.IsNone || !table.TryResolveNext(mc, out int mslot) || table.Cold(mslot) is not { } mcold) continue;
+                if (mc.IsNone || _musterActive.ContainsKey(mc) || !table.TryResolveNext(mc, out int mslot) || table.Cold(mslot) is not { } mcold) continue;
                 if (mcold.SquadId == road.Id || !Standing(table, mslot, mcold) || _bedHealing.ContainsKey(m)) continue;
-                // A Road guard kept home (unpaid, or off to eat) does not go out with the patrol.
-                if (c is Patrol && !RoadGuardFit(m, mcold)) continue;
+                // A guard kept home (unpaid, or off to eat) does not go out with the patrol or caravan.
+                if (!RoadGuardFit(m, mcold)) continue;
                 var mpos = table.Next[mslot].Position;
                 if (Vector2.Distance(new Vector2(mpos.X, mpos.Z), new Vector2(leaderPos.X, leaderPos.Z)) > RoadJoinRange) continue;
                 if (MoveTo(world, mc, road)) Log($"{town.Name}: {mcold.Name} walks with {c.Label}");
@@ -111,6 +138,7 @@ public sealed partial class FiefdomSystem
             if (c is not Caravan cv) continue;
             foreach (ulong a in cv.Animals)
             {
+                if (_activeConvoyAnimals.Contains(a)) continue;
                 var ac = world.LastingIds.Find(new LastingId(a));
                 if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || table.Cold(aslot) is not { } acold) continue;
                 if (acold.SquadId == road.Id || !Standing(table, aslot, acold)) continue;
@@ -120,19 +148,92 @@ public sealed partial class FiefdomSystem
             }
         }
 
-        // Every road squad with anyone in it, its caravan on the road, at home or deleted.
+        // Every road squad with anyone in it, its caravan/patrol/convoy on the road, at home or deleted.
         _roadSquads.Clear();
         foreach (var squad in world.Squads.All)
             if (!squad.Dead && squad.Members.Count > 0 && IsHumanFaction(world, squad.Faction)
-                && squad.ModTags.TryGetValue(ModId, out string? tag) && ParseRoadTag(tag) is not null)
+                && squad.ModTags.TryGetValue(ModId, out string? tag)
+                && (ParseRoadTag(tag) is not null || ParseConvoyRoadTag(tag) is not null))
                 _roadSquads.Add(squad);
         foreach (var road in _roadSquads)
         {
-            if (ParseRoadTag(road.ModTags[ModId]) is not { } at || FindTown(world, at.Town) is not { } town) continue;
+            string rtag = road.ModTags[ModId];
+            if (ParseConvoyRoadTag(rtag) is { } cat)
+            {
+                if (FindTown(world, cat.Town) is { } ctown && !_prisonerConvoys.ContainsKey(cat.Serial))
+                    SendRoadHome(world, ctown, cat.Town, $"Prisoner convoy {cat.Serial}", road);
+                continue;
+            }
+            if (ParseRoadTag(rtag) is not { } at || FindTown(world, at.Town) is not { } town) continue;
             var group = GroupOfRoadTag(at);
             string label = group?.Label ?? (at.Patrol ? $"Road patrol {at.Number}" : $"Caravan {at.Number}");
             KeepRoadLeader(world, town, at.Town, group, road);
             if (group is null || !GroupOnRoad(group)) SendRoadHome(world, town, at.Town, label, road);
+        }
+    }
+
+    Squad? MakeConvoyRoadSquad(World world, PlayerTown town, PrisonerConvoy convoy, Vector3 at)
+    {
+        if (_ai is null || _player is null) return null;
+        string wantTag = ConvoyRoadTagOf(convoy);
+        foreach (var existing in world.Squads.All)
+        {
+            if (existing.Dead || existing.Faction != town.Owner || existing.Members.Count != 0 || _lent.ContainsKey(existing.Id)) continue;
+            if (!existing.ModTags.TryGetValue(ModId, out string? t) || ParseConvoyRoadTag(t) is not { } old) continue;
+            if (old.Town != convoy.OriginTown || _prisonerConvoys.ContainsKey(old.Serial)) continue;
+            existing.Name = $"{town.Name} prisoner convoy {convoy.Serial}";
+            existing.ModTags[ModId] = wantTag;
+            GiveTownSquadOptions(world, existing, "guard");
+            Log($"{town.Name}: reused road squad {existing.Id} for prisoner convoy #{convoy.Serial}");
+            return existing;
+        }
+        var squad = MpBridge.NewSquad(world, town.Owner, _data.Db, at, "Fiefdom");
+        if (squad is null) return null;
+        squad.Name = $"{town.Name} prisoner convoy {convoy.Serial}";
+        squad.ModTags[ModId] = wantTag;
+        List<SimCommand> ai = [new SetSquadAutonomy(squad.Id, true, Independent: true, Owner: ModId) { Tick = world.Tick }];
+        if (_data.Db.Find(ResidentPackage) is not null) ai.Add(new ChangeAi(squad.Id, ResidentPackage) { Tick = world.Tick });
+        SendAiForSquad(world, squad, ai);
+        _player.Inputs(world, [new SetSquadUncounted(squad.Id, true, ModId) { Tick = world.Tick }, new SetSquadPurse(squad.Id, true, ModId) { Tick = world.Tick }]);
+        GiveTownSquadOptions(world, squad, "guard");
+        Log($"{town.Name}: road squad {squad.Id} made for prisoner convoy #{convoy.Serial}");
+        return squad;
+    }
+
+    void SyncConvoyRoadSquad(World world, PrisonerConvoy convoy, PlayerTown originTown,
+        List<(ulong Id, CharacterId Cid, int Slot, CharacterCold Cold, Vector3 Pos)> standingEscorts)
+    {
+        if (_ai is null || _player is null || standingEscorts.Count == 0) return;
+        int leadIdx = -1;
+        for (int i = 0; i < standingEscorts.Count; i++)
+            if (!IsLentSquad(standingEscorts[i].Cold.SquadId)) { leadIdx = i; break; }
+        if (leadIdx < 0 && convoy.CarrierAnimalId == 0) return;
+
+        var anchorPos = leadIdx >= 0 ? standingEscorts[leadIdx].Pos : standingEscorts[0].Pos;
+        var road = TaggedSquad(world, ConvoyRoadTagOf(convoy)) ?? MakeConvoyRoadSquad(world, originTown, convoy, anchorPos);
+        if (road is null) return;
+
+        for (int i = 0; i < standingEscorts.Count; i++)
+        {
+            var esc = standingEscorts[i];
+            if (IsLentSquad(esc.Cold.SquadId)) continue;
+            bool isLead = i == leadIdx;
+            bool needMove = isLead ? (esc.Cold.SquadId != road.Id || road.Leader != esc.Cid) : esc.Cold.SquadId != road.Id;
+            if (!needMove) continue;
+            if (esc.Cold.Running is { Source: TaskSource.Goal, Row: TaskType.ShooStrangersOutOfMyBuildingIfPrivate or TaskType.PatrolTown or TaskType.GoHomeAndGoToBed } && !esc.Cold.InCombat)
+                TaskStart.End(world, esc.Slot, TaskEnd.Stopped);
+            MoveTo(world, esc.Cid, road, isLead ? 0 : -1);
+        }
+
+        if (convoy.CarrierAnimalId != 0)
+        {
+            var table = world.Characters;
+            var ac = world.LastingIds.Find(new LastingId(convoy.CarrierAnimalId));
+            if (!ac.IsNone && table.TryResolveNext(ac, out int aslot) && table.Cold(aslot) is { } acold
+                && Standing(table, aslot, acold) && acold.SquadId != road.Id)
+            {
+                MoveTo(world, ac, road);
+            }
         }
     }
 
@@ -221,7 +322,8 @@ public sealed partial class FiefdomSystem
             if (!InTown(pos, town))
             {
                 if (!_traders.ContainsKey(id) && !_caravanGuards.ContainsKey(id) && !(animal && IsCaravanAnimal(townAnimal!))
-                    && !_patrolLeaders.ContainsKey(id) && !_roadGuards.ContainsKey(id))
+                    && !_patrolLeaders.ContainsKey(id) && !_roadGuards.ContainsKey(id) && !IsInPrisonerConvoy(id)
+                    && !(animal && _activeConvoyAnimals.Contains(id)))
                     OrderStrandedCaravanMemberHome(world, town, id, m, slot, cold, pos);
                 continue;
             }
@@ -236,18 +338,36 @@ public sealed partial class FiefdomSystem
             }
             if (!_residents.TryGetValue(id, out var r)) continue;
             bool isRobot = IsRobot(cold);
+            bool isGuard = IsGuardOrCustomGuard(id);
             Squad? home = isRobot
-                ? (IsGuardOrCustomGuard(id) ? RobotGuardSquad(world, town, key) : RobotHomeSquad(world, town, key))
-                : OwnSquadOfHome(world, r.Home);
+                ? (isGuard ? RobotGuardSquad(world, town, key) : RobotHomeSquad(world, town, key))
+                : (isGuard
+                    ? (world.Buildings.Find(r.Home) is { Complete: true, Destroyed: false, Ruined: false } gsite
+                        && (_rules.GetValueOrDefault(r.Home) & (BuildingRule.Guards | BuildingRule.Residents)) != 0
+                        ? (GuardSquad(world, town, gsite) ?? OwnSquadOfHome(world, r.Home))
+                        : null)
+                    : OwnResidentSquadOfHome(world, town, r.Home));
             if (home is null && !isRobot)
             {
-                var homes = Homes(world, town);
-                var free = homes.FirstOrDefault(h => h.Free > 0);
-                if (free is not null && HomeSquad(world, town, free) is { } made)
+                if (isGuard)
                 {
-                    home = made;
-                    _residents[id] = r with { Home = free.Site.Id };
-                    TownOf(r.Town).Tell(world.GameHours, $"{r.Name}'s home is gone; they now live in the {free.Site.Name}");
+                    if (PickGuardHome(world, town, "", robot: false) is { } nextGuardHome && GuardSquad(world, town, nextGuardHome) is { } madeGuard)
+                    {
+                        home = madeGuard;
+                        _residents[id] = r with { Home = nextGuardHome.Id };
+                        TownOf(r.Town).Tell(world.GameHours, $"{r.Name}'s home is gone; they now live in the {nextGuardHome.Name}");
+                    }
+                }
+                else
+                {
+                    var homes = Homes(world, town);
+                    var free = homes.FirstOrDefault(h => h.Free > 0);
+                    if (free is not null && HomeSquad(world, town, free) is { } made)
+                    {
+                        home = made;
+                        _residents[id] = r with { Home = free.Site.Id };
+                        TownOf(r.Town).Tell(world.GameHours, $"{r.Name}'s home is gone; they now live in the {free.Site.Name}");
+                    }
                 }
             }
             if (home is null)
@@ -270,6 +390,22 @@ public sealed partial class FiefdomSystem
             Log($"{town.Name}: {r.Name} home from {label}{(share > 0 ? $", bringing {share} cats" : "")}");
             _dirty = true;
         }
+    }
+
+    /// <summary>
+    /// Fiefdom's own resident squad (<c>home:&lt;site&gt;</c>, never <c>guards:&lt;site&gt;</c>) for a standing <c>Lives here: Residents</c> home.
+    /// </summary>
+    Squad? OwnResidentSquadOfHome(World world, PlayerTown town, string site)
+    {
+        if (site.Length == 0) return null;
+        var homes = Homes(world, town);
+        if (homes.Find(h => h.Site.Id == site) is not { } ownHome) return null;
+        string homeTag = HomeTag + site;
+        foreach (var squad in world.Squads.All)
+            if (!squad.Dead && squad.Faction == town.Owner && !_lent.ContainsKey(squad.Id)
+                && squad.ModTags.TryGetValue(ModId, out string? t) && t == homeTag) return squad;
+        if (ownHome.Squad is { } sq && _lent.ContainsKey(sq.Id)) ownHome.Squad = null;
+        return HomeSquad(world, town, ownHome);
     }
 
     /// <summary>

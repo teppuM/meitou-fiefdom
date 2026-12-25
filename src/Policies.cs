@@ -1,3 +1,5 @@
+using Meitou.Simulation;
+
 namespace Fiefdom;
 
 /// <summary>
@@ -112,7 +114,7 @@ public enum PolicyKind : byte
 /// <summary>
 /// Sets one of a town's policies (see <see cref="PolicyKind"/>); <paramref name="Key"/> names the race or faction for the fates and is empty otherwise.
 /// </summary>
-public sealed record SetTownPolicy(int Town, PolicyKind Kind, string Key, byte Value) : SettlerCommand;
+public sealed record SetTownPolicy(int Town, PolicyKind Kind, string Key, byte Value) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// For testing: counts the town's slaves as enslaved <paramref name="Days"/> days earlier than they were, so freedom after service can be

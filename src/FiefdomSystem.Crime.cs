@@ -12,10 +12,10 @@ using Meitou.Simulation.Population;
 namespace Fiefdom;
 
 /// <summary>Sets a town's Law policy for caught internal resident crimes.</summary>
-public sealed record SetLawPolicy(int Town, LawPolicy Policy) : SimCommand;
+public sealed record SetLawPolicy(int Town, LawPolicy Policy) : SimCommand, IPausedCommand;
 
 /// <summary>Resolves or updates one caught resident crime record (fine, strip post, exile, arrest, release, keep caged, enslave, dismiss).</summary>
-public sealed record ResolveCrime(int Town, int Serial, CrimeAction Action) : SimCommand;
+public sealed record ResolveCrime(int Town, int Serial, CrimeAction Action) : SimCommand, IPausedCommand;
 
 /// <summary>Debug command: triggers an internal town crime on <paramref name="Culprit"/> (optionally forcing a witness catch) for testing.</summary>
 public sealed record DebugTriggerCrime(int Town, CharacterId Culprit, CrimeKind Kind, bool ForceCatch = true, long Amount = 150) : SimCommand;

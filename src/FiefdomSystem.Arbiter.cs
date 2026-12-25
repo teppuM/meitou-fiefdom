@@ -157,8 +157,8 @@ public sealed partial class FiefdomSystem
 
         bool combatOrMuster = cold.InCombat
             || cold.Fleeing
-            || _mustered.ContainsKey(townKey)
             || _musterActive.ContainsKey(c)
+            || HasRow(cold, MusterRow)
             || _hunts.ContainsKey(c)
             || _executions.ContainsKey(id)
             || task == CharacterTask.Attack;

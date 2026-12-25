@@ -8,29 +8,29 @@ namespace Fiefdom;
 /// Puts a caravan guard into one of the town's caravans by hand (pinned there), or with <paramref name="Number"/> 0 keeps them out of every
 /// caravan (pinned to none).
 /// </summary>
-public sealed record SetGuardCaravan(int Town, CharacterId Guard, int Number) : SettlerCommand;
+public sealed record SetGuardCaravan(int Town, CharacterId Guard, int Number) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Splits a town's caravan guards evenly over its caravans at home, clearing every by-hand placement first.
 /// </summary>
-public sealed record ArrangeCaravans(int Town) : SettlerCommand;
+public sealed record ArrangeCaravans(int Town) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Sends a caravan out (it then trades on its own) or holds it at home once its current trip ends.
 /// </summary>
-public sealed record SetCaravanApproved(int Town, int Number, bool On) : SettlerCommand;
+public sealed record SetCaravanApproved(int Town, int Number, bool On) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Puts a town's pack animal or caravan guard animal into one of its caravans by hand (pinned there), or with <paramref name="Number"/> 0 keeps
 /// it out of every caravan (pinned to none).
 /// </summary>
-public sealed record SetAnimalCaravan(int Town, CharacterId Animal, int Number) : SettlerCommand;
+public sealed record SetAnimalCaravan(int Town, CharacterId Animal, int Number) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Sets a specific caravan's destination route (empty: town default; <c>fiefdom:&lt;key&gt;</c>: inter-town supply convoy to another Fiefdom town;
 /// otherwise an NPC town id) and optional return-leg backhaul goods categories for player-town supply routes.
 /// </summary>
-public sealed record SetCaravanRoute(int Town, int Number, string Destination, Goods ReturnGoods) : SimCommand;
+public sealed record SetCaravanRoute(int Town, int Number, string Destination, Goods ReturnGoods) : SimCommand, IPausedCommand;
 
 /// <summary>
 /// The three pools caravans are filled from: caravan guards, pack animals and caravan guard animals. Each is shared out over the caravans on

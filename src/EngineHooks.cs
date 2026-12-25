@@ -36,6 +36,222 @@ public static class EngineHooks
     /// Compiled zero-reflection delegate for <c>FixtureRegistry.CustomNameOf(string)</c> on 0.28+ builds (null on 0.27.0).
     /// </summary>
     static readonly Func<Meitou.Simulation.Locks.FixtureRegistry, string, string?>? s_fixtureCustomName = BindFixtureCustomName();
+    static readonly Func<Meitou.Simulation.Production.ProductionSystem, Meitou.Data.Gameplay.Construction.IResourceNodes?>? s_getResourceNodes = BindGetResourceNodes();
+    static readonly Func<Meitou.Simulation.Production.ProductionSystem, string, BuildSite?>? s_resolveNaturalSite = BindResolveNaturalSite();
+    static readonly Func<Meitou.Simulation.Production.ProductionSystem, World, string, string>? s_canonicalSiteId = BindCanonicalSiteId();
+
+    static Func<Meitou.Simulation.Production.ProductionSystem, Meitou.Data.Gameplay.Construction.IResourceNodes?>? BindGetResourceNodes()
+    {
+        try
+        {
+            var field = typeof(Meitou.Simulation.Production.ProductionSystem).GetField(
+                "_nodes",
+                BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+            if (field is null || !typeof(Meitou.Data.Gameplay.Construction.IResourceNodes).IsAssignableFrom(field.FieldType))
+                return null;
+            var p = Expression.Parameter(typeof(Meitou.Simulation.Production.ProductionSystem), "prod");
+            return Expression.Lambda<Func<Meitou.Simulation.Production.ProductionSystem, Meitou.Data.Gameplay.Construction.IResourceNodes?>>(
+                Expression.Convert(Expression.Field(p, field), typeof(Meitou.Data.Gameplay.Construction.IResourceNodes)),
+                p).Compile();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    static Func<Meitou.Simulation.Production.ProductionSystem, string, BuildSite?>? BindResolveNaturalSite()
+    {
+        try
+        {
+            var method = typeof(Meitou.Simulation.Production.ProductionSystem).GetMethod(
+                "Natural",
+                BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance,
+                null,
+                [typeof(string)],
+                null);
+            if (method is null || method.ReturnType != typeof(BuildSite)) return null;
+            return (Func<Meitou.Simulation.Production.ProductionSystem, string, BuildSite?>)Delegate.CreateDelegate(
+                typeof(Func<Meitou.Simulation.Production.ProductionSystem, string, BuildSite?>),
+                method);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    static Func<Meitou.Simulation.Production.ProductionSystem, World, string, string>? BindCanonicalSiteId()
+    {
+        try
+        {
+            var method = typeof(Meitou.Simulation.Production.ProductionSystem).GetMethod(
+                "CanonicalSiteId",
+                BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance,
+                null,
+                [typeof(World), typeof(string)],
+                null);
+            if (method is null || method.ReturnType != typeof(string)) return null;
+            return (Func<Meitou.Simulation.Production.ProductionSystem, World, string, string>)Delegate.CreateDelegate(
+                typeof(Func<Meitou.Simulation.Production.ProductionSystem, World, string, string>),
+                method);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static Meitou.Data.Gameplay.Construction.IResourceNodes? GetResourceNodes(Meitou.Simulation.Production.ProductionSystem? production) =>
+        production is not null && s_getResourceNodes is not null ? s_getResourceNodes(production) : null;
+
+    internal static BuildSite? ResolveNaturalSite(Meitou.Simulation.Production.ProductionSystem? production, string siteId) =>
+        production is not null && s_resolveNaturalSite is not null ? s_resolveNaturalSite(production, siteId) : null;
+
+    internal static string CanonicalSiteId(Meitou.Simulation.Production.ProductionSystem? production, World world, string siteId)
+    {
+        if (string.IsNullOrEmpty(siteId)) return siteId;
+        if (production is not null && s_canonicalSiteId is not null)
+            return s_canonicalSiteId(production, world, siteId);
+        if (!Meitou.Simulation.Production.ProductionSystem.IsNatural(siteId)) return siteId;
+
+        const string prefix = "natural:";
+        int at = siteId.LastIndexOf('@');
+        if (at <= prefix.Length) return siteId;
+        var span = siteId.AsSpan(at + 1);
+        int c1 = span.IndexOf(',');
+        if (c1 <= 0) return siteId;
+        var rest = span[(c1 + 1)..];
+        int c2 = rest.IndexOf(',');
+        if (c2 <= 0) return siteId;
+        if (!float.TryParse(span[..c1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float x)
+            || !float.TryParse(rest[..c2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _)
+            || !float.TryParse(rest[(c2 + 1)..], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float z))
+            return siteId;
+        var record = siteId.AsSpan(prefix.Length, at - prefix.Length);
+        foreach (var site in world.Buildings.All)
+        {
+            if (site.Complete && !site.Destroyed
+                && site.Record.AsSpan().SequenceEqual(record)
+                && MathF.Abs(site.Position.X - x) <= 2f
+                && MathF.Abs(site.Position.Z - z) <= 2f)
+                return site.Id;
+        }
+        return siteId;
+    }
+
+    static readonly Action<CharacterCold, string, float>? s_setSpeedCap = BindSetSpeedCap();
+    static readonly Action<CharacterCold, string>? s_removeSpeedCap = BindRemoveSpeedCap();
+
+    static Action<CharacterCold, string, float>? BindSetSpeedCap()
+    {
+        try
+        {
+            var capsProp = typeof(CharacterCold).GetProperty("SpeedCaps", BindingFlags.Public | BindingFlags.Instance);
+            var setMethod = capsProp?.PropertyType.GetMethod(
+                "Set",
+                BindingFlags.Public | BindingFlags.Instance,
+                null,
+                [typeof(string), typeof(float)],
+                null);
+            if (capsProp is null || setMethod is null) return null;
+            var cold = Expression.Parameter(typeof(CharacterCold), "cold");
+            var key = Expression.Parameter(typeof(string), "key");
+            var speed = Expression.Parameter(typeof(float), "speed");
+            var call = Expression.Call(Expression.Property(cold, capsProp), setMethod, key, speed);
+            return Expression.Lambda<Action<CharacterCold, string, float>>(call, cold, key, speed).Compile();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    static Action<CharacterCold, string>? BindRemoveSpeedCap()
+    {
+        try
+        {
+            var capsProp = typeof(CharacterCold).GetProperty("SpeedCaps", BindingFlags.Public | BindingFlags.Instance);
+            var removeMethod = capsProp?.PropertyType.GetMethod(
+                "Remove",
+                BindingFlags.Public | BindingFlags.Instance,
+                null,
+                [typeof(string)],
+                null);
+            if (capsProp is null || removeMethod is null) return null;
+            var cold = Expression.Parameter(typeof(CharacterCold), "cold");
+            var key = Expression.Parameter(typeof(string), "key");
+            var call = Expression.Call(Expression.Property(cold, capsProp), removeMethod, key);
+            return Expression.Lambda<Action<CharacterCold, string>>(call, cold, key).Compile();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    static readonly Func<CharacterCold, string, bool>? s_hasSpeedCap = BindHasSpeedCap();
+
+    static Func<CharacterCold, string, bool>? BindHasSpeedCap()
+    {
+        try
+        {
+            var capsProp = typeof(CharacterCold).GetProperty("SpeedCapsOrNull", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+            var allProp = capsProp?.PropertyType.GetProperty("All", BindingFlags.Public | BindingFlags.Instance);
+            var containsMethod = allProp?.PropertyType.GetMethod(
+                "ContainsKey",
+                BindingFlags.Public | BindingFlags.Instance,
+                null,
+                [typeof(string)],
+                null);
+            if (capsProp is null || allProp is null || containsMethod is null) return null;
+            var cold = Expression.Parameter(typeof(CharacterCold), "cold");
+            var key = Expression.Parameter(typeof(string), "key");
+            var caps = Expression.Property(cold, capsProp);
+            var notNull = Expression.NotEqual(caps, Expression.Constant(null, capsProp.PropertyType));
+            var hasKey = Expression.Call(Expression.Property(caps, allProp), containsMethod, key);
+            return Expression.Lambda<Func<CharacterCold, string, bool>>(Expression.AndAlso(notNull, hasKey), cold, key).Compile();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static bool HasActiveSpeedCap(CharacterCold cold, string key) =>
+        s_setSpeedCap is not null
+            ? (s_hasSpeedCap?.Invoke(cold, key) ?? false)
+            : cold.ModeOverride == Meitou.Simulation.Movement.SpeedMode.Walk;
+
+    /// <summary>
+    /// Applies a keyed out-of-combat movement speed cap on 0.28+ builds via <c>CharacterCold.SpeedCaps.Set</c>, falling back to
+    /// <see cref="CharacterCold.ModeOverride"/> (<see cref="Meitou.Simulation.Movement.SpeedMode.Walk"/>) on 0.27.0.
+    /// </summary>
+    internal static void SetSpeedCap(CharacterCold cold, string key, float speed)
+    {
+        if (!float.IsFinite(speed) || speed <= 0f) return;
+        if (s_setSpeedCap is not null)
+        {
+            s_setSpeedCap(cold, key, speed);
+            return;
+        }
+        if (!cold.InCombat)
+            cold.ModeOverride = Meitou.Simulation.Movement.SpeedMode.Walk;
+    }
+
+    /// <summary>
+    /// Clears a keyed movement speed cap previously set by <see cref="SetSpeedCap"/>.
+    /// </summary>
+    internal static void RemoveSpeedCap(CharacterCold cold, string key)
+    {
+        if (s_removeSpeedCap is not null)
+        {
+            s_removeSpeedCap(cold, key);
+            return;
+        }
+        if (cold.ModeOverride == Meitou.Simulation.Movement.SpeedMode.Walk)
+            cold.ModeOverride = null;
+    }
 
     static Func<Meitou.Simulation.Locks.FixtureRegistry, string, string?>? BindFixtureCustomName()
     {

@@ -13,7 +13,7 @@ namespace Fiefdom;
 /// Relocates a town resident from <paramref name="Town"/> to another player-owned Fiefdom outpost or City Property
 /// (<paramref name="DestTownKey"/>). Passing an empty destination cancels an active relocation and sends them back home.
 /// </summary>
-public sealed record RelocateResident(int Town, CharacterId Character, string DestTownKey, ulong LastingId = 0) : SimCommand;
+public sealed record RelocateResident(int Town, CharacterId Character, string DestTownKey, ulong LastingId = 0) : SimCommand, IPausedCommand;
 
 /// <summary>
 /// Active inter-settlement relocation state for one resident (saved in format 45).

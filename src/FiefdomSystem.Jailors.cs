@@ -23,19 +23,19 @@ namespace Fiefdom;
 /// Turns a town's enslaving policy on or off (when on, jailors shackle and enslave non-player prisoners held in the town's cages and put them
 /// to work on open town machines by day).
 /// </summary>
-public sealed record SetEnslavePolicy(int Town, bool On) : SettlerCommand;
+public sealed record SetEnslavePolicy(int Town, bool On) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Turns a town's automatic prisoner recruitment policy on or off (when on, unsentenced eligible caged prisoners are marked for recruitment by
 /// jailors whenever beds and resident cap space are free).
 /// </summary>
-public sealed record SetRecruitPolicy(int Town, bool On) : SettlerCommand;
+public sealed record SetRecruitPolicy(int Town, bool On) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Frees an enslaved town worker: breaks their shackles, clears their slave state, releases them from their cage if caged, and removes them from
 /// Fiefdom's slave roster.
 /// </summary>
-public sealed record FreeTownSlave(int Town, CharacterId Character) : SettlerCommand;
+public sealed record FreeTownSlave(int Town, CharacterId Character) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// For testing: spawns a non-player prisoner into a free player-owned cage in <paramref name="Town"/>.
@@ -378,7 +378,7 @@ public sealed partial class FiefdomSystem
             return;
         }
         world.LastingIds.GetOrGive(cid);
-        if (!world.Fixtures.Imprison(world, cid, cage, prisonTime: 100f))
+        if (!world.Fixtures.Imprison(world, cid, cage, prisonTime: 100000f))
         {
             Log($"{town.Name}: failed to imprison test prisoner {cold.Name} in cage {cage.Id}");
             return;
@@ -454,6 +454,254 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
+    /// First conscious, free home town guard squad within <paramref name="watchReach"/> of <paramref name="town"/>'s centre (excluding away road squads),
+    /// or -1 when no conscious home guard is present.
+    /// </summary>
+    int FirstConsciousHomeGuardSquad(World world, PlayerTown town, float watchReach)
+    {
+        var table = world.Characters;
+        var centre = Centre(town);
+        float r2 = watchReach * watchReach;
+        foreach (var squad in AllGuardSquads(world, town))
+        {
+            if (squad.Id < 0 || InRoadSquad(world, squad.Id)) continue;
+            foreach (var m in squad.Members)
+            {
+                if (!table.TryResolveNext(m, out int gs) || !table.Next[gs].Alive) continue;
+                if (table.Cold(gs) is not { Medical: { Dead: false, Incapacitated: false }, IsImprisoned: false, SlaveState: 0 }) continue;
+                var pos = table.Next[gs].Position;
+                if (Vector2.DistanceSquared(new(pos.X, pos.Z), centre) <= r2)
+                    return squad.Id;
+            }
+        }
+        return -1;
+    }
+
+    /// <summary>
+    /// When no on-duty jailor is currently active (<see cref="ActiveJailorSquad"/> returned -1), checks legitimate watch continuity for a town that
+    /// still has a live, paid, uncaptured assigned jailor:
+    /// (1) at night or off-work (<paramref name="wantWork"/> is false), a conscious off-shift custom-job jailor within the town's outer work reach
+    ///     keeps watch while obedient slaves walk back into their cages (or conscious home town guards cover if that jailor was knocked out);
+    /// (2) day or night, conscious home town guards cover while an assigned jailor is away escorting a prisoner convoy or temporarily knocked out
+    ///     in a raid that the town's guards survived.
+    /// Unassigning or evicting all jailors, unpaid strikes, or a total defender wipeout still returns -1 so unwatched slaves escape.
+    /// </summary>
+    int TownFallbackSlaveWatchSquad(World world, PlayerTown town, string townKey, bool wantWork)
+    {
+        var table = world.Characters;
+        float watchReach = NaturalResourceReach(town) + 500f;
+        var centre = Centre(town);
+        float r2 = watchReach * watchReach;
+        bool jailorOnConvoy = false;
+        bool jailorTemporarilyKo = false;
+        bool hasPaidAssignedJailor = false;
+
+        foreach (var (jid, jkey) in _jailors)
+        {
+            if (jkey != townKey || PayOf(jid).Unpaid > 0 || _relocations.ContainsKey(jid) || IsResidentAwayCaptured(world, jid, townKey)) continue;
+            if (IsInPrisonerConvoy(jid)) { hasPaidAssignedJailor = true; jailorOnConvoy = true; continue; }
+            var jc = world.LastingIds.Find(new LastingId(jid));
+            if (jc.IsNone || !table.TryResolveNext(jc, out int jslot) || !table.Next[jslot].Alive || table.Cold(jslot) is not { } jcold) continue;
+            if (jcold.Medical is { Dead: true } || jcold.IsImprisoned || jcold.SlaveState != 0) continue;
+            hasPaidAssignedJailor = true;
+            if (jcold.Medical is { Incapacitated: true }) jailorTemporarilyKo = true;
+        }
+
+        foreach (var (jid, _) in _customJobHolders)
+        {
+            if (!_residents.TryGetValue(jid, out var jr) || jr.Town != townKey || !HasCustomDuty(jid, CustomDutyKind.Jailor)) continue;
+            if (StoppedUnpaid(jid, PayOf(jid).Unpaid) || _relocations.ContainsKey(jid) || IsResidentAwayCaptured(world, jid, townKey)) continue;
+            if (IsInPrisonerConvoy(jid)) { hasPaidAssignedJailor = true; jailorOnConvoy = true; continue; }
+            var jc = world.LastingIds.Find(new LastingId(jid));
+            if (jc.IsNone || !table.TryResolveNext(jc, out int jslot) || !table.Next[jslot].Alive || table.Cold(jslot) is not { } jcold) continue;
+            if (jcold.Medical is { Dead: true } || jcold.IsImprisoned || jcold.SlaveState != 0) continue;
+            hasPaidAssignedJailor = true;
+            if (jcold.Medical is { Incapacitated: true })
+            {
+                if (!wantWork || CustomDutyActive(world, jid, CustomDutyKind.Jailor))
+                    jailorTemporarilyKo = true;
+                continue;
+            }
+            if (!wantWork && jcold.SquadId >= 0)
+            {
+                var pos = table.Next[jslot].Position;
+                if (Vector2.DistanceSquared(new(pos.X, pos.Z), centre) <= r2)
+                    return jcold.SquadId;
+            }
+        }
+
+        if (hasPaidAssignedJailor && (jailorOnConvoy || jailorTemporarilyKo || !wantWork))
+            return FirstConsciousHomeGuardSquad(world, town, watchReach);
+
+        return -1;
+    }
+
+    /// <summary>
+    /// Ensures an enslaved town worker wears exactly one locked pair of shackles matching their anatomy (<c>SHACKLES-BODY</c> in <c>armour</c>
+    /// when <c>boots</c> is closed, otherwise <c>SHACKLES</c> in <c>boots</c>), re-locking or equipping an existing unbroken shackle item rather
+    /// than creating duplicates and purging any extra shackle items from their inventory or backpack.
+    /// </summary>
+    void EnsureSingleLockedSlaveShackles(World world, int town, CharacterCold target)
+    {
+        bool changed = NormalizeSlaveShacklesCore(
+            target,
+            (rec, qty) => _data.Items.Create(rec, qty),
+            blocking =>
+            {
+                if (town >= 0 && FindTidyBox(world, town, blocking) is { } destId && world.Machines.Find(destId)?.Storage is { } stock
+                    && ItemMoves.Move(target.Inventory!, blocking, blocking.Quantity, stock, null) > 0)
+                {
+                    world.Machines.Touch();
+                    return true;
+                }
+                return false;
+            });
+        if (changed) RefreshCharacterEquipment(target);
+    }
+
+    internal static bool NormalizeSlaveShacklesCore(
+        CharacterCold target,
+        Func<string, int, ItemInstance?> createItem,
+        Func<ItemInstance, bool>? tryStashBlocking = null)
+    {
+        if (target.Fighter is { IsAnimal: true } || target.Inventory is not { } inv) return false;
+
+        bool bodyCuffs = InventoryCommands.SectionClosed(target, "boots");
+        string wantRecord = bodyCuffs ? "SHACKLES-BODY" : CaptiveSystem.ShacklesRecord;
+        string wantSection = bodyCuffs ? "armour" : "boots";
+        bool changedEquip = false;
+
+        static void LockPair(ItemInstance item)
+        {
+            if (item.Lock is { } l)
+            {
+                l.Broken = false;
+                if (!l.Locked)
+                {
+                    l.Locked = true;
+                    l.PickTime = 0;
+                    l.NextRoll = LockState.FirstRoll;
+                }
+            }
+        }
+
+        // 1. Check if an unbroken matching shackle pair is already worn in wantSection.
+        ItemInstance? kept = inv.Items.FirstOrDefault(i =>
+            i.Section == wantSection && LockSystem.IsShackles(i) && i.Record == wantRecord && i.Lock is not { Broken: true });
+        kept ??= inv.Items.FirstOrDefault(i =>
+            i.Section == wantSection && LockSystem.IsShackles(i) && i.Lock is not { Broken: true } && !InventoryCommands.SectionClosedFor(target, wantSection, i));
+
+        // 2. Otherwise reuse an unbroken matching shackle pair already sitting in main inventory, backpack, or the other cuff slot.
+        Inventory? reusableContainer = null;
+        ItemInstance? reusable = null;
+        if (kept is null)
+        {
+            foreach (var it in inv.Items)
+            {
+                if (LockSystem.IsShackles(it) && it.Record == wantRecord && it.Lock is not { Broken: true })
+                {
+                    reusable = it;
+                    reusableContainer = inv;
+                    break;
+                }
+            }
+            if (reusable is null && inv.Backpack?.Contents is { } bag)
+            {
+                foreach (var it in bag.Items)
+                {
+                    if (LockSystem.IsShackles(it) && it.Record == wantRecord && it.Lock is not { Broken: true })
+                    {
+                        reusable = it;
+                        reusableContainer = bag;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3. Remove any duplicate, broken, or wrong-slot shackles from main/equipment and backpack before equipping so space is free and no extras remain.
+        for (int i = inv.Items.Count - 1; i >= 0; i--)
+        {
+            var it = inv.Items[i];
+            if (!LockSystem.IsShackles(it) || it == kept || it == reusable) continue;
+            if (InventoryCommands.IsEquipmentSection(it.Section)) changedEquip = true;
+            inv.Items.RemoveAt(i);
+        }
+        if (inv.Backpack?.Contents is { } bpBag)
+        {
+            for (int i = bpBag.Items.Count - 1; i >= 0; i--)
+            {
+                var it = bpBag.Items[i];
+                if (!LockSystem.IsShackles(it) || it == reusable) continue;
+                bpBag.Items.RemoveAt(i);
+            }
+        }
+
+        if (kept is not null)
+        {
+            bool wasUnlocked = !kept.LockedOn;
+            LockPair(kept);
+            return changedEquip || wasUnlocked;
+        }
+
+        ItemInstance? pairToEquip = reusable;
+        string? prevSection = null;
+        int prevX = 0, prevY = 0;
+        if (pairToEquip is not null && reusableContainer is not null)
+        {
+            prevSection = pairToEquip.Section;
+            prevX = pairToEquip.X;
+            prevY = pairToEquip.Y;
+            if (InventoryCommands.IsEquipmentSection(pairToEquip.Section)) changedEquip = true;
+            reusableContainer.Items.Remove(pairToEquip);
+            if (pairToEquip.Quantity > 1) pairToEquip = pairToEquip.WithQuantity(1);
+        }
+        else
+        {
+            pairToEquip = createItem(wantRecord, 1);
+        }
+
+        if (pairToEquip is null) return changedEquip;
+
+        // Clear any unlocked non-shackle item currently occupying wantSection into Town Stock first, else main inventory.
+        if (inv.Items.FirstOrDefault(i => i.Section == wantSection) is { } blocking && !blocking.LockedOn)
+        {
+            if (tryStashBlocking?.Invoke(blocking) == true)
+                changedEquip = true;
+            if (inv.Items.Contains(blocking))
+            {
+                var (sec, wx, wy) = (blocking.Section, blocking.X, blocking.Y);
+                inv.Items.Remove(blocking);
+                blocking.Section = "main";
+                if (!inv.Add(blocking))
+                {
+                    (blocking.Section, blocking.X, blocking.Y) = (sec, wx, wy);
+                    inv.Items.Add(blocking);
+                }
+                else
+                {
+                    changedEquip = true;
+                }
+            }
+        }
+
+        LockPair(pairToEquip);
+        if (InventoryCommands.TryEquip(inv, pairToEquip, target))
+        {
+            changedEquip = true;
+        }
+        else if (reusable is not null && reusableContainer is not null && prevSection is not null)
+        {
+            pairToEquip.Section = prevSection;
+            pairToEquip.X = prevX;
+            pairToEquip.Y = prevY;
+            reusableContainer.Items.Add(pairToEquip);
+        }
+
+        return changedEquip;
+    }
+
+    /// <summary>
     /// Returns the squad id of a conscious, active jailor in <paramref name="townKey"/>, or -1 when none is on duty.
     /// </summary>
     int ActiveJailorSquad(World world, string townKey)
@@ -461,20 +709,19 @@ public sealed partial class FiefdomSystem
         var table = world.Characters;
         foreach (var (jid, jkey) in _jailors)
         {
-            if (jkey != townKey) continue;
+            if (jkey != townKey || IsInPrisonerConvoy(jid) || PayOf(jid).Unpaid > 0 || IsResidentAwayCaptured(world, jid, townKey)) continue;
             var jc = world.LastingIds.Find(new LastingId(jid));
-            if (jc.IsNone || !table.TryResolveNext(jc, out int jslot) || table.Cold(jslot) is not { } jcold) continue;
-            if (jcold.Medical is { Dead: true } or { Incapacitated: true } || jcold.IsImprisoned) continue;
-            if (PayOf(jid).Unpaid > 0) continue;
+            if (jc.IsNone || !table.TryResolveNext(jc, out int jslot) || !table.Next[jslot].Alive || table.Cold(jslot) is not { } jcold) continue;
+            if (jcold.Medical is { Dead: true } or { Incapacitated: true } || jcold.IsImprisoned || jcold.SlaveState != 0) continue;
             if (jcold.SquadId >= 0) return jcold.SquadId;
         }
         foreach (var (jid, _) in _customJobHolders)
         {
             if (!_residents.TryGetValue(jid, out var jr) || jr.Town != townKey || !CustomDutyActive(world, jid, CustomDutyKind.Jailor)) continue;
+            if (IsInPrisonerConvoy(jid) || PayOf(jid).Unpaid > 0 || IsResidentAwayCaptured(world, jid, townKey)) continue;
             var jc = world.LastingIds.Find(new LastingId(jid));
-            if (jc.IsNone || !table.TryResolveNext(jc, out int jslot) || table.Cold(jslot) is not { } jcold) continue;
-            if (jcold.Medical is { Dead: true } or { Incapacitated: true } || jcold.IsImprisoned) continue;
-            if (PayOf(jid).Unpaid > 0) continue;
+            if (jc.IsNone || !table.TryResolveNext(jc, out int jslot) || !table.Next[jslot].Alive || table.Cold(jslot) is not { } jcold) continue;
+            if (jcold.Medical is { Dead: true } or { Incapacitated: true } || jcold.IsImprisoned || jcold.SlaveState != 0) continue;
             if (jcold.SquadId >= 0) return jcold.SquadId;
         }
         return -1;
@@ -629,10 +876,13 @@ public sealed partial class FiefdomSystem
                 continue;
             }
 
-            // Caged slave: still ensure they are detached from any campaign/assault squad (migrates older saves cleanly), then wait for daytime release.
+            // Caged slave: still ensure they are detached from any campaign/assault squad (migrates older saves cleanly), keep a single locked
+            // shackle pair with zero duplicates, then wait for daytime release.
             if (cold.IsImprisoned)
             {
                 EnsureSlaveSquadAndPackage(world, slot, c, cold, town.Name);
+                if (!cold.InCombat)
+                    EnsureSingleLockedSlaveShackles(world, town.Number, cold);
                 if (cold.InWhat is { Length: > 0 } cageId && rec.CageId != cageId) rec.CageId = cageId;
                 ClearSlaveJobs(world, slot, cold);
                 rec.WorkSite = "";
@@ -641,6 +891,8 @@ public sealed partial class FiefdomSystem
             }
 
             EnsureSlaveSquadAndPackage(world, slot, c, cold, town.Name);
+            if (!cold.InCombat)
+                EnsureSingleLockedSlaveShackles(world, town.Number, cold);
 
             // If an uncaged, uncarried slave somehow gets outside the town perimeter (e.g. fleeing), tag them escaped so guards pursue them.
             if (cold.CarriedBy.IsNone && cold.Medical is { Incapacitated: false })
@@ -655,8 +907,8 @@ public sealed partial class FiefdomSystem
                         : !string.IsNullOrEmpty(cold.Running?.Site) ? cold.Running.Site
                         : null;
                     bool workingOutThere = workSiteId is not null
-                        && world.Buildings.Find(workSiteId) is { } ws
-                        && ws.Owner == town.Owner && TownOf(world, ws) == town.Number;
+                        && ((world.Buildings.Find(workSiteId) is { } ws && ws.Owner == town.Owner && TownOf(world, ws) == town.Number)
+                            || (ProductionSystem.IsNatural(workSiteId) && PostAt(world, town.Number, workSiteId) is not null));
                     if (!workingOutThere)
                     {
                         ClearSlaveJobs(world, slot, cold);
@@ -672,8 +924,16 @@ public sealed partial class FiefdomSystem
                 }
             }
 
-            // Outside their cage: require a conscious jailor on duty, and keep SlaveMaster pointing at an active jailor squad.
+            var state = TownOf(rec.Town);
+            bool daytime = OnShift(Shift.Day, world.GameHours);
+            bool able = cold.Medical is { Incapacitated: false } && cold.CarriedBy.IsNone && (IsRobot(cold) || cold.Medical.Hunger >= Hungry);
+            bool wantWork = SlaveryAllowed(state) && daytime && able;
+
+            // Outside their cage: require a conscious jailor on duty during work hours, or legitimate watch continuity (an off-shift custom jailor
+            // near town at sunset, or conscious home town guards covering for a convoy-away or raid-KO'd paid jailor) so slaves do not falsely mass-escape.
             int jailorSquad = ActiveJailorSquad(world, rec.Town);
+            if (jailorSquad < 0)
+                jailorSquad = TownFallbackSlaveWatchSquad(world, town, rec.Town, wantWork);
             if (jailorSquad < 0)
             {
                 if (!_slaveUnwatchedSince.TryGetValue(id, out long since))
@@ -695,13 +955,8 @@ public sealed partial class FiefdomSystem
             }
 
             _slaveUnwatchedSince.Remove(id);
-            if (cold.SlaveMaster != jailorSquad)
+            if (jailorSquad >= 0 && cold.SlaveMaster != jailorSquad)
                 cold.SlaveMaster = jailorSquad;
-
-            var state = TownOf(rec.Town);
-            bool daytime = OnShift(Shift.Day, world.GameHours);
-            bool able = cold.Medical is { Incapacitated: false } && cold.CarriedBy.IsNone && (IsRobot(cold) || cold.Medical.Hunger >= Hungry);
-            bool wantWork = SlaveryAllowed(state) && daytime && able;
 
             if (wantWork)
             {
@@ -930,6 +1185,7 @@ public sealed partial class FiefdomSystem
             TaskStart.Stand(table, slot);
             if (world.Fixtures.Imprison(world, c, cage, prisonTime: 100f))
             {
+                EnsureSingleLockedSlaveShackles(world, town.Number, cold);
                 if (rec.WorkSite.Length > 0) rec.WorkSite = "";
                 Log($"{town.Name}: slave {cold.Name} returned to cage {cage.Id}");
                 _dirty = true;
@@ -1398,7 +1654,10 @@ public sealed partial class FiefdomSystem
         if (PlanJailorFeedRound(world, town, state, jailorId, 1.5f) is { } urgentFeed)
             return urgentFeed;
 
-        if (AutoCagingAllowed(state) && FreeTownCage(world, town.Number) is { } freeCage)
+        bool raidActive = _mustered.ContainsKey(state.Key)
+            || (_lastFight.TryGetValue(state.Key, out long lastF) && world.Tick - lastF < FightOverTicks)
+            || TownInActiveFight(world, town, state);
+        if (!raidActive && AutoCagingAllowed(state) && FreeTownCage(world, town.Number) is { } freeCage)
         {
             var hostile = FindDownedHostile(world, town, state);
             if (!hostile.IsNone)
@@ -1985,21 +2244,7 @@ public sealed partial class FiefdomSystem
         // Shave their head as regular Kenshi slavers do (Task_ProcessNewSlave).
         if (target.Fighter is not { IsAnimal: true }) target.Shaved = true;
 
-        if (LockSystem.WornShackles(target) is null && _data.Items.Create(CaptiveSystem.ShacklesRecord, 1) is { } shackles)
-        {
-            if (inv.Items.FirstOrDefault(i => i.Section == shackles.EquipmentSection) is { } worn && !worn.LockedOn)
-            {
-                var (section, x, y) = (worn.Section, worn.X, worn.Y);
-                inv.Items.Remove(worn);
-                worn.Section = "main";
-                if (!inv.Add(worn))
-                {
-                    (worn.Section, worn.X, worn.Y) = (section, x, y);
-                    inv.Items.Add(worn);
-                }
-            }
-            InventoryCommands.TryEquip(inv, shackles);
-        }
+        EnsureSingleLockedSlaveShackles(world, town, target);
 
         // Dress the new slave in any configured slave uniform pieces available in town stock (e.g., slave rags).
         if (lid != 0) DressSlaveInUniform(world, town, TownOf(townKey), lid, target);

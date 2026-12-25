@@ -8,17 +8,17 @@ namespace Fiefdom;
 /// Switches whether regular faction Members (in addition to the faction Owner and Leaders) may manage a Fiefdom town in multiplayer. Only the
 /// faction Owner or a Leader may change this policy.
 /// </summary>
-public sealed record SetAllowMembersManage(int Town, bool Allow) : SettlerCommand;
+public sealed record SetAllowMembersManage(int Town, bool Allow) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Switches whether guards and jailors automatically haul downed hostiles into free cages in a Fiefdom town.
 /// </summary>
-public sealed record SetAutoCageHostiles(int Town, bool On) : SettlerCommand;
+public sealed record SetAutoCageHostiles(int Town, bool On) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Sets whether non-guard townspeople run to join fights in a Fiefdom town (off by default so civilians keep working while guards handle fights).
 /// </summary>
-public sealed record SetCiviliansJoinFights(int Town, bool On) : SettlerCommand;
+public sealed record SetCiviliansJoinFights(int Town, bool On) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Snapshot of the local client's multiplayer standing, refreshed each frame from <see cref="WorldSnapshot"/> via <see cref="MpBridge"/> on both
@@ -400,8 +400,14 @@ public sealed partial class FiefdomSystem
             case ArrangeCaravans c: return TownManageableBySeat(world, c.Town, seat);
             case SetCaravanApproved c: return TownManageableBySeat(world, c.Town, seat);
             case SetCaravanRoute c: return TownManageableBySeat(world, c.Town, seat);
-            case SetCaptiveTransfer c: return TownManageableBySeat(world, c.Town, seat);
-            case SetOverflowPrisonerTown c: return TownManageableBySeat(world, c.Town, seat);
+            case SetCaptiveTransfer c:
+                if (!TownManageableBySeat(world, c.Town, seat) || c.Town < 0) return false;
+                if (string.IsNullOrWhiteSpace(c.DestTownKey)) return true;
+                return FindTown(world, c.DestTownKey.Trim()) is { } cdt && !IsCityProperty(cdt) && TownManageableBySeat(world, cdt.Number, seat);
+            case SetOverflowPrisonerTown c:
+                if (!TownManageableBySeat(world, c.Town, seat) || c.Town < 0) return false;
+                if (string.IsNullOrWhiteSpace(c.DestTownKey)) return true;
+                return FindTown(world, c.DestTownKey.Trim()) is { } odt && !IsCityProperty(odt) && TownManageableBySeat(world, odt.Number, seat);
             case RelocateResident rr:
                 if (!TownManageableBySeat(world, rr.Town, seat)) return false;
                 if (string.IsNullOrWhiteSpace(rr.DestTownKey)) return true;

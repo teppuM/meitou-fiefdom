@@ -15,12 +15,12 @@ namespace Fiefdom;
 /// <summary>
 /// Sets whether a town's guards attack anyone of a race (people or animals) on sight inside the town.
 /// </summary>
-public sealed record SetAttackOnSight(int Town, string Race, bool Attack) : SettlerCommand;
+public sealed record SetAttackOnSight(int Town, string Race, bool Attack) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Sets whether a town's guards attack anyone of a faction on sight inside the town, whatever their race (FACTION string id).
 /// </summary>
-public sealed record SetFactionAttack(int Town, string Faction, bool Attack) : SettlerCommand;
+public sealed record SetFactionAttack(int Town, string Faction, bool Attack) : SettlerCommand, IPausedCommand;
 
 public sealed partial class FiefdomSystem
 {
@@ -345,7 +345,7 @@ public sealed partial class FiefdomSystem
     /// </summary>
     bool IsTownFighter(World world, ulong id, string townKey, CharacterCold cold)
     {
-        if (IsGuard(id) || _jailors.ContainsKey(id) || IsGuardClassCustomHolder(id) || InLentSquad(cold)) return true;
+        if (IsGuard(id) || _jailors.ContainsKey(id) || IsGuardClassCustomHolder(id) || IsInPrisonerConvoy(id) || InLentSquad(cold)) return true;
         if (_towns.TryGetValue(townKey, out var state) && state.Captain == id) return true;
         if (_traders.ContainsKey(id) || _caravanGuards.ContainsKey(id) || _patrolLeaders.ContainsKey(id) || _roadGuards.ContainsKey(id))
             return true;
@@ -669,6 +669,7 @@ public sealed partial class FiefdomSystem
                     continue;
                 ulong glid = cold.LastingId.IsNone ? 0 : cold.LastingId.Value;
                 if (!cold.CarriedBy.IsNone || held.Next[s].Task == (byte)CharacterTask.Treat || _hunts.ContainsKey(m)
+                    || (glid != 0 && IsInPrisonerConvoy(glid))
                     || (glid != 0 && _bedHealing.ContainsKey(glid) && TooHurtToMuster(cold)))
                     continue;
                 if (glid != 0 && FiefdomApi.DecisionHooks.Length > 0)
@@ -750,12 +751,13 @@ public sealed partial class FiefdomSystem
                     continue;
                 }
                 ulong glid = cold.LastingId.IsNone ? 0 : cold.LastingId.Value;
+                bool onConvoy = glid != 0 && IsInPrisonerConvoy(glid);
                 bool tooHurtInBed = glid != 0 && _bedHealing.ContainsKey(glid) && TooHurtToMuster(cold);
                 if (cold.InCombat || cold.IsImprisoned || !cold.CarriedBy.IsNone
                     || charTable.Next[s].Task == (byte)CharacterTask.Treat || _hunts.ContainsKey(m)
-                    || tooHurtInBed)
+                    || onConvoy || tooHurtInBed)
                 {
-                    (left ??= []).Add($"{cold.Name} ({(cold.InCombat ? "fighting" : cold.IsImprisoned ? "caged" : !cold.CarriedBy.IsNone ? "carried" : tooHurtInBed ? "badly hurt" : "busy")})");
+                    (left ??= []).Add($"{cold.Name} ({(cold.InCombat ? "fighting" : cold.IsImprisoned ? "caged" : !cold.CarriedBy.IsNone ? "carried" : onConvoy ? "on convoy" : tooHurtInBed ? "badly hurt" : "busy")})");
                     continue;
                 }
                 if (glid != 0 && FiefdomApi.DecisionHooks.Length > 0)
@@ -781,7 +783,7 @@ public sealed partial class FiefdomSystem
         if (FiefdomApi.DecisionHooks.Length > 0)
             foreach (var (rlid, res) in _residents)
             {
-                if (res.Town != state.Key || IsGuardOrCustomGuard(rlid)) continue;
+                if (res.Town != state.Key || IsGuardOrCustomGuard(rlid) || IsInPrisonerConvoy(rlid)) continue;
                 var answer = DecideMuster(world, rlid, state.Key, isGuard: false);
                 if (answer is not (MusterAnswer.Join or MusterAnswer.Shelter)) continue;
                 var rcid = world.LastingIds.Find(new LastingId(rlid));

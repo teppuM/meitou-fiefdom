@@ -13,14 +13,14 @@ namespace Fiefdom;
 /// Makes the outfit <paramref name="From"/> wears the guard uniform of <paramref name="Town"/> (each armour piece they wear and their weapon), or
 /// clears the uniform when <see cref="CharacterId.None"/>.
 /// </summary>
-public sealed record SetUniform(int Town, CharacterId From) : SettlerCommand;
+public sealed record SetUniform(int Town, CharacterId From) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Sets or clears the uniform for a town job key (<see cref="FiefdomSystem.GuardUniformKey"/>, <see cref="FiefdomSystem.SlaveUniformKey"/>, or
 /// any work line's title key). When <paramref name="Clear"/> is false and <paramref name="From"/> is <see cref="CharacterId.None"/>, copies the
 /// outfit of the first currently selected player character.
 /// </summary>
-public sealed record SetJobUniform(int Town, string JobKey, CharacterId From, bool Clear = false) : SettlerCommand;
+public sealed record SetJobUniform(int Town, string JobKey, CharacterId From, bool Clear = false) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Where the testing rows put a town's uniform pieces.
@@ -227,7 +227,7 @@ public sealed partial class FiefdomSystem
         bool isSlave = jobKey == SlaveUniformKey;
         var entries = new List<string>();
         foreach (var item in inv.Items)
-            if (item.ItemFunction == 6 && !item.LockedOn && item.Section is { } section && section != Carried && section != "backpack_attach")
+            if (item.ItemFunction == 6 && !item.LockedOn && !Meitou.Simulation.Locks.LockSystem.IsShackles(item) && item.Section is { } section && section != Carried && section != "backpack_attach")
                 entries.Add($"{section}|{item.Record}");
         if (!isSlave && ReadyWeapon(inv) is { } weapon) entries.Add($"{WeaponSlot}|{weapon.Record}");
         if (entries.Count == 0)
@@ -332,7 +332,7 @@ public sealed partial class FiefdomSystem
 
         var entries = new List<string>();
         foreach (var item in inv.Items)
-            if (item.ItemFunction == 6 && !item.LockedOn && item.Section is { } section && section != Carried && section != "backpack_attach")
+            if (item.ItemFunction == 6 && !item.LockedOn && !Meitou.Simulation.Locks.LockSystem.IsShackles(item) && item.Section is { } section && section != Carried && section != "backpack_attach")
                 entries.Add($"{section}|{item.Record}");
         if (ReadyWeapon(inv) is { } weapon) entries.Add($"{WeaponSlot}|{weapon.Record}");
         if (entries.Count == 0)
@@ -473,7 +473,7 @@ public sealed partial class FiefdomSystem
         var conflicts = slotName == WeaponSlot
             ? inv.Items.Where(i => i.Section is "back" or "hip" && i.ItemFunction == 5).ToList()
             : inv.Items.Where(i => i.Section == slotName).ToList();
-        if (conflicts.Any(i => i.LockedOn)) return false;
+        if (conflicts.Any(i => i.LockedOn || (cold.SlaveState == 1 && Meitou.Simulation.Locks.LockSystem.IsShackles(i)))) return false;
 
         var moved = new List<(ItemInstance Item, Inventory? Box, string Section, int X, int Y, string Where)>(conflicts.Count);
         foreach (var old in conflicts)
@@ -770,6 +770,8 @@ public sealed partial class FiefdomSystem
 
                 foreach (var (slotName, record) in UniformEntries(entries))
                 {
+                    if (slotName == WeaponSlot && inv.Items.Any(x => x.Section == WeaponSlot && x.TagOf(ModId) == IncinerateBackTag))
+                        continue;
                     if (UniformPieceOn(inv, slotName, record) is not null) continue;
                     if (!CanWear(cold, id, slotName, record)) continue;
                     if (TryIssueJobPiece(world, town, state, cold, inv, slotName, record, townBoxes, allArmories, allowBuy: true, keepOldInPack: true, id))

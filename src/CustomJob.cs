@@ -220,34 +220,34 @@ public sealed record CustomJobView(
     IReadOnlyList<CustomDutyView> Duties);
 
 /// <summary>Creates a new custom job in <paramref name="Town"/>, optionally copying duties from <paramref name="BaselineKey"/>.</summary>
-public sealed record CreateCustomJob(int Town, string Name, string BaselineKey = "") : SimCommand;
+public sealed record CreateCustomJob(int Town, string Name, string BaselineKey = "") : SimCommand, IPausedCommand;
 
 /// <summary>Renames an existing custom job.</summary>
-public sealed record RenameCustomJob(string JobId, string Name) : SimCommand;
+public sealed record RenameCustomJob(string JobId, string Name) : SimCommand, IPausedCommand;
 
 /// <summary>Cycles or sets a custom job's headcount capacity (0 = unlimited).</summary>
-public sealed record SetCustomJobCapacity(string JobId, int Capacity) : SimCommand;
+public sealed record SetCustomJobCapacity(string JobId, int Capacity) : SimCommand, IPausedCommand;
 
 /// <summary>Toggles a custom job's explicit Guard-class flag, moving active workers cleanly between home and guard squads.</summary>
-public sealed record SetCustomJobGuardClass(string JobId, bool GuardClass) : SimCommand;
+public sealed record SetCustomJobGuardClass(string JobId, bool GuardClass) : SimCommand, IPausedCommand;
 
 /// <summary>Toggles whether the Steward may auto-staff idle residents into this custom job.</summary>
-public sealed record SetCustomJobStewardFills(string JobId, bool StewardFills) : SimCommand;
+public sealed record SetCustomJobStewardFills(string JobId, bool StewardFills) : SimCommand, IPausedCommand;
 
 /// <summary>Adds a duty to a custom job's priority list.</summary>
-public sealed record AddCustomJobDuty(string JobId, CustomDutyKind Kind, string Site = "", int Offer = 0) : SimCommand;
+public sealed record AddCustomJobDuty(string JobId, CustomDutyKind Kind, string Site = "", int Offer = 0) : SimCommand, IPausedCommand;
 
 /// <summary>Removes the duty at <paramref name="Index"/> from a custom job.</summary>
-public sealed record RemoveCustomJobDuty(string JobId, int Index) : SimCommand;
+public sealed record RemoveCustomJobDuty(string JobId, int Index) : SimCommand, IPausedCommand;
 
 /// <summary>Moves the duty at <paramref name="Index"/> up (<paramref name="Delta"/> = -1) or down (+1) in priority.</summary>
-public sealed record MoveCustomJobDuty(string JobId, int Index, int Delta) : SimCommand;
+public sealed record MoveCustomJobDuty(string JobId, int Index, int Delta) : SimCommand, IPausedCommand;
 
 /// <summary>Deletes a custom job, returning all its workers to idle and handing in their uniforms.</summary>
-public sealed record DeleteCustomJob(string JobId) : SimCommand;
+public sealed record DeleteCustomJob(string JobId) : SimCommand, IPausedCommand;
 
 /// <summary>Assigns an idle or chosen town resident to a custom job.</summary>
-public sealed record AddCustomJobWorker(int Town, string JobId, CharacterId Character) : SimCommand;
+public sealed record AddCustomJobWorker(int Town, string JobId, CharacterId Character) : SimCommand, IPausedCommand;
 
 /// <summary>Removes a resident from their custom job (or the last assigned worker when <paramref name="Character"/> is none).</summary>
-public sealed record RemoveCustomJobWorker(int Town, string JobId, CharacterId Character) : SimCommand;
+public sealed record RemoveCustomJobWorker(int Town, string JobId, CharacterId Character) : SimCommand, IPausedCommand;

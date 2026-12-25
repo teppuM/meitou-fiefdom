@@ -25,42 +25,42 @@ public abstract record SettlerCommand : SimCommand;
 /// <summary>
 /// Opens a town to settlers or closes it.
 /// </summary>
-public sealed record SetOpen(int Town, bool Open) : SettlerCommand;
+public sealed record SetOpen(int Town, bool Open) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Sets a town's population cap.
 /// </summary>
-public sealed record SetCap(int Town, int Cap) : SettlerCommand;
+public sealed record SetCap(int Town, int Cap) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Sets how fast settlers come to a town.
 /// </summary>
-public sealed record SetPace(int Town, ArrivalPace Pace) : SettlerCommand;
+public sealed record SetPace(int Town, ArrivalPace Pace) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Lets settlers the town's weather would hurt come, or keeps them away.
 /// </summary>
-public sealed record SetAllowHarmed(int Town, bool Allow) : SettlerCommand;
+public sealed record SetAllowHarmed(int Town, bool Allow) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Keeps a race out of a town, or lets it in again.
 /// </summary>
-public sealed record SetRaceBlocked(int Town, string Race, bool Blocked) : SettlerCommand;
+public sealed record SetRaceBlocked(int Town, string Race, bool Blocked) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Makes one of the player's characters a town's steward; <see cref="CharacterId.None"/> leaves the town without one.
 /// </summary>
-public sealed record AppointSteward(int Town, CharacterId Character) : SettlerCommand;
+public sealed record AppointSteward(int Town, CharacterId Character) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// The player's answer to a group waiting at a town.
 /// </summary>
-public sealed record AnswerGroup(int Serial, bool Accept) : SettlerCommand;
+public sealed record AnswerGroup(int Serial, bool Accept) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Sends a resident away from their town.
 /// </summary>
-public sealed record EvictResident(CharacterId Character) : SettlerCommand
+public sealed record EvictResident(CharacterId Character) : SettlerCommand, IPausedCommand
 {
     /// <summary>Optional lasting id fallback when evicting an unloaded/missing resident from the Residents tab.</summary>
     public ulong LastingId { get; init; }
@@ -69,12 +69,12 @@ public sealed record EvictResident(CharacterId Character) : SettlerCommand
 /// <summary>
 /// Settles one of the player's squad members into a Fiefdom town as a townsperson (marked so the player may take them back later).
 /// </summary>
-public sealed record SettleMember(int Town, CharacterId Character) : SettlerCommand;
+public sealed record SettleMember(int Town, CharacterId Character) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Takes back into the player's squad a resident who originally came from the player's squad.
 /// </summary>
-public sealed record ReclaimResident(CharacterId Character) : SettlerCommand;
+public sealed record ReclaimResident(CharacterId Character) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Testing: the town's next group is due now (an Open town with a free bed still decides who comes).
@@ -293,7 +293,7 @@ public sealed partial class FiefdomSystem
                 Apply(world, surplus);
                 break;
             default:
-                if (ApplyGuard(world, command) || ApplyRunners(world, command) || ApplyJailors(world, command) || ApplySteward(world, command) || ApplyPolicies(world, command) || ApplyTraders(world, command) || ApplyCaravans(world, command) || ApplyPatrols(world, command) || HandleAnimalCommand(world, command) || ApplyPost(world, command) || ApplyLine(world, command)) break;
+                if (ApplyGuard(world, command) || ApplyRunners(world, command) || ApplyJailors(world, command) || ApplySteward(world, command) || ApplyPolicies(world, command) || ApplyTraders(world, command) || ApplyCaravans(world, command) || ApplyPatrols(world, command) || HandleAnimalCommand(world, command) || ApplyPost(world, command) || ApplyLine(world, command) || ApplyOtherCommand(world, command)) break;
                 if (TownCommandTarget(world, command) is not { } target) return;
                 ApplyToTown(world, target.Town, target.State, command, now);
                 break;
@@ -841,9 +841,9 @@ public sealed partial class FiefdomSystem
         PayOutsideIncome(world);
         StepPosts(world);
         StepMerchants(world);
+        StepIncinerators(world);
         StepRunners(world);
         StepButchers(world);
-        StepIncinerators(world);
         StepMedics(world);
         StepTownBedHealing(world);
         StepGuardPatrols(world);
@@ -2438,8 +2438,9 @@ public sealed partial class FiefdomSystem
             bool isRobotHome = ParseRobotSquadTown(tag, out bool robotIsGuard) is not null && !robotIsGuard;
             bool isRobotGuard = ParseRobotSquadTown(tag, out bool robotGuardFlag) is not null && robotGuardFlag;
             bool isRelocate = ParseRelocateSquadTown(tag) is not null;
+            bool isConvoyRoad = ParseConvoyRoadTag(tag) is not null;
             string? want = tag.StartsWith(HomeTag, StringComparison.Ordinal) || tag.StartsWith(ShopTag, StringComparison.Ordinal)
-                || isRobotHome || isRelocate ? ResidentPackage
+                || isRobotHome || isRelocate || isConvoyRoad ? ResidentPackage
                 : tag.StartsWith(GuardTag, StringComparison.Ordinal) || isRobotGuard ? PatrolPackage
                 : null;
             var commands = new List<SimCommand>();
@@ -2454,7 +2455,7 @@ public sealed partial class FiefdomSystem
                     commands.Add(new SetSquadHome(squad.Id, tag[GuardTag.Length..]) { Tick = world.Tick });
                 Log($"{squad.Name}: no longer led by the player");
             }
-            if (tag.StartsWith(GuardTag, StringComparison.Ordinal) || isRobotGuard)
+            if (tag.StartsWith(GuardTag, StringComparison.Ordinal) || isRobotGuard || isConvoyRoad)
             {
                 KeepGuardsJobsOn(world, squad);
                 GiveTownSquadOptions(world, squad, "guard");

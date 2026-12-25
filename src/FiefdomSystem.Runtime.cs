@@ -74,6 +74,8 @@ public sealed partial class FiefdomSystem
         _inTransitCaptives.Clear();
         _activeConvoyEscorts.Clear();
         _activeConvoyAnimals.Clear();
+        _cappedConvoyMembers.Clear();
+        _needConvoySpeedCapSync = false;
 
         // Animals & handlers
         _handlerRounds.Clear();

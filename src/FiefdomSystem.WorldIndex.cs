@@ -71,6 +71,7 @@ public sealed partial class FiefdomSystem
 
     (World? World, long Tick, long BuildingRev, int MachineCount, long MachineRev) _worldIndexKey = (null, -1, -1, -1, -1);
     TownWorldIndex? _worldIndex;
+    readonly Dictionary<int, (int Owner, Vector3 Pos, float Radius, long BuildRev)> _syncedTownRocks = [];
 
     /// <summary>
     /// Cached language-invariant English <c>BaseName</c> (falling back to <c>Name</c> for custom records with empty <c>BaseName</c>) by record id.
@@ -81,6 +82,207 @@ public sealed partial class FiefdomSystem
     {
         _worldIndex = null;
         _worldIndexKey = (null, -1, -1, -1, -1);
+        _syncedTownRocks.Clear();
+        _posts.Clear();
+        _postsAt = (-1, -1);
+    }
+
+    internal bool IsFoliageResourceRecord(string recordId) =>
+        !string.IsNullOrEmpty(recordId)
+        && _production?.Data(recordId) is { } d
+        && IsAssignableWorkMachine(d)
+        && (d.Function == Meitou.Data.Gameplay.Construction.MachineData.NaturalMineFunction || (_data.Db.Find(recordId)?.GetBool("is foliage") ?? false));
+
+    internal static float NaturalResourceReach(PlayerTown town) =>
+        MathF.Min(4500f, MathF.Max(town.Radius + 1500f, 2200f));
+
+    internal bool NaturalRockBelongsToTown(World world, PlayerTown town, float x, float z)
+    {
+        if (town.Number <= 0 || IsCityProperty(town)) return false;
+        var centre = Centre(town);
+        float dx = x - centre.X, dz = z - centre.Y;
+        float d2 = dx * dx + dz * dz;
+        float reach = NaturalResourceReach(town);
+        if (d2 > reach * reach) return false;
+
+        // Outside the outpost's own radius, skip veins inside any non-player settlement's radius so outposts near an NPC town never claim city rocks.
+        if (d2 > town.Radius * town.Radius)
+        {
+            for (int i = 0; i < _data.Sites.Count; i++)
+            {
+                var npc = _data.Sites[i];
+                float nr = npc.Town.Radius;
+                if (nr <= 0f) continue;
+                float ndx = x - npc.Position.X, ndz = z - npc.Position.Z;
+                if (ndx * ndx + ndz * ndz <= nr * nr) return false;
+            }
+        }
+
+        // Assign each rock to the single nearest player outpost within reach (ties broken by lower Town.Number) so neighboring player towns never overlap.
+        // Non-Fiefdom player outposts (such as a temporary campfire) keep only their own building radius rather than casting a wide resource halo.
+        foreach (var other in world.Buildings.Towns)
+        {
+            if (other.Number == town.Number || other.Number <= 0 || !IsHumanFaction(world, other.Owner)) continue;
+            float oreach = other.Owner == town.Owner && !IsFiefdom(world, other) ? other.Radius : NaturalResourceReach(other);
+            if (oreach <= 0f) continue;
+            var oc = Centre(other);
+            float odx = x - oc.X, odz = z - oc.Y;
+            float od2 = odx * odx + odz * odz;
+            if (od2 > oreach * oreach) continue;
+            if (od2 < d2 - 0.01f || (MathF.Abs(od2 - d2) <= 0.01f && other.Number < town.Number))
+                return false;
+        }
+        return true;
+    }
+
+    internal bool RockBlockedByExistingTown(World world, PlayerTown claimingTown, int existingOwner, int existingTownNum, float x, float z)
+    {
+        if (existingOwner >= 0 && existingOwner != claimingTown.Owner) return true;
+        if (existingTownNum <= 0 || existingTownNum == claimingTown.Number) return false;
+        if (world.Buildings.FindTown(existingTownNum) is not { } prevTown) return false;
+        if (prevTown.Owner != claimingTown.Owner) return true;
+        if (!IsFiefdom(world, prevTown))
+        {
+            var pc = Centre(prevTown);
+            float pdx = x - pc.X, pdz = z - pc.Y;
+            return prevTown.Radius > 0f && pdx * pdx + pdz * pdz <= prevTown.Radius * prevTown.Radius;
+        }
+        return NaturalRockBelongsToTown(world, prevTown, x, z);
+    }
+
+    /// <summary>
+    /// Discovers and registers natural resource veins (both foliage rocks in <c>IResourceNodes</c> and zone-saved foliage rock buildings in
+    /// <c>world.Buildings.All</c>) standing inside or around each Fiefdom outpost (<see cref="NaturalResourceReach"/>) so natural veins appear
+    /// immediately on the Work tab and are worked by both post holders and <see cref="CustomDutyKind.TownMining"/> custom jobs without needing a
+    /// player character to manually click each rock first. Cached by town geometry and building revision so steady-state ticks perform zero work.
+    /// </summary>
+    internal void EnsureTownNaturalResourceMachines(World world)
+    {
+        if (_production is null) return;
+
+        if (_syncedTownRocks.Count > 0)
+        {
+            List<int>? drop = null;
+            foreach (int tnum in _syncedTownRocks.Keys)
+            {
+                if (world.Buildings.FindTown(tnum) is not { } existing || !IsFiefdom(world, existing))
+                    (drop ??= []).Add(tnum);
+            }
+            if (drop is not null)
+                for (int i = 0; i < drop.Count; i++) _syncedTownRocks.Remove(drop[i]);
+        }
+
+        bool anyChanged = false;
+        long buildRev = world.Buildings.Revision;
+        var nodes = EngineHooks.GetResourceNodes(_production);
+
+        foreach (var town in world.Buildings.Towns)
+        {
+            if (town.Number <= 0 || !IsFiefdom(world, town) || IsCityProperty(town)) continue;
+
+            var stateKey = (town.Owner, town.Position, town.Radius, buildRev);
+            if (_syncedTownRocks.TryGetValue(town.Number, out var prev) && prev == stateKey)
+                continue;
+            _syncedTownRocks[town.Number] = stateKey;
+
+            var centre = Centre(town);
+            float reach = NaturalResourceReach(town);
+
+            // 1. Claim and ensure any zone-saved foliage rock BuildSite already present in world.Buildings.All in or around this outpost.
+            foreach (var site in world.Buildings.All)
+            {
+                if (!site.Complete || site.Destroyed || site.WallParent is not null || !string.IsNullOrEmpty(site.Parent)) continue;
+                if (!NaturalRockBelongsToTown(world, town, site.Position.X, site.Position.Z)) continue;
+                if (!IsFoliageResourceRecord(site.Record)) continue;
+                if (RockBlockedByExistingTown(world, town, site.Owner, site.Town, site.Position.X, site.Position.Z)) continue;
+
+                if (site.Owner != town.Owner || site.Town != town.Number)
+                {
+                    site.Owner = town.Owner;
+                    site.Town = town.Number;
+                    anyChanged = true;
+                }
+                if (world.Machines.Find(site.Id) is null && _production.Ensure(world, site) is not null)
+                    anyChanged = true;
+            }
+
+            // 2. Discover foliage resource veins from IResourceNodes in or around this outpost in deterministic natural-id order.
+            if (nodes is null) continue;
+            var near = nodes.Near(0, centre.X, centre.Y, reach);
+            if (near.Count == 0) continue;
+
+            var rawIds = new List<string>(near.Count);
+            for (int i = 0; i < near.Count; i++)
+            {
+                var rock = near[i];
+                if (!rock.Operable || string.IsNullOrEmpty(rock.Record)) continue;
+                if (!NaturalRockBelongsToTown(world, town, rock.Position.X, rock.Position.Z)) continue;
+                if (_production.Data(rock.Record) is not { } rdata || !IsAssignableWorkMachine(rdata)) continue;
+                rawIds.Add(ProductionSystem.NaturalId(rock.Record, rock.Position));
+            }
+            if (rawIds.Count == 0) continue;
+            rawIds.Sort(StringComparer.Ordinal);
+
+            string prevId = "";
+            for (int i = 0; i < rawIds.Count; i++)
+            {
+                string rawId = rawIds[i];
+                if (string.Equals(rawId, prevId, StringComparison.Ordinal)) continue;
+                prevId = rawId;
+
+                string canonId = EngineHooks.CanonicalSiteId(_production, world, rawId);
+                if (!string.Equals(canonId, rawId, StringComparison.Ordinal))
+                {
+                    MigrateCanonicalRockRefs(rawId, canonId);
+                    continue;
+                }
+
+                var rockSite = EngineHooks.ResolveNaturalSite(_production, rawId);
+                if (rockSite is null) continue;
+                if (RockBlockedByExistingTown(world, town, rockSite.Owner, rockSite.Town, rockSite.Position.X, rockSite.Position.Z)) continue;
+
+                if (rockSite.Owner != town.Owner || rockSite.Town != town.Number)
+                {
+                    rockSite.Owner = town.Owner;
+                    rockSite.Town = town.Number;
+                    anyChanged = true;
+                }
+                if (world.Machines.Find(rawId) is null && _production.Ensure(world, rockSite) is not null)
+                    anyChanged = true;
+            }
+        }
+
+        if (anyChanged)
+        {
+            _worldIndex = null;
+            _worldIndexKey = (null, -1, -1, -1, -1);
+            _posts.Clear();
+            _postsAt = (-1, -1);
+            _dirty = true;
+        }
+    }
+
+    void MigrateCanonicalRockRefs(string rawId, string canonId)
+    {
+        if (_holders.Count > 0)
+        {
+            List<ulong>? move = null;
+            foreach (var (hid, h) in _holders)
+                if (string.Equals(h.Site, rawId, StringComparison.Ordinal))
+                    (move ??= []).Add(hid);
+            if (move is not null)
+                for (int i = 0; i < move.Count; i++)
+                    _holders[move[i]] = _holders[move[i]] with { Site = canonId };
+        }
+        foreach (var def in _customJobs.Values)
+        {
+            for (int i = 0; i < def.Duties.Count; i++)
+            {
+                var d = def.Duties[i];
+                if (d.Kind == CustomDutyKind.OperateMachine && string.Equals(d.Site, rawId, StringComparison.Ordinal))
+                    def.Duties[i] = d with { Site = canonId };
+            }
+        }
     }
 
     /// <summary>

@@ -15,7 +15,7 @@ namespace Fiefdom;
 /// <summary>
 /// Turns a town's built-in circular economy and off-shift evening public seating on or off.
 /// </summary>
-public sealed record SetLocalResidentLife(int Town, bool On) : SimCommand;
+public sealed record SetLocalResidentLife(int Town, bool On) : SimCommand, IPausedCommand;
 
 public sealed partial class FiefdomSystem
 {

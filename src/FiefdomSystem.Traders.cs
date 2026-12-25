@@ -1,6 +1,7 @@
 using System.Numerics;
 using Meitou.Data.Gameplay.Ai;
 using Meitou.Data.Gameplay.Construction;
+using Meitou.Data.World;
 using Meitou.Simulation;
 using Meitou.Simulation.Aggro;
 using Meitou.Simulation.Ai;
@@ -8,6 +9,7 @@ using Meitou.Simulation.Carrying;
 using Meitou.Simulation.Construction;
 using Meitou.Simulation.Factions;
 using Meitou.Simulation.Items;
+using Meitou.Simulation.Locks;
 using Meitou.Simulation.Movement;
 using Meitou.Simulation.Player;
 using Meitou.Simulation.Population;
@@ -19,22 +21,22 @@ namespace Fiefdom;
 /// <summary>
 /// Sets the destination NPC town for a Fiefdom town's traders (empty string: nearest friendly town).
 /// </summary>
-public sealed record SetTraderDestination(int Town, string Destination) : SettlerCommand;
+public sealed record SetTraderDestination(int Town, string Destination) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Toggles a goods category that a Fiefdom town's traders may export from town stock above reserve.
 /// </summary>
-public sealed record SetTraderGoods(int Town, Goods Kind, bool On) : SettlerCommand;
+public sealed record SetTraderGoods(int Town, Goods Kind, bool On) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Clears a Fiefdom town's recorded itemized caravan sales history.
 /// </summary>
-public sealed record ClearTraderSalesHistory(int Town) : SettlerCommand;
+public sealed record ClearTraderSalesHistory(int Town) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Sets the maximum weapon/crossbow or armor quality bucket (0..5) that NPC caravan traders may export from Town Stock.
 /// </summary>
-public sealed record SetTraderQualityCap(int Town, bool Armour, byte MaxGrade) : SettlerCommand;
+public sealed record SetTraderQualityCap(int Town, bool Armour, byte MaxGrade) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Where a town trader's caravan trip currently is.
@@ -1969,11 +1971,13 @@ public sealed partial class FiefdomSystem
                     BeginTraderReturn(world, town, slot, cold, trip);
                     return;
                 }
+                if (HoldCaravanForEscorts(world, id, slot, cold, pos, trip))
+                    return;
                 if (table.Next[slot].Task != (byte)CharacterTask.GoTo)
                 {
                     if (table.Next[slot].Task == (byte)CharacterTask.Treat || PlayerOrders.Holds(world, slot) || _treating.ContainsKey(id)) return;
                     if (world.Tick - trip.LastWalkTick < 150) return;
-                    if (cold.WalkEnd is WalkEnd.Failed or WalkEnd.Finished)
+                    if (cold.WalkEnd is WalkEnd.Failed or WalkEnd.Finished && trip.LastWalkTick != 0)
                     {
                         trip.PathRetries++;
                         if (trip.PathRetries >= 8)
@@ -2276,7 +2280,7 @@ public sealed partial class FiefdomSystem
                 if (distHome <= MathF.Max(town.Radius, 180f) || (cold.WalkEnd == WalkEnd.Finished && distHome <= MathF.Max(town.Radius + 150f, 350f)))
                 {
                     if (trip.IsSupplyRoute && (trip.CarryingReturnCargo || trip.Manifest.Count > 0
-                        || FindNearbyPackAnimalWithManifest(world, trip.Town, id, pos, trip.RelayedAnimals) is not null))
+                        || FindNearbyPackAnimalWithManifest(world, trip.Town, id, pos, trip.RelayedAnimals, 2500f) is not null))
                     {
                         if (!UnloadManifestIntoTownStockStep(world, town, state, id, slot, cold, trip, isReturnLeg: true))
                             return;
@@ -2298,11 +2302,13 @@ public sealed partial class FiefdomSystem
                     if (cold.Running is { Row: (TaskType)TraderRow }) TaskStart.End(world, slot, TaskEnd.Stopped);
                     return;
                 }
+                if (HoldCaravanForEscorts(world, id, slot, cold, pos, trip))
+                    return;
                 if (table.Next[slot].Task != (byte)CharacterTask.GoTo)
                 {
                     if (table.Next[slot].Task == (byte)CharacterTask.Treat || PlayerOrders.Holds(world, slot) || _treating.ContainsKey(id)) return;
                     if (world.Tick - trip.LastWalkTick < 150) return;
-                    if (cold.WalkEnd is WalkEnd.Failed or WalkEnd.Finished) trip.PathRetries++;
+                    if (cold.WalkEnd is WalkEnd.Failed or WalkEnd.Finished && trip.LastWalkTick != 0) trip.PathRetries++;
                     var homePoint = new Vector3(home.X, town.Position.Y, home.Y);
                     var nextHome = (trip.PathRetries > 0 && trip.PathRetries % 2 == 1)
                         ? UnstuckStep(pos, homePoint, id, trip.PathRetries)
@@ -2343,6 +2349,7 @@ public sealed partial class FiefdomSystem
             trip.Stage = TraderStage.LoadingReturnAtPlayerTown;
             trip.StartedAt = world.GameHours;
             trip.ExpectedArrive = world.GameHours + 4.0;
+            trip.PackCatchUpUntil = 0;
             trip.LoadBox = null;
             trip.SkippedBoxes.Clear();
             trip.SkippedRecords.Clear();
@@ -2427,11 +2434,17 @@ public sealed partial class FiefdomSystem
             // No more items in the trader pack can be stored: check if a nearby pack animal still has manifest items to unload.
             if (trip.RelayTrips < 12 && FindNearbyPackAnimalWithManifest(world, trip.Town, id, pos, trip.RelayedAnimals) is { } relayAnimal)
             {
+                trip.PackCatchUpUntil = 0;
                 trip.RelayAnimalId = relayAnimal.Id;
                 trip.RelayDeadlineTick = world.Tick + 2700;
                 WalkTraderTo(world, slot, cold, relayAnimal.Pos);
                 trip.LastWalkTick = world.Tick;
                 return false;
+            }
+            if (trip.RelayTrips < 12 && FindNearbyPackAnimalWithManifest(world, trip.Town, id, pos, trip.RelayedAnimals, 2500f) is not null)
+            {
+                if (trip.PackCatchUpUntil <= 0) trip.PackCatchUpUntil = world.GameHours + 1.5;
+                if (world.GameHours < trip.PackCatchUpUntil) return false;
             }
             return true;
         }
@@ -2547,10 +2560,69 @@ public sealed partial class FiefdomSystem
         return bestSpec ?? bestGen;
     }
 
-    (ulong Id, Vector3 Pos)? FindNearbyPackAnimalWithManifest(World world, string originTownKey, ulong traderId, Vector3 nearPos, HashSet<ulong> done)
+    /// <summary>
+    /// Cohesion pacing for road caravans: pauses the trader on <see cref="TraderRow"/> (with <c>LastWalkTick = 0</c> so pauses never count as
+    /// path failures) whenever an assigned caravan guard or caravan animal is fighting within 900u or lagging 260u..2200u behind.
+    /// </summary>
+    bool HoldCaravanForEscorts(World world, ulong traderId, int slot, CharacterCold cold, Vector3 pos, TraderTrip trip)
+    {
+        if (cold.InCombat || CaravanLedBy(traderId) is not { } cv) return false;
+        if (cv.Members.Count == 0 && cv.Animals.Count == 0) return false;
+        var table = world.Characters;
+        byte task = table.Next[slot].Task;
+        if (task == (byte)CharacterTask.Treat || PlayerOrders.Holds(world, slot) || _treating.ContainsKey(traderId)) return false;
+
+        var t2 = new Vector2(pos.X, pos.Z);
+        bool hold = false;
+
+        bool NeedsHold(ulong mid, bool isGuard)
+        {
+            if (isGuard)
+            {
+                if (!_caravanGuards.ContainsKey(mid) || PayOf(mid).Unpaid > 0 || IsInPrisonerConvoy(mid)) return false;
+            }
+            else if (!_animals.TryGetValue(mid, out var ar) || ar.Role is not (AnimalRole.Pack or AnimalRole.CaravanGuard)
+                || _activeConvoyAnimals.Contains(mid))
+            {
+                return false;
+            }
+            if (_bedHealing.ContainsKey(mid)) return false;
+            var mc = world.LastingIds.Find(new LastingId(mid));
+            if (mc.IsNone || _musterActive.ContainsKey(mc) || !table.TryResolveNext(mc, out int ms) || !table.Next[ms].Alive) return false;
+            if (table.Cold(ms) is not { Medical: { Dead: false, Incapacitated: false, Crawling: false }, InSomething: HeldState.None, SlaveState: 0, CarriedBy.IsNone: true, Carrying.IsNone: true } mcold)
+                return false;
+            var mp = table.Next[ms].Position;
+            float md = Vector2.Distance(t2, new Vector2(mp.X, mp.Z));
+            return (mcold.InCombat && md <= 900f) || (md >= 260f && md <= 2200f);
+        }
+
+        for (int i = 0; i < cv.Members.Count && !hold; i++)
+            if (NeedsHold(cv.Members[i], isGuard: true)) hold = true;
+        for (int i = 0; i < cv.Animals.Count && !hold; i++)
+            if (NeedsHold(cv.Animals[i], isGuard: false)) hold = true;
+
+        if (!hold) return false;
+
+        trip.LastWalkTick = 0;
+        if (task == (byte)CharacterTask.GoTo)
+        {
+            int waitIdx = cold.Jobs.FindIndex(j => j.Type == (TaskType)TraderRow);
+            if (waitIdx >= 0)
+            {
+                TaskStart.Start(world, slot, new TaskRequest(CharacterTask.Idle, (TaskType)TraderRow, TaskSource.Job)
+                {
+                    Job = waitIdx,
+                    Mode = SpeedMode.Walk,
+                });
+            }
+        }
+        return true;
+    }
+
+    (ulong Id, Vector3 Pos)? FindNearbyPackAnimalWithManifest(World world, string originTownKey, ulong traderId, Vector3 nearPos, HashSet<ulong> done, float maxRange = 700f)
     {
         var table = world.Characters;
-        const float rangeSq = 700f * 700f;
+        float rangeSq = maxRange * maxRange;
         (ulong Id, Vector3 Pos)? best = null;
         float bestD2 = float.MaxValue;
         foreach (var (aid, rec) in _animals)
@@ -2869,6 +2941,7 @@ public sealed partial class FiefdomSystem
         trip.PathRetries = 0;
         trip.TargetShopBuilding = null;
         trip.WaitBarBuilding = null;
+        trip.PackCatchUpUntil = 0;
         trip.RelayAnimalId = 0;
         trip.RelayedAnimals.Clear();
         trip.RelayTrips = 0;

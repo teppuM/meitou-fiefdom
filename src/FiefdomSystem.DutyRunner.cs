@@ -206,7 +206,8 @@ public sealed partial class FiefdomSystem
         _wanted.Clear();
         _rowRanks.Clear();
         _rowRanks.Add((RunnerRow, 0));
-        if (!rhungry && !StoppedUnpaid(id, rpay.Unpaid) && !_mustered.ContainsKey(key))
+        bool musteredSelf = _musterActive.ContainsKey(c) || HasRow(cold, MusterRow);
+        if (!rhungry && !StoppedUnpaid(id, rpay.Unpaid) && !musteredSelf)
         {
             int off = RunnerWorkerOffset(key, id);
             var profile = BuiltInRoleDuties(TownRole.Porter);

@@ -17,7 +17,7 @@ namespace Fiefdom;
 /// Makes one of the player's outposts a Fiefdom town, or stops it being one. <paramref name="Town"/> is the outpost's
 /// <see cref="PlayerTown.Number"/>.
 /// </summary>
-public sealed record SetTown(int Town, bool On) : SimCommand;
+public sealed record SetTown(int Town, bool On) : SimCommand, IPausedCommand;
 
 /// <summary>
 /// For testing: sets the player's faction's relation with the factions of this name, both ways (-100 to 100).
@@ -27,12 +27,12 @@ public sealed record SetFactionRelation(string Faction, float Value) : SimComman
 /// <summary>
 /// Sets or clears one rule of the player's building <paramref name="Site"/> (its <see cref="BuildSite.Id"/>).
 /// </summary>
-public sealed record SetRule(string Site, BuildingRule Rule, bool On) : SimCommand;
+public sealed record SetRule(string Site, BuildingRule Rule, bool On) : SimCommand, IPausedCommand;
 
 /// <summary>
 /// Marks the player's storage box <paramref name="Site"/> (its <see cref="BuildSite.Id"/>) as town stock or the player's own.
 /// </summary>
-public sealed record SetMark(string Site, StorageMark Mark) : SimCommand;
+public sealed record SetMark(string Site, StorageMark Mark) : SimCommand, IPausedCommand;
 
 /// <summary>
 /// Fiefdom's state in the world: which outposts are towns (a tag on the outpost, saved by the game with it, whose value is the town's key), each
@@ -225,11 +225,20 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     /// <summary>
     /// Takes the tick's Fiefdom commands.
     /// </summary>
+    bool _needConvoySpeedCapSync;
+
     public void Inputs(World world, IReadOnlyList<SimCommand> commands)
     {
         _hookWorld = world;
         Interlocked.CompareExchange(ref s_uiSystem, this, null);
         s_byWorld.AddOrUpdate(world, this);
+        if (_needConvoySpeedCapSync)
+        {
+            _needConvoySpeedCapSync = false;
+            if (_prisonerConvoys.Count > 0 || _cappedConvoyMembers.Count > 0)
+                SyncConvoySpeedCaps(world);
+        }
+        bool refreshView = false;
         foreach (var command in commands)
         {
             if (MpBridge.CommandSeat(command) > 0 && !AllowCommand(world, command)) continue;
@@ -237,51 +246,65 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             {
                 case SetTown t:
                     Apply(world, t);
+                    refreshView = true;
                     break;
                 case SetCityProperty cp:
                     ApplySetCityProperty(world, cp);
+                    refreshView = true;
                     break;
                 case SetAllowMembersManage am:
                     ApplySetAllowMembersManage(world, am);
+                    refreshView = true;
                     break;
                 case SetAutoCageHostiles ac:
                     ApplySetAutoCageHostiles(world, ac);
+                    refreshView = true;
                     break;
                 case SetCiviliansJoinFights cj:
                     ApplySetCiviliansJoinFights(world, cj);
+                    refreshView = true;
                     break;
                 case SetLocalResidentLife lrl:
                     ApplySetLocalResidentLife(world, lrl);
+                    refreshView = true;
                     break;
                 case SetTownEconomy ec:
                     ApplySetTownEconomy(world, ec, command);
+                    refreshView = true;
                     break;
                 case SetRule p:
                     Apply(world, p);
+                    refreshView = true;
                     break;
                 case SetMark m:
                     Apply(world, m);
+                    refreshView = true;
                     break;
                 case SetLiving l:
                     Apply(world, l);
+                    refreshView = true;
                     break;
                 case SettlerCommand s:
                     Apply(world, s);
+                    refreshView = true;
                     break;
                 case SetFactionRelation r:
                     Apply(world, r);
                     break;
                 case LendSquadCommand lend:
                     LendSquad(world, lend.SquadId, lend.Town, lend.Role, lend.Terms);
+                    refreshView = true;
                     break;
                 case TakeBackSquadCommand back:
                     TakeBackSquad(world, back.SquadId, back.Reason);
+                    refreshView = true;
                     break;
                 case SetJobTitle jt:
                     Apply(world, jt);
                     break;
                 case SetCosmeticPost cp:
                     ApplyCosmeticPost(world, cp);
+                    refreshView = true;
                     break;
                 case StartHireTalk ht:
                     ApplyStartHireTalk(world, ht);
@@ -294,16 +317,35 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
                     break;
                 case RelocateResident reloc:
                     ApplyRelocateResident(world, reloc);
+                    refreshView = true;
                     break;
                 default:
-                    if (!ApplyCrimeCommand(world, command) && !ApplyBedCommand(world, command) && !ApplyActionCommand(world, command)
-                        && !ApplyStorageBatchCommand(world, command) && !ApplyCaravanRouteCommand(world, command)
-                        && !ApplyPrisonerConvoyCommand(world, command) && !ApplyIncineratorCommand(world, command))
-                        ApplyCustomJobCommand(world, command);
+                    if (ApplyOtherCommand(world, command))
+                        refreshView = true;
                     break;
             }
         }
+        if (refreshView && (_dirty || world.Buildings.Revision != _seenRevision))
+        {
+            EnsureTownNaturalResourceMachines(world);
+            Forget(world);
+            BuildStores(world, rebuildBoxes: true);
+            RebuildBedFilter();
+            RebuildTitles(world);
+            _lastViewBuildTick = world.Tick;
+            PublishBuiltView(world);
+        }
     }
+
+    bool ApplyOtherCommand(World world, SimCommand command) =>
+        ApplyCrimeCommand(world, command)
+        || ApplyBedCommand(world, command)
+        || ApplyActionCommand(world, command)
+        || ApplyStorageBatchCommand(world, command)
+        || ApplyCaravanRouteCommand(world, command)
+        || ApplyPrisonerConvoyCommand(world, command)
+        || ApplyIncineratorCommand(world, command)
+        || ApplyCustomJobCommand(world, command);
 
     /// <summary>
     /// For testing: sets the relation between the player's faction and every faction whose name is the command's (ignoring case), both ways,
@@ -356,6 +398,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         }
         if (command.On != was) TownOf(key).Tell(world.GameHours, $"{ActorPrefix(world, command)}{(command.On ? "became a Fiefdom town" : "stopped being a Fiefdom town")}");
         InvalidateWorldIndex();
+        if (command.On) EnsureTownNaturalResourceMachines(world);
         _dirty = true;
     }
 
@@ -533,6 +576,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         if (settle)
         {
             KeyOldTowns(world);
+            EnsureTownNaturalResourceMachines(world);
             StepSettlers(world);
             StepCosmeticPosts(world);
             StepJailors(world);
@@ -554,6 +598,8 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             StepPatrols(world);
             StepStewards(world);
         }
+        if (_prisonerConvoys.Count > 0 || _cappedConvoyMembers.Count > 0)
+            SyncConvoySpeedCaps(world);
 
         bool built = world.Buildings.Revision != _seenRevision;
         bool dirtyOrBuilt = _dirty || built;
@@ -655,6 +701,8 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         Volatile.Write(ref s_uiSystem, this);
         ClearTransientRuntimeState();
         RebuildConvoyRuntimeCaches();
+        SyncConvoySpeedCaps(world);
+        _needConvoySpeedCapSync = _prisonerConvoys.Count > 0 || _cappedConvoyMembers.Count > 0;
         ConnectDynamicNamesFromWorld(world);
         FiefdomApi.UnregisterCrime(TestingCrimeId);
         foreach (var (rid, rrec) in _residents)
@@ -665,6 +713,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         Interlocked.Exchange(ref s_viewRequested, 0);
         ResetStoreCache();
         ReattachLent(world);
+        EnsureTownNaturalResourceMachines(world);
         if (fromSave)
         {
             MigrateLocalizedLineKeys(world);

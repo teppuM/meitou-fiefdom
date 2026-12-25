@@ -236,9 +236,10 @@ public sealed partial class FiefdomSystem
                 CancelButcherRound(world, id);
                 continue;
             }
+            bool charMustered = _musterActive.ContainsKey(c) || HasRow(cold, MusterRow);
             bool active = isBuiltIn
-                ? PayOf(id).Unpaid == 0 && !IsResidentAwayCaptured(world, id, key) && !_mustered.ContainsKey(key)
-                : !IsResidentAwayCaptured(world, id, key) && CustomDutyActive(world, id, CustomDutyKind.Butcher) && !_mustered.ContainsKey(key);
+                ? PayOf(id).Unpaid == 0 && !IsResidentAwayCaptured(world, id, key) && !charMustered
+                : !IsResidentAwayCaptured(world, id, key) && CustomDutyActive(world, id, CustomDutyKind.Butcher) && !charMustered;
             if (!live.TryGetValue(key, out var townPair) || !active)
             {
                 CancelButcherRound(world, id, slot, cold, dropRow: true);
@@ -276,7 +277,10 @@ public sealed partial class FiefdomSystem
                 continue;
             }
             if (cold.OrderQueue.Front is { Row: TaskType.UseBed }) WakeForDuty(world, c, slot, cold, id);
-            if (cold.Running is { Row: (TaskType)ButcherRow })
+            bool runningButcher = cold.Running is { Row: (TaskType)ButcherRow };
+            bool justArrived = !runningButcher && round.Walking && table.Next[slot].Task == (byte)CharacterTask.Idle
+                && cold.Running is null && !Orders.Holding(cold) && world.Tick - round.LastActiveTick <= SettlerEvery + 15;
+            if (runningButcher || justArrived)
             {
                 round.LastActiveTick = world.Tick;
             }
@@ -378,7 +382,7 @@ public sealed partial class FiefdomSystem
                     round.WalkStarted = 0;
                     if (round.StashBox is null) CancelButcherRound(world, id);
                 }
-                else if (Vector2.Distance(new(at.X, at.Z), new(site.Position.X, site.Position.Z)) > PorterBoxReach)
+                else if (!AtSiteStandSpot(world, slot, site))
                 {
                     if (cold.PathFailed || (round.WalkStarted > 0 && world.Tick - round.WalkStarted > round.WalkLimit))
                     {
@@ -449,6 +453,7 @@ public sealed partial class FiefdomSystem
         if (table.Cold(slot) is not { LastingId.IsNone: false } cold || !_butcherRounds.TryGetValue(cold.LastingId.Value, out var round))
             return;
 
+        var from = table.Next[slot].Position;
         Vector3 point;
         string what;
         if (!round.Target.IsNone && table.TryResolveNext(round.Target, out int ts) && table.Next[ts].Alive)
@@ -458,7 +463,7 @@ public sealed partial class FiefdomSystem
         }
         else if (round.StashBox is { } boxId && world.Buildings.Find(boxId) is { Complete: true, Destroyed: false } site)
         {
-            point = site.Position;
+            point = FindSiteStandSpot(world, site, from);
             what = site.Name;
         }
         else return;
@@ -473,7 +478,6 @@ public sealed partial class FiefdomSystem
         if (round.WalkStarted == 0)
         {
             round.WalkStarted = world.Tick;
-            var from = table.Next[slot].Position;
             round.WalkLimit = TidyWalkTimeoutTicks + (long)(TidyTicksPerUnit * Vector2.Distance(new(from.X, from.Z), new(point.X, point.Z)));
         }
         Log($"{cold.Name}: butcher walk to {what}: {result}");

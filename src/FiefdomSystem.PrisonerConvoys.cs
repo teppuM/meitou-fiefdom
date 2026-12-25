@@ -1,6 +1,7 @@
 using System.Numerics;
 using Meitou.Data.Gameplay.Ai;
 using Meitou.Simulation;
+using Meitou.Simulation.Ai;
 using Meitou.Simulation.Carrying;
 using Meitou.Simulation.Construction;
 using Meitou.Simulation.Factions;
@@ -15,18 +16,18 @@ namespace Fiefdom;
 /// Queues or cancels a transfer of a prisoner or enslaved town worker (<paramref name="Captive"/>) from <paramref name="Town"/> to another
 /// Fiefdom town (<paramref name="DestTownKey"/>; empty string cancels a queued transfer before departure).
 /// </summary>
-public sealed record SetCaptiveTransfer(int Town, CharacterId Captive, string DestTownKey, ulong LastingId = 0) : SimCommand;
+public sealed record SetCaptiveTransfer(int Town, CharacterId Captive, string DestTownKey, ulong LastingId = 0) : SimCommand, IPausedCommand;
 
 /// <summary>
 /// Sets or clears an automatic overflow prison/slave camp (<paramref name="DestTownKey"/>) for <paramref name="Town"/>. When set and the
 /// destination camp has free cages, caged prisoners and slaves in <paramref name="Town"/> are queued for transfer there.
 /// </summary>
-public sealed record SetOverflowPrisonerTown(int Town, string DestTownKey) : SimCommand;
+public sealed record SetOverflowPrisonerTown(int Town, string DestTownKey) : SimCommand, IPausedCommand;
 
 /// <summary>
 /// Configures minimum batch headcount (1..16) and dedicated-camp forwarding mode for prisoner/slave transfer convoys leaving <paramref name="Town"/>.
 /// </summary>
-public sealed record SetPrisonerConvoyRules(int Town, int MinBatch, bool ForwardAll) : SettlerCommand;
+public sealed record SetPrisonerConvoyRules(int Town, int MinBatch, bool ForwardAll) : SimCommand, IPausedCommand;
 
 /// <summary>
 /// Lifecycle stage of a prisoner or slave transfer convoy between two player Fiefdom towns.
@@ -181,6 +182,12 @@ public sealed partial class FiefdomSystem
         }
     }
 
+    const string ConvoySpeedCapKey = "fiefdom.convoy";
+    readonly Dictionary<ulong, float> _cappedConvoyMembers = [];
+    readonly Dictionary<ulong, float> _desiredConvoyCapsScratch = [];
+    readonly List<ulong> _removeConvoyCapsScratch = [];
+    readonly List<(ulong Lid, float SignedBehind, float Sep)> _convoyMarchersScratch = [];
+
     void ClearPrisonerConvoyState()
     {
         _prisonerTransfers.Clear();
@@ -188,6 +195,353 @@ public sealed partial class FiefdomSystem
         _inTransitCaptives.Clear();
         _activeConvoyEscorts.Clear();
         _activeConvoyAnimals.Clear();
+        _cappedConvoyMembers.Clear();
+        _desiredConvoyCapsScratch.Clear();
+        _removeConvoyCapsScratch.Clear();
+        _convoyMarchersScratch.Clear();
+    }
+
+    static bool IsOrderedWalkToward(World world, CharacterTable table, int slot, Vector3 target, float tol = 85f) =>
+        PlayerOrders.Holds(world, slot)
+        && table.Next[slot].Task == (byte)CharacterTask.GoTo
+        && Vector2.Distance(table.Next[slot].Goal, new Vector2(target.X, target.Z)) <= tol;
+
+    /// <summary>
+    /// Computes both total planar separation and non-forward separation (perpendicular lateral offset when ahead of lead,
+    /// full Euclidean separation when abreast or behind lead) so followers splitting onto an adjacent mountain ramp are
+    /// detected smoothly without penalizing followers standing straight ahead on the road.
+    /// </summary>
+    static float ConvoyLateralOrBehind(Vector2 memberPos, Vector2 leadPos, Vector2 goalCentre, float leadGoalDist,
+        out float sep, out float signedBehind)
+    {
+        sep = Vector2.Distance(memberPos, leadPos);
+        signedBehind = Vector2.Distance(memberPos, goalCentre) - leadGoalDist;
+        float radialAhead = MathF.Max(0f, -signedBehind);
+        return MathF.Sqrt(MathF.Max(0f, sep * sep - radialAhead * radialAhead));
+    }
+
+    static float ConvoyEffectiveLag(float signedBehind, float lateralOrBehind) =>
+        lateralOrBehind > 35f ? MathF.Max(signedBehind, lateralOrBehind - 25f) : signedBehind;
+
+    /// <summary>
+    /// Trails <paramref name="leadPos"/> whenever a convoy follower drifts beyond 95u laterally or behind lead (preventing
+    /// global pathfinding from splitting followers onto separate mountain switchbacks), switches smoothly to
+    /// <paramref name="routeStep"/> within 75u, and preserves the active GoTo order across the 75..95u hysteresis band.
+    /// </summary>
+    static void OrderConvoyFollowerStep(World world, CharacterTable table, CharacterId cid, int slot, Vector3 pos,
+        Vector3 leadPos, Vector3 routeStep, Vector2 goalCentre, float leadGoalDist, float stepTol = 85f)
+    {
+        var p2 = new Vector2(pos.X, pos.Z);
+        var lead2 = new Vector2(leadPos.X, leadPos.Z);
+        float latBehind = ConvoyLateralOrBehind(p2, lead2, goalCentre, leadGoalDist, out float sep, out _);
+        if (latBehind > 95f)
+        {
+            float leadTol = stepTol > 85f ? stepTol : 50f;
+            if (!IsOrderedWalkToward(world, table, slot, leadPos, leadTol))
+                world.GiveOrder(cid, TaskType.MoveCusOrdered, point: leadPos);
+            return;
+        }
+        if (latBehind <= 75f)
+        {
+            if (Vector2.Distance(p2, new Vector2(routeStep.X, routeStep.Z)) > 50f
+                && !IsOrderedWalkToward(world, table, slot, routeStep, stepTol))
+            {
+                world.GiveOrder(cid, TaskType.MoveCusOrdered, point: routeStep);
+            }
+            return;
+        }
+        if (!(PlayerOrders.Holds(world, slot) && table.Next[slot].Task == (byte)CharacterTask.GoTo) && sep > 45f)
+            world.GiveOrder(cid, TaskType.MoveCusOrdered, point: leadPos);
+    }
+
+    /// <summary>
+    /// Synchronizes deterministic walking speed caps across all active outbound/delivering prisoner convoys that include marching shackled slaves
+    /// or a carrier beast, throttling escorts smoothly when a marcher lags behind and lifting the cap immediately whenever any member enters combat
+    /// or once all captives are delivered. Called on load (<see cref="Ready"/>) and at the end of every tick while convoys exist so mid-convoy
+    /// save/reload produces identical state hashes.
+    /// </summary>
+    void SyncConvoySpeedCaps(World world)
+    {
+        var table = world.Characters;
+        _desiredConvoyCapsScratch.Clear();
+
+        foreach (var convoy in _prisonerConvoys.Values)
+        {
+            if (convoy.Stage is not (PrisonerConvoyStage.Outbound or PrisonerConvoyStage.Delivering or PrisonerConvoyStage.Returning))
+                continue;
+
+            bool hasMarcher = convoy.CarrierAnimalId != 0 || convoy.Escorts.Count > 1;
+            if (!hasMarcher)
+            {
+                for (int i = 0; i < convoy.Captives.Count; i++)
+                {
+                    if (convoy.Captives[i].IsSlave && !convoy.Captives[i].Delivered)
+                    {
+                        hasMarcher = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasMarcher) continue;
+
+            bool anyInCombat = false;
+            float pace = 16f;
+            ulong leadId = 0;
+            Vector2? lead2 = null;
+            var originTown = FindTown(world, convoy.OriginTown);
+            var destTown = FindTown(world, convoy.DestTown);
+            Vector2? goalCentre = convoy.Stage == PrisonerConvoyStage.Returning
+                ? (originTown is not null ? Centre(originTown) : null)
+                : (destTown is not null ? Centre(destTown) : null);
+
+            for (int i = 0; i < convoy.Escorts.Count; i++)
+            {
+                ulong lid = convoy.Escorts[i];
+                if (lid == 0) continue;
+                var cid = world.LastingIds.Find(new LastingId(lid));
+                if (cid.IsNone || !table.TryResolveNext(cid, out int slot) || !table.Next[slot].Alive) continue;
+                if (table.Cold(slot) is not { Medical.Dead: false } cold) continue;
+                if (cold.InCombat) anyInCombat = true;
+                var p = table.Next[slot].Position;
+                if (lead2 is null && !cold.IsImprisoned && cold.CarriedBy.IsNone && cold.SlaveState == 0
+                    && cold.Medical is { Incapacitated: false, Crawling: false })
+                {
+                    leadId = lid;
+                    lead2 = new Vector2(p.X, p.Z);
+                }
+                if (!cold.IsImprisoned && cold.CarriedBy.IsNone)
+                {
+                    float rw = cold.Race?.WalkSpeed is > 0f and var w ? w : 15f;
+                    if (rw < pace) pace = rw;
+                }
+            }
+
+            float leadGoalDist = (lead2 is { } l2 && goalCentre is { } gc) ? Vector2.Distance(l2, gc) : 0f;
+            float maxBehindLead = 0f;
+            bool hasStandingFollower = false;
+            bool allStandingFollowersAhead = true;
+            float minFollowerAhead = float.MaxValue;
+            _convoyMarchersScratch.Clear();
+
+            void InspectFollower(ulong lid, bool isEscort)
+            {
+                if (lid == 0 || lid == leadId) return;
+                var cid = world.LastingIds.Find(new LastingId(lid));
+                if (cid.IsNone || !table.TryResolveNext(cid, out int slot) || !table.Next[slot].Alive) return;
+                if (table.Cold(slot) is not { Medical.Dead: false } cold) return;
+                if (cold.InCombat) anyInCombat = true;
+                if (cold.IsImprisoned || !cold.CarriedBy.IsNone || (isEscort && cold.SlaveState != 0)) return;
+
+                if (!isEscort)
+                {
+                    float rw = cold.Race?.WalkSpeed is > 0f and var w ? w : 15f;
+                    if (rw < pace) pace = rw;
+                }
+
+                if (cold.Medical is { Incapacitated: true } || (isEscort && cold.Medical is { Crawling: true })) return;
+                var p = table.Next[slot].Position;
+                var m2 = new Vector2(p.X, p.Z);
+                float sep;
+                float signedBehind;
+                float latBehind;
+                if (lead2 is { } lp && goalCentre is { } mgc)
+                {
+                    latBehind = ConvoyLateralOrBehind(m2, lp, mgc, leadGoalDist, out sep, out signedBehind);
+                }
+                else
+                {
+                    sep = lead2 is { } lpOnly ? Vector2.Distance(m2, lpOnly) : 0f;
+                    signedBehind = sep;
+                    latBehind = sep;
+                }
+                float effectiveBehind = ConvoyEffectiveLag(signedBehind, latBehind);
+                _convoyMarchersScratch.Add((lid, signedBehind, sep));
+                hasStandingFollower = true;
+
+                if (convoy.Stage is (PrisonerConvoyStage.Outbound or PrisonerConvoyStage.Returning) && sep <= 2800f)
+                {
+                    if (effectiveBehind > 0f && sep > 70f && effectiveBehind > maxBehindLead)
+                        maxBehindLead = effectiveBehind;
+                    if (sep > 75f && signedBehind < -75f && latBehind <= 85f)
+                    {
+                        float ahead = -signedBehind;
+                        if (ahead < minFollowerAhead) minFollowerAhead = ahead;
+                    }
+                    else
+                    {
+                        allStandingFollowersAhead = false;
+                    }
+                }
+                else
+                {
+                    allStandingFollowersAhead = false;
+                }
+            }
+
+            for (int i = 0; i < convoy.Escorts.Count; i++)
+                if (convoy.Escorts[i] != leadId)
+                    InspectFollower(convoy.Escorts[i], isEscort: true);
+            if (convoy.CarrierAnimalId != 0)
+                InspectFollower(convoy.CarrierAnimalId, isEscort: false);
+            for (int i = 0; i < convoy.Captives.Count; i++)
+            {
+                var entry = convoy.Captives[i];
+                if (!entry.Delivered && entry.IsSlave)
+                    InspectFollower(entry.CaptiveId, isEscort: false);
+            }
+
+            if (anyInCombat) continue;
+
+            pace = Math.Clamp(pace, 8f, 16f);
+            // Smooth C0-continuous speed curve for lead: throttles linearly across 75..185u when any follower lags behind, walks at full pace when
+            // rallying back (> 185u), and ramps linearly from pace up to jog speed across 75..175u when all followers are ahead of lead.
+            float leadPace;
+            if (maxBehindLead > 185f)
+            {
+                leadPace = pace;
+            }
+            else if (maxBehindLead > 75f)
+            {
+                float t = Math.Clamp((maxBehindLead - 75f) / 110f, 0f, 1f);
+                float floorPace = MathF.Max(4.5f, pace * 0.35f);
+                leadPace = pace + (floorPace - pace) * t;
+            }
+            else if (hasStandingFollower && allStandingFollowersAhead && minFollowerAhead < float.MaxValue)
+            {
+                float jogMax = MathF.Max(pace * 1.85f, 28f);
+                float jt = Math.Clamp((minFollowerAhead - 75f) / 100f, 0f, 1f);
+                leadPace = pace + (jogMax - pace) * jt;
+            }
+            else
+            {
+                leadPace = pace;
+            }
+
+            static float QuantizeCap(float v) => MathF.Round(v * 10f) * 0.1f;
+
+            if (leadId != 0)
+            {
+                float qLead = QuantizeCap(leadPace);
+                if (!_desiredConvoyCapsScratch.TryGetValue(leadId, out float cur) || qLead < cur)
+                    _desiredConvoyCapsScratch[leadId] = qLead;
+            }
+
+            float baseSyncPace = MathF.Min(pace, leadPace);
+            for (int i = 0; i < _convoyMarchersScratch.Count; i++)
+            {
+                var (flid, signedBehind, sep) = _convoyMarchersScratch[i];
+                float radialAhead = MathF.Max(0f, -signedBehind);
+                float latBehind = MathF.Sqrt(MathF.Max(0f, sep * sep - radialAhead * radialAhead));
+                float effectiveBehind = ConvoyEffectiveLag(signedBehind, latBehind);
+                float fCap;
+                if (convoy.Stage is (PrisonerConvoyStage.Outbound or PrisonerConvoyStage.Returning) && sep <= 2800f)
+                {
+                    if (sep > 75f && signedBehind < -75f && latBehind <= 85f)
+                    {
+                        float ahead = -signedBehind;
+                        float minAheadCap = MathF.Min(3.5f, baseSyncPace);
+                        float st = Math.Clamp((ahead - 75f) / 95f, 0f, 1f);
+                        fCap = baseSyncPace + (minAheadCap - baseSyncPace) * st;
+                    }
+                    else if (effectiveBehind <= 0f)
+                    {
+                        fCap = baseSyncPace;
+                    }
+                    else if (effectiveBehind < 45f)
+                    {
+                        float bt = effectiveBehind / 45f;
+                        fCap = baseSyncPace + (pace - baseSyncPace) * bt;
+                    }
+                    else
+                    {
+                        fCap = pace;
+                    }
+                }
+                else
+                {
+                    fCap = pace;
+                }
+                float qCap = QuantizeCap(fCap);
+                if (!_desiredConvoyCapsScratch.TryGetValue(flid, out float cur) || qCap < cur)
+                    _desiredConvoyCapsScratch[flid] = qCap;
+            }
+
+            // Ensure any non-standing/caged/downed escort listed in convoy.Escorts still receives a deterministic base cap if standing next tick.
+            for (int i = 0; i < convoy.Escorts.Count; i++)
+            {
+                ulong eid = convoy.Escorts[i];
+                if (eid != 0 && !_desiredConvoyCapsScratch.ContainsKey(eid))
+                    _desiredConvoyCapsScratch[eid] = QuantizeCap(pace);
+            }
+        }
+
+        if (_cappedConvoyMembers.Count > 0)
+        {
+            _removeConvoyCapsScratch.Clear();
+            foreach (var (lid, _) in _cappedConvoyMembers)
+            {
+                if (_desiredConvoyCapsScratch.ContainsKey(lid)) continue;
+                CharacterCold? targetCold = null;
+                var cid = world.LastingIds.Find(new LastingId(lid));
+                if (!cid.IsNone && table.TryResolveNext(cid, out int slot))
+                {
+                    targetCold = table.Cold(slot);
+                }
+                else
+                {
+                    // Suspended offline multiplayer clan slots resolve LastingIds.Find to None during SlowWorld while keeping table.Cold(s) live.
+                    for (int s = 0; s < table.HighWater; s++)
+                    {
+                        if (table.Cold(s) is { LastingId.IsNone: false } sc && sc.LastingId.Value == lid)
+                        {
+                            targetCold = sc;
+                            break;
+                        }
+                    }
+                }
+                if (targetCold is not null)
+                    EngineHooks.RemoveSpeedCap(targetCold, ConvoySpeedCapKey);
+                _removeConvoyCapsScratch.Add(lid);
+            }
+            for (int i = 0; i < _removeConvoyCapsScratch.Count; i++)
+                _cappedConvoyMembers.Remove(_removeConvoyCapsScratch[i]);
+        }
+
+        if (_desiredConvoyCapsScratch.Count > 0)
+        {
+            foreach (var (lid, cap) in _desiredConvoyCapsScratch)
+            {
+                var cid = world.LastingIds.Find(new LastingId(lid));
+                if (cid.IsNone || !table.TryResolveNext(cid, out int slot) || !table.Next[slot].Alive)
+                {
+                    if (_cappedConvoyMembers.Remove(lid))
+                    {
+                        for (int s = 0; s < table.HighWater; s++)
+                        {
+                            if (table.Cold(s) is { LastingId.IsNone: false } sc && sc.LastingId.Value == lid)
+                            {
+                                EngineHooks.RemoveSpeedCap(sc, ConvoySpeedCapKey);
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                var rawCold = table.Cold(slot);
+                if (rawCold is not { Medical.Dead: false } cold)
+                {
+                    if (_cappedConvoyMembers.Remove(lid) && rawCold is not null)
+                        EngineHooks.RemoveSpeedCap(rawCold, ConvoySpeedCapKey);
+                    continue;
+                }
+                if (_cappedConvoyMembers.TryGetValue(lid, out float prevCap)
+                    && BitConverter.SingleToInt32Bits(prevCap) == BitConverter.SingleToInt32Bits(cap)
+                    && EngineHooks.HasActiveSpeedCap(cold, ConvoySpeedCapKey))
+                    continue;
+                EngineHooks.SetSpeedCap(cold, ConvoySpeedCapKey, cap);
+                _cappedConvoyMembers[lid] = cap;
+            }
+        }
     }
 
     /// <summary>
@@ -438,7 +792,7 @@ public sealed partial class FiefdomSystem
 
     void ApplySetOverflowPrisonerTown(World world, SetOverflowPrisonerTown cmd)
     {
-        if (world.Buildings.FindTown(cmd.Town) is not { } town || !IsFiefdom(world, town) || KeyOf(town) is not { } key) return;
+        if (world.Buildings.FindTown(cmd.Town) is not { } town || IsCityProperty(town) || !IsFiefdom(world, town) || KeyOf(town) is not { } key) return;
         var state = TownOf(key);
         string destKey = (cmd.DestTownKey ?? "").Trim();
         if (destKey.Length == 0)
@@ -450,7 +804,7 @@ public sealed partial class FiefdomSystem
             return;
         }
         if (destKey == key) return;
-        if (FindTown(world, destKey) is not { } destTown || destTown.Owner != town.Owner) return;
+        if (FindTown(world, destKey) is not { } destTown || IsCityProperty(destTown) || destTown.Owner != town.Owner) return;
         if (state.OverflowPrisonerTown == destKey) return;
         state.OverflowPrisonerTown = destKey;
         state.Tell(world.GameHours, $"Overflow prisoner camp set to {destTown.Name}");
@@ -462,43 +816,80 @@ public sealed partial class FiefdomSystem
     /// Selects conscious, paid, available escorts in <paramref name="originTown"/> (preferring idle caravan guards, then on-shift patrol guards,
     /// then jailors), all gated through <see cref="CanStartAssignedDuty"/>.
     /// </summary>
-    List<ulong> FindAvailableConvoyEscorts(World world, PlayerTown originTown, string originKey, int needed)
+    List<ulong> FindAvailableConvoyEscorts(World world, PlayerTown originTown, string originKey, int needed, bool keepOneJailorHome = false)
     {
         var picks = new List<ulong>(needed);
         if (needed <= 0) return picks;
         var table = world.Characters;
         var added = new HashSet<ulong>();
 
+        bool IsEligibleEscort(ulong id)
+        {
+            if (!_residents.TryGetValue(id, out var r) || r.Town != originKey) return false;
+            if (IsInPrisonerConvoy(id)) return false;
+            if (_pay.TryGetValue(id, out var pay) && pay.Unpaid > 0) return false;
+            var c = world.LastingIds.Find(new LastingId(id));
+            if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) return false;
+            if (table.Cold(slot) is not { Medical: { Dead: false, Incapacitated: false, Crawling: false } } cold || cold.Faction != originTown.Owner) return false;
+            if (!InTown(table.Next[slot].Position, originTown)) return false;
+            if (_caravanGuards.ContainsKey(id) && CaravanOfGuard(id) is { } cv && CaravanAway(world, cv, originTown)) return false;
+            if (cold.InCombat || cold.Fleeing || cold.IsImprisoned || cold.SlaveState != 0 || !cold.CarriedBy.IsNone || !cold.Carrying.IsNone
+                || Orders.Holding(cold) || _mustered.ContainsKey(originKey) || _musterActive.ContainsKey(c) || _hunts.ContainsKey(c)
+                || _executions.ContainsKey(id) || _treating.ContainsKey(id) || _kitTrips.ContainsKey(id) || _bedHealing.ContainsKey(id)
+                || _corpseJobs.ContainsKey(id) || _captiveJobs.ContainsKey(id) || _jailorRounds.ContainsKey(id) || _rounds.ContainsKey(id)
+                || _butcherRounds.ContainsKey(id) || _handlerRounds.ContainsKey(id) || _stewardDuty.ContainsKey(id) || _unloadRounds.ContainsKey(id)
+                || _incinerateRounds.ContainsKey(id)
+                || IsResidentAwayCaptured(world, id, originKey))
+                return false;
+            return true;
+        }
+
         void Scan(IEnumerable<ulong> pool)
         {
             foreach (ulong id in pool)
             {
-                if (picks.Count >= needed || !added.Add(id)) continue;
-                if (!_residents.TryGetValue(id, out var r) || r.Town != originKey) continue;
-                if (IsInPrisonerConvoy(id)) continue;
-                if (_pay.TryGetValue(id, out var pay) && pay.Unpaid > 0) continue;
-                var c = world.LastingIds.Find(new LastingId(id));
-                if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) continue;
-                if (table.Cold(slot) is not { Medical: { Dead: false, Incapacitated: false, Crawling: false } } cold || cold.Faction != originTown.Owner) continue;
-                if (!InTown(table.Next[slot].Position, originTown)) continue;
-                // Do not pull caravan guards belonging to a caravan currently away on a trip.
-                if (_caravanGuards.ContainsKey(id) && CaravanOfGuard(id) is { } cv && CaravanAway(world, cv, originTown)) continue;
-                // Bypass _caravanGuards check in Arbiter only for idle at-home caravan guards by checking higher bands cleanly.
-                if (cold.InCombat || cold.Fleeing || cold.IsImprisoned || cold.SlaveState != 0 || !cold.CarriedBy.IsNone || !cold.Carrying.IsNone
-                    || Orders.Holding(cold) || _mustered.ContainsKey(originKey) || _musterActive.ContainsKey(c) || _hunts.ContainsKey(c)
-                    || _executions.ContainsKey(id) || _treating.ContainsKey(id) || _kitTrips.ContainsKey(id) || _bedHealing.ContainsKey(id)
-                    || _corpseJobs.ContainsKey(id) || _captiveJobs.ContainsKey(id) || _jailorRounds.ContainsKey(id) || _rounds.ContainsKey(id)
-                    || _butcherRounds.ContainsKey(id) || _handlerRounds.ContainsKey(id) || _stewardDuty.ContainsKey(id) || _unloadRounds.ContainsKey(id)
-                    || _incinerateRounds.ContainsKey(id)
-                    || IsResidentAwayCaptured(world, id, originKey))
-                    continue;
-                picks.Add(id);
+                if (picks.Count >= needed) break;
+                if (!added.Contains(id) && IsEligibleEscort(id))
+                {
+                    added.Add(id);
+                    picks.Add(id);
+                }
             }
         }
 
         Scan(_caravanGuards.Where(p => p.Value == originKey).Select(p => p.Key));
         if (picks.Count < needed) Scan(_patrolGuards.Where(p => p.Value == originKey).Select(p => p.Key));
-        if (picks.Count < needed) Scan(_jailors.Where(p => p.Value == originKey).Select(p => p.Key));
+        if (picks.Count < needed)
+        {
+            Scan(_customJobHolders.Keys.Where(cid =>
+                _residents.TryGetValue(cid, out var cr) && cr.Town == originKey
+                && CustomDutyActive(world, cid, CustomDutyKind.TownPatrol)
+                && !HasCustomDuty(cid, CustomDutyKind.Jailor)));
+        }
+        if (picks.Count < needed)
+        {
+            var eligibleJailors = _jailors.Where(p => p.Value == originKey && IsEligibleEscort(p.Key)).Select(p => p.Key).ToList();
+            bool hasCustomJailorAtHome = _customJobHolders.Keys.Any(jid =>
+                _residents.TryGetValue(jid, out var jr) && jr.Town == originKey
+                && CustomDutyActive(world, jid, CustomDutyKind.Jailor)
+                && CustomJobOf(jid) is { } cjDef && CustomJobShiftOf(cjDef, jid) is Shift.Always or Shift.Day
+                && !IsInPrisonerConvoy(jid)
+                && PayOf(jid).Unpaid == 0
+                && !IsResidentAwayCaptured(world, jid, originKey)
+                && world.LastingIds.Find(new LastingId(jid)) is { IsNone: false } jc
+                && table.TryResolveNext(jc, out int jslot) && table.Next[jslot].Alive
+                && table.Cold(jslot) is { Medical: { Dead: false, Incapacitated: false }, IsImprisoned: false, SlaveState: 0 }
+                && InTown(table.Next[jslot].Position, originTown));
+            if (keepOneJailorHome && !hasCustomJailorAtHome)
+            {
+                if (eligibleJailors.Count > 1)
+                    Scan(eligibleJailors.Take(eligibleJailors.Count - 1));
+            }
+            else
+            {
+                Scan(eligibleJailors);
+            }
+        }
         return picks;
     }
 
@@ -538,7 +929,7 @@ public sealed partial class FiefdomSystem
         {
             if (IsCityProperty(town)) continue;
             if (state.OverflowPrisonerTown.Length == 0 || state.OverflowPrisonerTown == state.Key) continue;
-            if (FindTown(world, state.OverflowPrisonerTown) is not { } destTown || destTown.Owner != town.Owner) continue;
+            if (FindTown(world, state.OverflowPrisonerTown) is not { } destTown || IsCityProperty(destTown) || destTown.Owner != town.Owner) continue;
             int freeAtDest = CountFreeTransferCages(world, destTown, state.OverflowPrisonerTown);
             int alreadyQueued = _prisonerTransfers.Values.Count(q => q.OriginTown == state.Key && q.DestTown == state.OverflowPrisonerTown);
             int slotsLeft = freeAtDest - alreadyQueued;
@@ -581,7 +972,8 @@ public sealed partial class FiefdomSystem
         foreach (var (lid, q) in _prisonerTransfers.ToList())
         {
             if (IsCaptiveInTransit(lid)) { _prisonerTransfers.Remove(lid); continue; }
-            if (FindTown(world, q.OriginTown) is not { } originTown || FindTown(world, q.DestTown) is not { } destTown || destTown.Owner != originTown.Owner)
+            if (FindTown(world, q.OriginTown) is not { } originTown || IsCityProperty(originTown)
+                || FindTown(world, q.DestTown) is not { } destTown || IsCityProperty(destTown) || destTown.Owner != originTown.Owner)
             {
                 _prisonerTransfers.Remove(lid);
                 _dirty = true;
@@ -638,7 +1030,9 @@ public sealed partial class FiefdomSystem
             int candShoulder = candUnenslaved - candMobile;
             int candSlaves = candidates.Count(c => c.Xfer.IsSlave);
             int escortsNeeded = RequiredEscortsForConvoy(candShoulder, candSlaves, candMobile);
-            var escorts = FindAvailableConvoyEscorts(world, originTown, originKey, escortsNeeded);
+            var candidateIds = new HashSet<ulong>(candidates.Select(c => c.Id));
+            bool slavesRemainingHome = _slaves.Any(kv => kv.Value.Town == originKey && !candidateIds.Contains(kv.Key));
+            var escorts = FindAvailableConvoyEscorts(world, originTown, originKey, escortsNeeded, keepOneJailorHome: slavesRemainingHome);
             if (escorts.Count == 0) continue;
 
             // Assign unenslaved prisoners to mobile carrier cages first (frees escorts' shoulders), then to escort shoulders.
@@ -743,6 +1137,8 @@ public sealed partial class FiefdomSystem
         }
 
         var lead = standingEscorts[0];
+        if (originTown is not null)
+            SyncConvoyRoadSquad(world, convoy, originTown, standingEscorts);
 
         if (convoy.Stage != PrisonerConvoyStage.Returning && (originTown is null || destTown is null || destTown.Owner != originTown.Owner))
         {
@@ -770,6 +1166,8 @@ public sealed partial class FiefdomSystem
                 }
 
                 bool allReady = true;
+                bool leadBusyGathering = reservedMobileLoaderId == lead.Id;
+                Vector3? firstUncagedSlaveToMeet = null;
                 for (int i = convoy.Captives.Count - 1; i >= 0; i--)
                 {
                     var entry = convoy.Captives[i];
@@ -801,6 +1199,7 @@ public sealed partial class FiefdomSystem
                         if (loader.Id == 0) loader = standingEscorts.FirstOrDefault(e => e.Cold.Carrying.IsNone && !shoulderAssigned.Contains(e.Id));
                         if (loader.Id == 0) loader = standingEscorts.FirstOrDefault(e => e.Cold.Carrying.IsNone);
                         if (loader.Id == 0) continue;
+                        if (loader.Id == lead.Id) leadBusyGathering = true;
 
                         if (loader.Cold.Carrying == cc)
                         {
@@ -813,7 +1212,7 @@ public sealed partial class FiefdomSystem
                                     world.Fixtures.Imprison(world, cc, mobCage, prisonTime: 100f);
                                 }
                             }
-                            else if (table.Next[loader.Slot].Task != (byte)CharacterTask.GoTo)
+                            else if (!IsOrderedWalkToward(world, table, loader.Slot, mobCage.Position, 30f))
                             {
                                 world.GiveOrder(loader.Cid, TaskType.MoveCusOrdered, point: mobCage.Position);
                             }
@@ -828,7 +1227,7 @@ public sealed partial class FiefdomSystem
                                 if (table.Next[loader.Slot].Task != (byte)CharacterTask.PickUp && !PlayerOrders.Holds(world, loader.Slot))
                                     EnqueueOrderForChar(world, loader.Cid, new PickUpOrder([loader.Cid], cc) { Tick = world.Tick + 1 });
                             }
-                            else if (table.Next[loader.Slot].Task != (byte)CharacterTask.GoTo)
+                            else if (!IsOrderedWalkToward(world, table, loader.Slot, cagePos, 25f))
                             {
                                 world.GiveOrder(loader.Cid, TaskType.MoveCusOrdered, point: cagePos);
                             }
@@ -857,6 +1256,7 @@ public sealed partial class FiefdomSystem
 
                         if (carrier.Cold.Carrying == cc) continue; // Ready!
                         allReady = false;
+                        if (carrier.Id == lead.Id) leadBusyGathering = true;
 
                         if (ccold.IsImprisoned && ccold.InWhat is { Length: > 0 } origCageId
                             && CageBuildingOf(world, origCageId) is { } origCageSite)
@@ -872,7 +1272,7 @@ public sealed partial class FiefdomSystem
                                 if (table.Next[carrier.Slot].Task != (byte)CharacterTask.PickUp && !PlayerOrders.Holds(world, carrier.Slot))
                                     EnqueueOrderForChar(world, carrier.Cid, new PickUpOrder([carrier.Cid], cc) { Tick = world.Tick + 1 });
                             }
-                            else if (table.Next[carrier.Slot].Task != (byte)CharacterTask.GoTo)
+                            else if (!IsOrderedWalkToward(world, table, carrier.Slot, cagePos, 25f))
                             {
                                 world.GiveOrder(carrier.Cid, TaskType.MoveCusOrdered, point: cagePos);
                             }
@@ -885,7 +1285,7 @@ public sealed partial class FiefdomSystem
                     }
                     else
                     {
-                        // Shackled town slave: release from cage if caged and set SlaveMaster to lead escort's squad.
+                        // Shackled town slave: release from cage if caged, clear daytime work jobs, and form up within 130u of lead before departing.
                         if (ccold.IsImprisoned && ccold.InWhat is { Length: > 0 } origCageId
                             && CageBuildingOf(world, origCageId) is { } origCageSite)
                         {
@@ -895,20 +1295,46 @@ public sealed partial class FiefdomSystem
                             if (d <= 45f)
                             {
                                 world.Fixtures.Release(world, cc, originTown!.Owner, jailer: true);
+                                if (ccold.Jobs.Count > 0) ClearSlaveJobs(world, cslot, ccold);
                                 EnsureSlaveSquadAndPackage(world, cslot, cc, ccold, originTown.Name);
+                                EnsureSingleLockedSlaveShackles(world, originTown.Number, ccold);
                                 if (lead.Cold.SquadId >= 0) ccold.SlaveMaster = lead.Cold.SquadId;
                             }
-                            else if (table.Next[lead.Slot].Task != (byte)CharacterTask.GoTo)
+                            else if (!leadBusyGathering)
                             {
-                                world.GiveOrder(lead.Cid, TaskType.MoveCusOrdered, point: cagePos);
+                                leadBusyGathering = true;
+                                if (!IsOrderedWalkToward(world, table, lead.Slot, cagePos, 25f))
+                                    world.GiveOrder(lead.Cid, TaskType.MoveCusOrdered, point: cagePos);
                             }
                         }
                         else
                         {
+                            if (ccold.Jobs.Count > 0) ClearSlaveJobs(world, cslot, ccold);
                             EnsureSlaveSquadAndPackage(world, cslot, cc, ccold, originTown!.Name);
+                            EnsureSingleLockedSlaveShackles(world, originTown.Number, ccold);
                             if (lead.Cold.SquadId >= 0) ccold.SlaveMaster = lead.Cold.SquadId;
+                            if (ccold.CarriedBy.IsNone && ccold.Medical is { Incapacitated: false })
+                            {
+                                var spos = table.Next[cslot].Position;
+                                float dLead = Vector2.Distance(new(spos.X, spos.Z), new(lead.Pos.X, lead.Pos.Z));
+                                if (dLead > 130f)
+                                {
+                                    allReady = false;
+                                    if (!IsOrderedWalkToward(world, table, cslot, lead.Pos, 55f))
+                                        world.GiveOrder(cc, TaskType.MoveCusOrdered, point: lead.Pos);
+                                    firstUncagedSlaveToMeet = spos;
+                                }
+                            }
                         }
                     }
+                }
+
+                if (!leadBusyGathering && firstUncagedSlaveToMeet is { } meetPos && lead.Cold.Carrying.IsNone
+                    && !convoy.Captives.Any(e => !e.IsSlave && e.CarrierEscortId == lead.Id))
+                {
+                    leadBusyGathering = true;
+                    if (!IsOrderedWalkToward(world, table, lead.Slot, meetPos, 55f))
+                        world.GiveOrder(lead.Cid, TaskType.MoveCusOrdered, point: meetPos);
                 }
 
                 if (convoy.Captives.Count == 0)
@@ -919,13 +1345,19 @@ public sealed partial class FiefdomSystem
 
                 if (allReady || world.GameHours >= convoy.ExpectedArrive)
                 {
-                    // Drop any ungathered unenslaved prisoners who weren't picked up or loaded into their saddle cage in time so convoy doesn't stall forever.
+                    // Drop any ungathered unenslaved prisoners or still-imprisoned origin slaves on timeout so the convoy never stalls at destination.
                     for (int i = convoy.Captives.Count - 1; i >= 0; i--)
                     {
                         var entry = convoy.Captives[i];
                         var cc = world.LastingIds.Find(new LastingId(entry.CaptiveId));
+                        if (entry.IsSlave)
+                        {
+                            bool stillCaged = cc.IsNone || !table.TryResolveNext(cc, out int ss) || table.Cold(ss)?.IsImprisoned == true;
+                            if (stillCaged) convoy.Captives.RemoveAt(i);
+                            continue;
+                        }
                         bool loadedMobile = entry.MobileCageId.Length > 0 && !cc.IsNone && table.TryResolveNext(cc, out int ms) && table.Cold(ms)?.InWhat == entry.MobileCageId;
-                        if (!entry.IsSlave && !loadedMobile && !standingEscorts.Any(e => e.Cold.Carrying == cc))
+                        if (!loadedMobile && !standingEscorts.Any(e => e.Cold.Carrying == cc))
                             convoy.Captives.RemoveAt(i);
                     }
                     if (convoy.Captives.Count == 0)
@@ -950,7 +1382,39 @@ public sealed partial class FiefdomSystem
 
             case PrisonerConvoyStage.Outbound:
             {
-                // Prune any unenslaved captive who was dropped/escaped or died mid-road.
+                Vector3? combatRallyPos = null;
+                float combatRallyDist = float.MaxValue;
+                foreach (var esc in standingEscorts)
+                {
+                    if (esc.Cold.InCombat)
+                    {
+                        combatRallyPos = esc.Pos;
+                        combatRallyDist = 0f;
+                        break;
+                    }
+                }
+
+                var marchingSlaves = new List<(CharacterId Cid, int Slot, CharacterCold Cold, Vector3 Pos)>();
+                Vector3? downedMemberPos = null;
+                bool carrierConfirmedDead = false;
+                if (convoy.CarrierAnimalId != 0)
+                {
+                    if (!_animals.ContainsKey(convoy.CarrierAnimalId))
+                    {
+                        carrierConfirmedDead = true;
+                    }
+                    else
+                    {
+                        var cac = world.LastingIds.Find(new LastingId(convoy.CarrierAnimalId));
+                        if (!cac.IsNone && table.TryResolveNext(cac, out int cas)
+                            && (!table.Next[cas].Alive || table.Cold(cas) is not { Medical.Dead: false }))
+                        {
+                            carrierConfirmedDead = true;
+                        }
+                    }
+                }
+
+                // Prune any unenslaved captive who was dropped/escaped or died mid-road, and track marching shackled slaves.
                 for (int i = convoy.Captives.Count - 1; i >= 0; i--)
                 {
                     var entry = convoy.Captives[i];
@@ -963,24 +1427,7 @@ public sealed partial class FiefdomSystem
                     }
                     if (!entry.IsSlave)
                     {
-                        // Do not treat an off-screen/unloaded carrier beast as dead: only mark dead when removed from _animals or resolved dead.
-                        bool carrierDead = false;
-                        if (convoy.CarrierAnimalId != 0)
-                        {
-                            if (!_animals.ContainsKey(convoy.CarrierAnimalId))
-                            {
-                                carrierDead = true;
-                            }
-                            else
-                            {
-                                var cac = world.LastingIds.Find(new LastingId(convoy.CarrierAnimalId));
-                                if (!cac.IsNone && table.TryResolveNext(cac, out int cas)
-                                    && (!table.Next[cas].Alive || table.Cold(cas) is not { Medical.Dead: false }))
-                                {
-                                    carrierDead = true;
-                                }
-                            }
-                        }
+                        bool carrierDead = carrierConfirmedDead;
                         bool inMobileCage = !carrierDead && entry.MobileCageId.Length > 0 && ccold.IsImprisoned && ccold.InWhat == entry.MobileCageId;
                         bool carriedByEscort = standingEscorts.Any(e => e.Cold.Carrying == cc);
                         if (!inMobileCage && !carriedByEscort && ccold.CarriedBy.IsNone && ccold.Medical is { Incapacitated: false })
@@ -997,14 +1444,74 @@ public sealed partial class FiefdomSystem
                     }
                     else
                     {
-                        // Keep marching shackled slaves bound to lead escort's squad and moving alongside the convoy.
                         if (lead.Cold.SquadId >= 0) ccold.SlaveMaster = lead.Cold.SquadId;
-                        if (ccold.CarriedBy.IsNone && ccold.Medical is { Incapacitated: false } && !ccold.InCombat)
+                        var spos = table.Next[cslot].Position;
+                        if (ccold.InCombat)
                         {
-                            var spos = table.Next[cslot].Position;
-                            float sdist = Vector2.Distance(new(spos.X, spos.Z), new(lead.Pos.X, lead.Pos.Z));
-                            if (sdist > 55f && table.Next[cslot].Task != (byte)CharacterTask.GoTo)
-                                world.GiveOrder(cc, TaskType.MoveCusOrdered, point: lead.Pos);
+                            float cd = Vector2.Distance(new(spos.X, spos.Z), new(lead.Pos.X, lead.Pos.Z));
+                            if (cd <= 1500f && cd < combatRallyDist)
+                            {
+                                combatRallyDist = cd;
+                                combatRallyPos = spos;
+                            }
+                        }
+                        else if (ccold.CarriedBy.IsNone && !ccold.IsImprisoned)
+                        {
+                            if (ccold.Medical is { Incapacitated: true })
+                            {
+                                if (Vector2.Distance(new(spos.X, spos.Z), new(lead.Pos.X, lead.Pos.Z)) <= 2800f)
+                                    downedMemberPos ??= spos;
+                            }
+                            else
+                            {
+                                marchingSlaves.Add((cc, cslot, ccold, spos));
+                            }
+                        }
+                    }
+                }
+
+                if (carrierConfirmedDead)
+                {
+                    convoy.CarrierAnimalId = 0;
+                    _dirty = true;
+                }
+
+                for (int i = 0; i < convoy.Escorts.Count; i++)
+                {
+                    ulong eid = convoy.Escorts[i];
+                    if (eid == lead.Id) continue;
+                    var ec = world.LastingIds.Find(new LastingId(eid));
+                    if (ec.IsNone || !table.TryResolveNext(ec, out int eslot) || !table.Next[eslot].Alive) continue;
+                    if (table.Cold(eslot) is not { Medical.Dead: false } ecold) continue;
+                    if ((ecold.Medical is { Incapacitated: true } || ecold.Medical is { Crawling: true })
+                        && !ecold.IsImprisoned && ecold.CarriedBy.IsNone && ecold.SlaveState == 0)
+                    {
+                        var epos = table.Next[eslot].Position;
+                        if (Vector2.Distance(new(epos.X, epos.Z), new(lead.Pos.X, lead.Pos.Z)) <= 2800f)
+                            downedMemberPos ??= epos;
+                    }
+                }
+
+                if (convoy.CarrierAnimalId != 0)
+                {
+                    var ac = world.LastingIds.Find(new LastingId(convoy.CarrierAnimalId));
+                    if (!ac.IsNone && table.TryResolveNext(ac, out int aslot) && table.Next[aslot].Alive
+                        && table.Cold(aslot) is { Medical.Dead: false } acold)
+                    {
+                        var apos = table.Next[aslot].Position;
+                        if (acold.InCombat)
+                        {
+                            float cd = Vector2.Distance(new(apos.X, apos.Z), new(lead.Pos.X, lead.Pos.Z));
+                            if (cd <= 1500f && cd < combatRallyDist)
+                            {
+                                combatRallyDist = cd;
+                                combatRallyPos = apos;
+                            }
+                        }
+                        else if (acold.Medical is { Incapacitated: true }
+                            && Vector2.Distance(new(apos.X, apos.Z), new(lead.Pos.X, lead.Pos.Z)) <= 2800f)
+                        {
+                            downedMemberPos ??= apos;
                         }
                     }
                 }
@@ -1017,8 +1524,38 @@ public sealed partial class FiefdomSystem
 
                 var destCentre = Centre(destTown!);
                 var destPoint = new Vector3(destCentre.X, destTown!.Position.Y, destCentre.Y);
+                float arriveRadius = MathF.Max(destTown.Radius, 220f);
                 float distToDest = Vector2.Distance(new(lead.Pos.X, lead.Pos.Z), destCentre);
-                if (distToDest <= MathF.Max(destTown.Radius, 220f))
+
+                // Require all surviving escorts, marching slaves (including knocked-out survivors recovering after an ambush), and any carrier beast
+                // to be near the destination camp before switching to Delivering.
+                bool allMarchersNearDest = downedMemberPos is null
+                    || Vector2.Distance(new(downedMemberPos.Value.X, downedMemberPos.Value.Z), destCentre) <= arriveRadius + 140f;
+                for (int i = 1; i < standingEscorts.Count && allMarchersNearDest; i++)
+                {
+                    var se = standingEscorts[i];
+                    if (Vector2.Distance(new(se.Pos.X, se.Pos.Z), destCentre) > arriveRadius + 140f)
+                        allMarchersNearDest = false;
+                }
+                for (int i = 0; i < marchingSlaves.Count && allMarchersNearDest; i++)
+                {
+                    var ms = marchingSlaves[i];
+                    if (Vector2.Distance(new(ms.Pos.X, ms.Pos.Z), destCentre) > arriveRadius + 140f)
+                        allMarchersNearDest = false;
+                }
+                if (allMarchersNearDest && convoy.CarrierAnimalId != 0)
+                {
+                    var ac = world.LastingIds.Find(new LastingId(convoy.CarrierAnimalId));
+                    if (!ac.IsNone && table.TryResolveNext(ac, out int aslot) && table.Next[aslot].Alive
+                        && table.Cold(aslot) is { Medical.Dead: false })
+                    {
+                        var apos = table.Next[aslot].Position;
+                        if (Vector2.Distance(new(apos.X, apos.Z), destCentre) > arriveRadius + 140f)
+                            allMarchersNearDest = false;
+                    }
+                }
+
+                if (distToDest <= arriveRadius && allMarchersNearDest && combatRallyPos is null && downedMemberPos is null)
                 {
                     convoy.Stage = PrisonerConvoyStage.Delivering;
                     convoy.ExpectedArrive = world.GameHours + 8.0;
@@ -1035,9 +1572,108 @@ public sealed partial class FiefdomSystem
                     return;
                 }
 
-                if (world.Tick - convoy.LastWalkTick >= 150)
+                // Active road defense: if any marching slave, carrier beast, or escort is fighting, rush idle escorts to protect them.
+                if (combatRallyPos is { } fightAt)
                 {
-                    if (lead.Cold.WalkEnd is WalkEnd.Failed or WalkEnd.Finished && table.Next[lead.Slot].Task != (byte)CharacterTask.GoTo)
+                    convoy.LastWalkTick = 0;
+                    foreach (var esc in standingEscorts)
+                    {
+                        if (esc.Cold.InCombat || table.Next[esc.Slot].Task == (byte)CharacterTask.Treat) continue;
+                        float ed = Vector2.Distance(new(esc.Pos.X, esc.Pos.Z), new(fightAt.X, fightAt.Z));
+                        if (ed > 35f && !IsOrderedWalkToward(world, table, esc.Slot, fightAt, 55f))
+                        {
+                            world.GiveOrder(esc.Cid, TaskType.MoveCusOrdered, point: fightAt);
+                        }
+                    }
+                    return;
+                }
+
+                // Severe lag behind lead or knocked-out follower (> 185u further from destination than lead): walk escorts back toward the straggler
+                // via MoveCusOrdered (never clearing OrderQueue to empty, which would drop a shoulder-carried prisoner). Moderate lag (75..185u) and
+                // followers ahead of lead are handled smoothly by SyncConvoySpeedCaps without stopping or ratcheting.
+                Vector3? rallyLaggardPos = downedMemberPos;
+                float maxLag = 0f;
+                var lead2 = new Vector2(lead.Pos.X, lead.Pos.Z);
+                for (int i = 1; i < standingEscorts.Count; i++)
+                {
+                    var se = standingEscorts[i];
+                    float elat = ConvoyLateralOrBehind(new(se.Pos.X, se.Pos.Z), lead2, destCentre, distToDest, out float ed, out float ebehind);
+                    float eff = ConvoyEffectiveLag(ebehind, elat);
+                    if (eff > 185f && ed > 185f && ed <= 2800f && eff > maxLag)
+                    {
+                        maxLag = eff;
+                        rallyLaggardPos = se.Pos;
+                    }
+                }
+                for (int i = 0; i < marchingSlaves.Count; i++)
+                {
+                    var ms = marchingSlaves[i];
+                    float slat = ConvoyLateralOrBehind(new(ms.Pos.X, ms.Pos.Z), lead2, destCentre, distToDest, out float sd, out float behind);
+                    float eff = ConvoyEffectiveLag(behind, slat);
+                    if (eff > 185f && sd > 185f && sd <= 2800f && eff > maxLag)
+                    {
+                        maxLag = eff;
+                        rallyLaggardPos = ms.Pos;
+                    }
+                }
+                if (convoy.CarrierAnimalId != 0)
+                {
+                    var ac = world.LastingIds.Find(new LastingId(convoy.CarrierAnimalId));
+                    if (!ac.IsNone && table.TryResolveNext(ac, out int aslot) && table.Next[aslot].Alive
+                        && table.Cold(aslot) is { Medical: { Dead: false, Incapacitated: false }, InCombat: false })
+                    {
+                        var apos = table.Next[aslot].Position;
+                        float alat = ConvoyLateralOrBehind(new(apos.X, apos.Z), lead2, destCentre, distToDest, out float ad, out float abehind);
+                        float eff = ConvoyEffectiveLag(abehind, alat);
+                        if (eff > 195f && ad > 195f && ad <= 2800f && eff > maxLag)
+                        {
+                            maxLag = eff;
+                            rallyLaggardPos = apos;
+                        }
+                    }
+                }
+
+                if (rallyLaggardPos is { } holdAt)
+                {
+                    convoy.LastWalkTick = 0;
+                    foreach (var esc in standingEscorts)
+                    {
+                        if (esc.Cold.InCombat || table.Next[esc.Slot].Task == (byte)CharacterTask.Treat) continue;
+                        float ed = Vector2.Distance(new(esc.Pos.X, esc.Pos.Z), new(holdAt.X, holdAt.Z));
+                        if (ed > 35f && !IsOrderedWalkToward(world, table, esc.Slot, holdAt, 55f))
+                            world.GiveOrder(esc.Cid, TaskType.MoveCusOrdered, point: holdAt);
+                    }
+                    for (int i = 0; i < marchingSlaves.Count; i++)
+                    {
+                        var ms = marchingSlaves[i];
+                        float sd = Vector2.Distance(new(ms.Pos.X, ms.Pos.Z), new(holdAt.X, holdAt.Z));
+                        if (sd > 45f && !IsOrderedWalkToward(world, table, ms.Slot, holdAt, 65f))
+                            world.GiveOrder(ms.Cid, TaskType.MoveCusOrdered, point: holdAt);
+                    }
+                    if (convoy.CarrierAnimalId != 0)
+                    {
+                        var ac = world.LastingIds.Find(new LastingId(convoy.CarrierAnimalId));
+                        if (!ac.IsNone && table.TryResolveNext(ac, out int aslot) && table.Next[aslot].Alive
+                            && table.Cold(aslot) is { Medical: { Dead: false, Incapacitated: false }, InCombat: false }
+                            && Vector2.Distance(new(table.Next[aslot].Position.X, table.Next[aslot].Position.Z), new(holdAt.X, holdAt.Z)) > 55f
+                            && !IsOrderedWalkToward(world, table, aslot, holdAt, 350f))
+                        {
+                            world.GiveOrder(ac, TaskType.MoveCusOrdered, point: holdAt);
+                        }
+                    }
+                    return;
+                }
+
+                var step = (convoy.PathRetries > 0 && convoy.PathRetries % 2 == 1)
+                    ? UnstuckStep(lead.Pos, destPoint, lead.Id, convoy.PathRetries)
+                    : destPoint;
+
+                bool leadNeedsOrder = !IsOrderedWalkToward(world, table, lead.Slot, step, 85f);
+                bool retryDue = world.Tick - convoy.LastWalkTick >= 150;
+                if (leadNeedsOrder || retryDue)
+                {
+                    if (retryDue && lead.Cold.WalkEnd is WalkEnd.Failed or WalkEnd.Finished && leadNeedsOrder
+                        && convoy.LastWalkTick != 0 && distToDest > arriveRadius)
                     {
                         convoy.PathRetries++;
                         if (convoy.PathRetries >= 10)
@@ -1045,25 +1681,40 @@ public sealed partial class FiefdomSystem
                             AbortPrisonerConvoyHome(world, convoy, originTown, standingEscorts, "could not find a road to the destination camp");
                             return;
                         }
+                        step = (convoy.PathRetries > 0 && convoy.PathRetries % 2 == 1)
+                            ? UnstuckStep(lead.Pos, destPoint, lead.Id, convoy.PathRetries)
+                            : destPoint;
                     }
-                    var step = (convoy.PathRetries > 0 && convoy.PathRetries % 2 == 1)
-                        ? UnstuckStep(lead.Pos, destPoint, lead.Id, convoy.PathRetries)
-                        : destPoint;
-                    foreach (var esc in standingEscorts)
+                    if (!lead.Cold.InCombat && table.Next[lead.Slot].Task != (byte)CharacterTask.Treat
+                        && Vector2.Distance(lead2, new(step.X, step.Z)) > 50f
+                        && !IsOrderedWalkToward(world, table, lead.Slot, step, 85f))
                     {
-                        if (esc.Cold.InCombat || table.Next[esc.Slot].Task == (byte)CharacterTask.Treat) continue;
-                        if (table.Next[esc.Slot].Task != (byte)CharacterTask.GoTo)
-                            world.GiveOrder(esc.Cid, TaskType.MoveCusOrdered, point: step);
+                        world.GiveOrder(lead.Cid, TaskType.MoveCusOrdered, point: step);
                     }
-                    if (convoy.CarrierAnimalId != 0)
+                    if (retryDue || convoy.LastWalkTick == 0)
+                        convoy.LastWalkTick = world.Tick;
+                }
+
+                // Trail lead.Pos across mountain ramps and switchbacks when > 95u off lead, switching smoothly to step within <= 75u.
+                for (int i = 0; i < marchingSlaves.Count; i++)
+                {
+                    var ms = marchingSlaves[i];
+                    OrderConvoyFollowerStep(world, table, ms.Cid, ms.Slot, ms.Pos, lead.Pos, step, destCentre, distToDest, 85f);
+                }
+                for (int i = 1; i < standingEscorts.Count; i++)
+                {
+                    var esc = standingEscorts[i];
+                    if (esc.Cold.InCombat || table.Next[esc.Slot].Task == (byte)CharacterTask.Treat) continue;
+                    OrderConvoyFollowerStep(world, table, esc.Cid, esc.Slot, esc.Pos, lead.Pos, step, destCentre, distToDest, 85f);
+                }
+                if (convoy.CarrierAnimalId != 0)
+                {
+                    var ac = world.LastingIds.Find(new LastingId(convoy.CarrierAnimalId));
+                    if (!ac.IsNone && table.TryResolveNext(ac, out int aslot) && table.Next[aslot].Alive
+                        && table.Cold(aslot) is { Medical: { Dead: false, Incapacitated: false }, InCombat: false })
                     {
-                        var ac = world.LastingIds.Find(new LastingId(convoy.CarrierAnimalId));
-                        if (!ac.IsNone && table.TryResolveNext(ac, out int aslot) && table.Next[aslot].Alive
-                            && table.Cold(aslot) is { Medical: { Dead: false, Incapacitated: false }, InCombat: false }
-                            && table.Next[aslot].Task != (byte)CharacterTask.GoTo)
-                            world.GiveOrder(ac, TaskType.MoveCusOrdered, point: step);
+                        OrderConvoyFollowerStep(world, table, ac, aslot, table.Next[aslot].Position, lead.Pos, step, destCentre, distToDest, 350f);
                     }
-                    convoy.LastWalkTick = world.Tick;
                 }
                 break;
             }
@@ -1143,6 +1794,7 @@ public sealed partial class FiefdomSystem
                         {
                             if (entry.IsSlave && _slaves.TryGetValue(entry.CaptiveId, out var srec))
                             {
+                                EnsureSingleLockedSlaveShackles(world, destTown!.Number, ccold);
                                 srec.Town = convoy.DestTown;
                                 srec.CageId = cage.Id;
                                 srec.WorkSite = "";
@@ -1172,9 +1824,9 @@ public sealed partial class FiefdomSystem
                         anyUndelivered = true;
                         if (entry.IsSlave)
                         {
-                            if (table.Next[cslot].Task != (byte)CharacterTask.GoTo)
+                            if (!IsOrderedWalkToward(world, table, cslot, cage.Position, 35f))
                                 world.GiveOrder(cc, TaskType.MoveCusOrdered, point: cage.Position);
-                            if (table.Next[lead.Slot].Task != (byte)CharacterTask.GoTo)
+                            if (!IsOrderedWalkToward(world, table, lead.Slot, cage.Position, 35f))
                                 world.GiveOrder(lead.Cid, TaskType.MoveCusOrdered, point: cage.Position);
                         }
                         else
@@ -1182,12 +1834,13 @@ public sealed partial class FiefdomSystem
                             if (fromMobileCage && convoy.CarrierAnimalId != 0)
                             {
                                 var ac = world.LastingIds.Find(new LastingId(convoy.CarrierAnimalId));
-                                if (!ac.IsNone && table.TryResolveNext(ac, out int aslot) && table.Next[aslot].Alive && table.Next[aslot].Task != (byte)CharacterTask.GoTo)
+                                if (!ac.IsNone && table.TryResolveNext(ac, out int aslot) && table.Next[aslot].Alive
+                                    && !IsOrderedWalkToward(world, table, aslot, cage.Position, 350f))
                                     world.GiveOrder(ac, TaskType.MoveCusOrdered, point: cage.Position);
                             }
-                            if (carrierEsc.Id != 0 && table.Next[carrierEsc.Slot].Task != (byte)CharacterTask.GoTo)
+                            if (carrierEsc.Id != 0 && !IsOrderedWalkToward(world, table, carrierEsc.Slot, cage.Position, 35f))
                                 world.GiveOrder(carrierEsc.Cid, TaskType.MoveCusOrdered, point: cage.Position);
-                            else if (fromMobileCage && table.Next[lead.Slot].Task != (byte)CharacterTask.GoTo)
+                            else if (fromMobileCage && !IsOrderedWalkToward(world, table, lead.Slot, cage.Position, 35f))
                                 world.GiveOrder(lead.Cid, TaskType.MoveCusOrdered, point: cage.Position);
                         }
                     }
@@ -1215,21 +1868,161 @@ public sealed partial class FiefdomSystem
                 }
                 var homeCentre = Centre(originTown);
                 var homePoint = new Vector3(homeCentre.X, originTown.Position.Y, homeCentre.Y);
-                bool allHome = true;
+                float homeRadius = MathF.Max(originTown.Radius, 200f);
+                float leadHomeDist = Vector2.Distance(new(lead.Pos.X, lead.Pos.Z), homeCentre);
+                var lead2 = new Vector2(lead.Pos.X, lead.Pos.Z);
+
+                var returningSlaves = new List<(ulong Id, CharacterId Cid, int Slot, CharacterCold Cold, Vector3 Pos)>();
+                Vector3? retCombatPos = null;
+                float retCombatDist = float.MaxValue;
+                Vector3? retDownedPos = null;
+
+                bool carrierDeadOnReturn = false;
+                if (convoy.CarrierAnimalId != 0)
+                {
+                    if (!_animals.ContainsKey(convoy.CarrierAnimalId))
+                    {
+                        carrierDeadOnReturn = true;
+                    }
+                    else
+                    {
+                        var cac = world.LastingIds.Find(new LastingId(convoy.CarrierAnimalId));
+                        if (!cac.IsNone && table.TryResolveNext(cac, out int cas)
+                            && (!table.Next[cas].Alive || table.Cold(cas) is not { Medical.Dead: false }))
+                        {
+                            carrierDeadOnReturn = true;
+                        }
+                    }
+                    if (carrierDeadOnReturn)
+                    {
+                        for (int i = 0; i < convoy.Captives.Count; i++)
+                        {
+                            var entry = convoy.Captives[i];
+                            if (entry.Delivered || entry.IsSlave || entry.MobileCageId.Length == 0) continue;
+                            var mcc = world.LastingIds.Find(new LastingId(entry.CaptiveId));
+                            if (!mcc.IsNone && table.TryResolveNext(mcc, out int mcs)
+                                && table.Cold(mcs) is { IsImprisoned: true } mcold && mcold.InWhat == entry.MobileCageId)
+                            {
+                                world.Fixtures.Release(world, mcc, originTown.Owner, jailer: false);
+                            }
+                            entry.Delivered = true;
+                        }
+                        convoy.CarrierAnimalId = 0;
+                    }
+                }
+
                 foreach (var esc in standingEscorts)
                 {
-                    float d = Vector2.Distance(new(esc.Pos.X, esc.Pos.Z), homeCentre);
-                    if (d > MathF.Max(originTown.Radius, 200f))
+                    if (esc.Cold.InCombat)
                     {
-                        allHome = false;
-                        if (world.Tick - convoy.LastWalkTick >= 150 && table.Next[esc.Slot].Task != (byte)CharacterTask.GoTo
-                            && !esc.Cold.InCombat && table.Next[esc.Slot].Task != (byte)CharacterTask.Treat)
+                        float d = Vector2.Distance(new(esc.Pos.X, esc.Pos.Z), lead2);
+                        if (d < retCombatDist) { retCombatDist = d; retCombatPos = esc.Pos; }
+                    }
+                }
+                for (int i = 0; i < convoy.Escorts.Count; i++)
+                {
+                    ulong eid = convoy.Escorts[i];
+                    if (eid == lead.Id) continue;
+                    var ec = world.LastingIds.Find(new LastingId(eid));
+                    if (ec.IsNone || !table.TryResolveNext(ec, out int eslot) || !table.Next[eslot].Alive) continue;
+                    if (table.Cold(eslot) is not { Medical.Dead: false } ecold) continue;
+                    if ((ecold.Medical is { Incapacitated: true } || ecold.Medical is { Crawling: true })
+                        && !ecold.IsImprisoned && ecold.CarriedBy.IsNone && ecold.SlaveState == 0)
+                    {
+                        var epos = table.Next[eslot].Position;
+                        if (Vector2.Distance(new(epos.X, epos.Z), lead2) <= 2800f)
+                            retDownedPos ??= epos;
+                    }
+                }
+                if (convoy.CarrierAnimalId != 0)
+                {
+                    var ac = world.LastingIds.Find(new LastingId(convoy.CarrierAnimalId));
+                    if (!ac.IsNone && table.TryResolveNext(ac, out int aslot) && table.Next[aslot].Alive
+                        && table.Cold(aslot) is { Medical.Dead: false } acold)
+                    {
+                        var apos = table.Next[aslot].Position;
+                        if (acold.InCombat)
                         {
-                            var step = (convoy.PathRetries > 0 && convoy.PathRetries % 2 == 1)
-                                ? UnstuckStep(esc.Pos, homePoint, esc.Id, convoy.PathRetries)
-                                : homePoint;
-                            world.GiveOrder(esc.Cid, TaskType.MoveCusOrdered, point: step);
+                            float cd = Vector2.Distance(new(apos.X, apos.Z), lead2);
+                            if (cd <= 1500f && cd < retCombatDist) { retCombatDist = cd; retCombatPos = apos; }
                         }
+                        else if (acold.Medical is { Incapacitated: true }
+                            && Vector2.Distance(new(apos.X, apos.Z), lead2) <= 2800f)
+                        {
+                            retDownedPos ??= apos;
+                        }
+                    }
+                }
+                for (int i = 0; i < convoy.Captives.Count; i++)
+                {
+                    var entry = convoy.Captives[i];
+                    if (entry.Delivered || !entry.IsSlave) continue;
+                    var sc = world.LastingIds.Find(new LastingId(entry.CaptiveId));
+                    if (sc.IsNone || !table.TryResolveNext(sc, out int sslot) || !table.Next[sslot].Alive
+                        || table.Cold(sslot) is not { Medical.Dead: false } scold)
+                    {
+                        entry.Delivered = true;
+                        continue;
+                    }
+                    if (!_slaves.TryGetValue(entry.CaptiveId, out var srec) || scold.SlaveState != 1 || scold.SlaveOwner != originTown.Owner)
+                    {
+                        entry.Delivered = true;
+                        continue;
+                    }
+                    if (lead.Cold.SquadId >= 0) scold.SlaveMaster = lead.Cold.SquadId;
+                    var spos = table.Next[sslot].Position;
+                    if (scold.InCombat)
+                    {
+                        float cd = Vector2.Distance(new(spos.X, spos.Z), lead2);
+                        if (cd <= 1500f && cd < retCombatDist) { retCombatDist = cd; retCombatPos = spos; }
+                    }
+                    if (scold.IsImprisoned || !scold.CarriedBy.IsNone) continue;
+                    if (scold.Medical is { Incapacitated: true })
+                    {
+                        if (Vector2.Distance(new(spos.X, spos.Z), lead2) <= 2800f)
+                            retDownedPos ??= spos;
+                        continue;
+                    }
+                    if (scold.Jobs.Count > 0) ClearSlaveJobs(world, sslot, scold);
+                    srec.WorkSite = "";
+                    returningSlaves.Add((entry.CaptiveId, sc, sslot, scold, spos));
+                }
+
+                if (retCombatPos is { } rFight)
+                {
+                    convoy.LastWalkTick = 0;
+                    foreach (var esc in standingEscorts)
+                    {
+                        if (esc.Cold.InCombat || table.Next[esc.Slot].Task == (byte)CharacterTask.Treat) continue;
+                        if (Vector2.Distance(new(esc.Pos.X, esc.Pos.Z), new(rFight.X, rFight.Z)) > 35f
+                            && !IsOrderedWalkToward(world, table, esc.Slot, rFight, 55f))
+                            world.GiveOrder(esc.Cid, TaskType.MoveCusOrdered, point: rFight);
+                    }
+                    return;
+                }
+
+                Vector3? retLaggardPos = retDownedPos;
+                float retMaxLag = 0f;
+                for (int i = 1; i < standingEscorts.Count; i++)
+                {
+                    var se = standingEscorts[i];
+                    float elat = ConvoyLateralOrBehind(new(se.Pos.X, se.Pos.Z), lead2, homeCentre, leadHomeDist, out float ed, out float ebehind);
+                    float eff = ConvoyEffectiveLag(ebehind, elat);
+                    if (eff > 185f && ed > 185f && ed <= 2800f && eff > retMaxLag)
+                    {
+                        retMaxLag = eff;
+                        retLaggardPos = se.Pos;
+                    }
+                }
+                for (int i = 0; i < returningSlaves.Count; i++)
+                {
+                    var ms = returningSlaves[i];
+                    float slat = ConvoyLateralOrBehind(new(ms.Pos.X, ms.Pos.Z), lead2, homeCentre, leadHomeDist, out float sd, out float behind);
+                    float eff = ConvoyEffectiveLag(behind, slat);
+                    if (eff > 185f && sd > 185f && sd <= 2800f && eff > retMaxLag)
+                    {
+                        retMaxLag = eff;
+                        retLaggardPos = ms.Pos;
                     }
                 }
                 if (convoy.CarrierAnimalId != 0)
@@ -1239,24 +2032,108 @@ public sealed partial class FiefdomSystem
                         && table.Cold(aslot) is { Medical: { Dead: false, Incapacitated: false }, InCombat: false })
                     {
                         var apos = table.Next[aslot].Position;
-                        float ad = Vector2.Distance(new(apos.X, apos.Z), homeCentre);
-                        if (ad > MathF.Max(originTown.Radius, 200f))
+                        float alat = ConvoyLateralOrBehind(new(apos.X, apos.Z), lead2, homeCentre, leadHomeDist, out float ad, out float abehind);
+                        float eff = ConvoyEffectiveLag(abehind, alat);
+                        if (eff > 195f && ad > 195f && ad <= 2800f && eff > retMaxLag)
                         {
-                            allHome = false;
-                            if (world.Tick - convoy.LastWalkTick >= 150 && table.Next[aslot].Task != (byte)CharacterTask.GoTo)
-                                world.GiveOrder(ac, TaskType.MoveCusOrdered, point: homePoint);
+                            retMaxLag = eff;
+                            retLaggardPos = apos;
                         }
                     }
                 }
-                if (world.Tick - convoy.LastWalkTick >= 150)
+                if (retLaggardPos is { } rHold)
                 {
-                    if (lead.Cold.WalkEnd is WalkEnd.Failed or WalkEnd.Finished) convoy.PathRetries++;
-                    convoy.LastWalkTick = world.Tick;
+                    convoy.LastWalkTick = 0;
+                    foreach (var esc in standingEscorts)
+                    {
+                        if (esc.Cold.InCombat || table.Next[esc.Slot].Task == (byte)CharacterTask.Treat) continue;
+                        if (Vector2.Distance(new(esc.Pos.X, esc.Pos.Z), new(rHold.X, rHold.Z)) > 35f
+                            && !IsOrderedWalkToward(world, table, esc.Slot, rHold, 55f))
+                            world.GiveOrder(esc.Cid, TaskType.MoveCusOrdered, point: rHold);
+                    }
+                    for (int i = 0; i < returningSlaves.Count; i++)
+                    {
+                        var ms = returningSlaves[i];
+                        if (Vector2.Distance(new(ms.Pos.X, ms.Pos.Z), new(rHold.X, rHold.Z)) > 45f
+                            && !IsOrderedWalkToward(world, table, ms.Slot, rHold, 65f))
+                            world.GiveOrder(ms.Cid, TaskType.MoveCusOrdered, point: rHold);
+                    }
+                    if (convoy.CarrierAnimalId != 0)
+                    {
+                        var ac = world.LastingIds.Find(new LastingId(convoy.CarrierAnimalId));
+                        if (!ac.IsNone && table.TryResolveNext(ac, out int aslot) && table.Next[aslot].Alive
+                            && table.Cold(aslot) is { Medical: { Dead: false, Incapacitated: false }, InCombat: false }
+                            && Vector2.Distance(new(table.Next[aslot].Position.X, table.Next[aslot].Position.Z), new(rHold.X, rHold.Z)) > 55f
+                            && !IsOrderedWalkToward(world, table, aslot, rHold, 350f))
+                        {
+                            world.GiveOrder(ac, TaskType.MoveCusOrdered, point: rHold);
+                        }
+                    }
+                    return;
                 }
+
+                var leadStep = (convoy.PathRetries > 0 && convoy.PathRetries % 2 == 1)
+                    ? UnstuckStep(lead.Pos, homePoint, lead.Id, convoy.PathRetries)
+                    : homePoint;
+                bool retryDue = world.Tick - convoy.LastWalkTick >= 150;
+                if (retryDue && convoy.LastWalkTick != 0 && leadHomeDist > homeRadius
+                    && lead.Cold.WalkEnd is WalkEnd.Failed or WalkEnd.Finished
+                    && !IsOrderedWalkToward(world, table, lead.Slot, leadStep, 85f))
+                {
+                    convoy.PathRetries++;
+                    leadStep = (convoy.PathRetries > 0 && convoy.PathRetries % 2 == 1)
+                        ? UnstuckStep(lead.Pos, homePoint, lead.Id, convoy.PathRetries)
+                        : homePoint;
+                }
+                bool allHome = retDownedPos is null && leadHomeDist <= homeRadius;
+                for (int i = 0; i < returningSlaves.Count; i++)
+                {
+                    var ms = returningSlaves[i];
+                    if (Vector2.Distance(new(ms.Pos.X, ms.Pos.Z), homeCentre) > homeRadius + 140f)
+                        allHome = false;
+                    OrderConvoyFollowerStep(world, table, ms.Cid, ms.Slot, ms.Pos, lead.Pos, leadStep, homeCentre, leadHomeDist, 85f);
+                }
+                for (int i = 1; i < standingEscorts.Count; i++)
+                {
+                    var esc = standingEscorts[i];
+                    float d = Vector2.Distance(new(esc.Pos.X, esc.Pos.Z), homeCentre);
+                    if (d > homeRadius)
+                    {
+                        allHome = false;
+                        if (!esc.Cold.InCombat && table.Next[esc.Slot].Task != (byte)CharacterTask.Treat)
+                            OrderConvoyFollowerStep(world, table, esc.Cid, esc.Slot, esc.Pos, lead.Pos, leadStep, homeCentre, leadHomeDist, 85f);
+                    }
+                }
+                if (convoy.CarrierAnimalId != 0)
+                {
+                    var ac = world.LastingIds.Find(new LastingId(convoy.CarrierAnimalId));
+                    if (!ac.IsNone && table.TryResolveNext(ac, out int aslot) && table.Next[aslot].Alive
+                        && table.Cold(aslot) is { Medical.Dead: false } acold)
+                    {
+                        var apos = table.Next[aslot].Position;
+                        float ad = Vector2.Distance(new(apos.X, apos.Z), homeCentre);
+                        if (ad > homeRadius)
+                        {
+                            allHome = false;
+                            if (acold.Medical is { Incapacitated: false } && !acold.InCombat)
+                                OrderConvoyFollowerStep(world, table, ac, aslot, apos, lead.Pos, leadStep, homeCentre, leadHomeDist, 350f);
+                        }
+                    }
+                }
+                if ((leadHomeDist > homeRadius || !allHome)
+                    && !lead.Cold.InCombat && table.Next[lead.Slot].Task != (byte)CharacterTask.Treat
+                    && Vector2.Distance(lead2, new(leadStep.X, leadStep.Z)) > 65f
+                    && !IsOrderedWalkToward(world, table, lead.Slot, leadStep, 85f))
+                {
+                    world.GiveOrder(lead.Cid, TaskType.MoveCusOrdered, point: leadStep);
+                }
+                if (retryDue || convoy.LastWalkTick == 0)
+                    convoy.LastWalkTick = world.Tick;
                 if (allHome || world.GameHours >= convoy.ExpectedArrive || convoy.PathRetries >= 12)
                 {
-                    UnloadMobileCagedCaptivesAtOrigin(world, convoy, originTown);
+                    UnloadReturningCaptivesAtOrigin(world, convoy, originTown, standingEscorts);
                     TownOf(convoy.OriginTown).Tell(world.GameHours, $"Prisoner convoy escorts returned from {destTown?.Name ?? convoy.DestTown}");
+                    Log($"{originTown.Name}: prisoner convoy #{convoy.Serial} escorts returned from {destTown?.Name ?? convoy.DestTown}");
                     FinishPrisonerConvoy(world, convoy);
                 }
                 break;
@@ -1314,7 +2191,8 @@ public sealed partial class FiefdomSystem
     void AbortPrisonerConvoyHome(World world, PrisonerConvoy convoy, PlayerTown? originTown,
         List<(ulong Id, CharacterId Cid, int Slot, CharacterCold Cold, Vector3 Pos)> escorts, string reason)
     {
-        // Set down carried captives cleanly before returning if destination became unreachable; keep mobile-caged captives tracked until return.
+        // When originTown still exists, keep carried prisoners hoisted, mobile-caged captives caged, and marching slaves tracked in convoy.Captives
+        // so the convoy marches everyone safely back home to originTown instead of stranding captives on the road.
         foreach (var entry in convoy.Captives)
         {
             if (entry.Delivered || entry.IsSlave) continue;
@@ -1322,8 +2200,11 @@ public sealed partial class FiefdomSystem
             var carrier = escorts.FirstOrDefault(e => e.Cold.Carrying == cc);
             if (carrier.Id != 0)
             {
-                PutCaptiveDown(world, carrier.Cid, carrier.Slot, cc);
-                entry.Delivered = true;
+                if (originTown is null)
+                {
+                    PutCaptiveDown(world, carrier.Cid, carrier.Slot, cc);
+                    entry.Delivered = true;
+                }
             }
             else if (entry.MobileCageId.Length > 0 && !cc.IsNone
                 && world.Characters.TryResolveNext(cc, out int mcs) && world.Characters.Cold(mcs)?.InWhat == entry.MobileCageId)
@@ -1333,7 +2214,6 @@ public sealed partial class FiefdomSystem
                     world.Fixtures.Release(world, cc, world.Characters.Cold(mcs)!.Faction, jailer: true);
                     entry.Delivered = true;
                 }
-                // Otherwise keep entry.Delivered = false so UnloadMobileCagedCaptivesAtOrigin re-cages them upon arrival back home.
             }
             else
             {
@@ -1346,29 +2226,85 @@ public sealed partial class FiefdomSystem
         else FinishPrisonerConvoy(world, convoy);
     }
 
-    void UnloadMobileCagedCaptivesAtOrigin(World world, PrisonerConvoy convoy, PlayerTown? originTown)
+    void UnloadReturningCaptivesAtOrigin(World world, PrisonerConvoy convoy, PlayerTown? originTown,
+        List<(ulong Id, CharacterId Cid, int Slot, CharacterCold Cold, Vector3 Pos)> escorts)
     {
         var table = world.Characters;
         foreach (var entry in convoy.Captives)
         {
-            if (entry.IsSlave || entry.MobileCageId.Length == 0) continue;
+            if (entry.Delivered) continue;
             var cc = world.LastingIds.Find(new LastingId(entry.CaptiveId));
-            if (cc.IsNone || !table.TryResolveNext(cc, out int cslot) || table.Cold(cslot) is not { IsImprisoned: true } ccold
-                || ccold.InWhat != entry.MobileCageId)
+            if (cc.IsNone || !table.TryResolveNext(cc, out int cslot) || !table.Next[cslot].Alive
+                || table.Cold(cslot) is not { Medical.Dead: false } ccold)
                 continue;
-            var ownerFaction = originTown?.Owner ?? ccold.Faction;
-            world.Fixtures.Release(world, cc, ownerFaction, jailer: true);
-            if (originTown is not null)
+
+            if (entry.IsSlave)
             {
-                foreach (var homeCage in TownCages(world, originTown.Number, originTown.Owner))
+                if (_slaves.TryGetValue(entry.CaptiveId, out var srec))
                 {
-                    if (!FixtureRegistry.IsFree(table, homeCage)) continue;
-                    if (world.Fixtures.Imprison(world, cc, homeCage, prisonTime: 100f))
+                    srec.WorkSite = "";
+                    if (originTown is not null && !ccold.IsImprisoned && ccold.CarriedBy.IsNone
+                        && Vector2.Distance(new(table.Next[cslot].Position.X, table.Next[cslot].Position.Z), Centre(originTown)) <= MathF.Max(originTown.Radius, 200f) + 200f)
                     {
-                        Log($"{originTown.Name}: unloaded returning mobile-caged captive {entry.Name} into home cage {homeCage.Id}");
+                        foreach (var homeCage in TownCages(world, originTown.Number, originTown.Owner))
+                        {
+                            if (!FixtureRegistry.IsFree(table, homeCage) || !CageAllowed(world, homeCage.Id)) continue;
+                            ClearSlaveJobs(world, cslot, ccold);
+                            if (world.Fixtures.Imprison(world, cc, homeCage, prisonTime: 100f))
+                            {
+                                EnsureSingleLockedSlaveShackles(world, originTown.Number, ccold);
+                                srec.CageId = homeCage.Id;
+                                break;
+                            }
+                        }
+                    }
+                }
+                entry.Delivered = true;
+                continue;
+            }
+
+            if (entry.MobileCageId.Length > 0 && ccold.IsImprisoned && ccold.InWhat == entry.MobileCageId)
+            {
+                var ownerFaction = originTown?.Owner ?? ccold.Faction;
+                world.Fixtures.Release(world, cc, ownerFaction, jailer: true);
+                if (originTown is not null)
+                {
+                    foreach (var homeCage in TownCages(world, originTown.Number, originTown.Owner))
+                    {
+                        if (!FixtureRegistry.IsFree(table, homeCage) || !CageAllowed(world, homeCage.Id)) continue;
+                        if (world.Fixtures.Imprison(world, cc, homeCage, prisonTime: 100f))
+                        {
+                            Log($"{originTown.Name}: unloaded returning mobile-caged captive {entry.Name} into home cage {homeCage.Id}");
+                            break;
+                        }
+                    }
+                }
+                entry.Delivered = true;
+                continue;
+            }
+
+            var carrier = escorts.FirstOrDefault(e => e.Cold.Carrying == cc);
+            if (carrier.Id != 0)
+            {
+                bool cagedHome = false;
+                if (originTown is not null
+                    && Vector2.Distance(new(carrier.Pos.X, carrier.Pos.Z), Centre(originTown)) <= MathF.Max(originTown.Radius, 200f) + 200f)
+                {
+                    foreach (var homeCage in TownCages(world, originTown.Number, originTown.Owner))
+                    {
+                        if (!FixtureRegistry.IsFree(table, homeCage) || !CageAllowed(world, homeCage.Id)) continue;
+                        _carry?.LetGo(world, carrier.Slot);
+                        if (world.Fixtures.Imprison(world, cc, homeCage, prisonTime: 100f))
+                        {
+                            Log($"{originTown.Name}: re-caged returning shoulder-carried captive {entry.Name} into home cage {homeCage.Id}");
+                            cagedHome = true;
+                        }
                         break;
                     }
                 }
+                if (!cagedHome && carrier.Cold.Carrying == cc)
+                    PutCaptiveDown(world, carrier.Cid, carrier.Slot, cc);
+                entry.Delivered = true;
             }
         }
     }
@@ -1389,6 +2325,9 @@ public sealed partial class FiefdomSystem
     {
         _prisonerConvoys.Remove(convoy.Serial);
         RebuildConvoyRuntimeCaches();
+        SyncConvoySpeedCaps(world);
+        if (FindTown(world, convoy.OriginTown) is { } ot && TaggedSquad(world, ConvoyRoadTagOf(convoy)) is { Members.Count: > 0 } csq)
+            SendRoadHome(world, ot, convoy.OriginTown, $"Prisoner convoy {convoy.Serial}", csq);
         _dirty = true;
     }
 

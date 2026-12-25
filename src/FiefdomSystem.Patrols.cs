@@ -14,22 +14,22 @@ namespace Fiefdom;
 /// <summary>
 /// Picks the town a Road patrol walks the road to (an empty id: no road, so the patrol stays home).
 /// </summary>
-public sealed record SetPatrolRoad(int Town, int Number, string Road) : SettlerCommand;
+public sealed record SetPatrolRoad(int Town, int Number, string Road) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Puts a Road guard into one of the town's Road patrols by hand (pinned there), or with <paramref name="Number"/> 0 keeps them out of every patrol.
 /// </summary>
-public sealed record SetRoadGuardPatrol(int Town, CharacterId Guard, int Number) : SettlerCommand;
+public sealed record SetRoadGuardPatrol(int Town, CharacterId Guard, int Number) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Splits a town's Road guards evenly over its Road patrols at home, clearing every by-hand placement first.
 /// </summary>
-public sealed record ArrangePatrols(int Town) : SettlerCommand;
+public sealed record ArrangePatrols(int Town) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// The town's policy on raids: whether its Road patrols out on the road come home to help defend it.
 /// </summary>
-public sealed record SetPatrolsDefend(int Town, bool On) : SettlerCommand;
+public sealed record SetPatrolsDefend(int Town, bool On) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Where a Road patrol is: resting at home, walking out to the far town, resting there, walking home, or running home to defend the town.

@@ -10,7 +10,7 @@ namespace Fiefdom;
 /// <paramref name="TownNumber"/> is the settlement's negative town panel number (<c>-(site.Index + 1)</c> when activating, or the active property's
 /// negative number when stopping).
 /// </summary>
-public sealed record SetCityProperty(int TownNumber, bool On) : SimCommand;
+public sealed record SetCityProperty(int TownNumber, bool On) : SimCommand, IPausedCommand;
 
 /// <summary>
 /// Persisted registration of a scoped City Property inside a non-player level settlement (saved in format 44).

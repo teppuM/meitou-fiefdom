@@ -60,6 +60,103 @@ public sealed partial class FiefdomSystem
     const float PorterBoxReach = 36f;
 
     /// <summary>
+    /// Computes a walkable floor destination beside <paramref name="site"/> (staying in the same interior room when indoors) so workers walking to
+    /// wide-footprint buildings such as an Item Furnace or large storage pallet aim at the walkable edge rather than an unwalkable center cutout.
+    /// </summary>
+    Vector3 FindSiteStandSpot(World world, BuildSite site, Vector3 from)
+    {
+        var walk = world.Walkability;
+        float floorY = SafeFloorAt(walk, site.Position);
+        bool indoors = SiteReach.InBuilding(site);
+        float heightLimit = SiteReach.HeightLimit(door: false, inBuilding: indoors);
+        Func<Vector3, bool>? inRoom = null;
+        if (indoors)
+        {
+            string? canonParent = ResolveCanonicalParentKey(world, site);
+            string? nearRoom = walk.InteriorNear(site.Position, 20f) ?? walk.InteriorNear(site.Position, 65f);
+            string? roomId = nearRoom is not null && (nearRoom == site.Parent || nearRoom == canonParent) ? nearRoom : null;
+            if (roomId is not null) inRoom = p => walk.InteriorNear(p, 4f) == roomId;
+        }
+        else if (site.Parent is null)
+        {
+            inRoom = p => walk.InteriorNear(p, 4f) is null;
+        }
+
+        float y0 = walk.GroundHeight(site.Position.X, site.Position.Z, floorY);
+        if (walk.IsOnSurface(site.Position.X, site.Position.Z, floorY) && MathF.Abs(y0 - floorY) < heightLimit)
+        {
+            var center = new Vector3(site.Position.X, y0, site.Position.Z);
+            if (inRoom?.Invoke(center) != false) return center;
+        }
+
+        ReadOnlySpan<float> reaches = [PorterBoxReach, 56f, 80f];
+        foreach (float tryReach in reaches)
+        {
+            var spot = SiteReach.WorkSpot(walk, null, site, floorY, heightLimit, tryReach, from, inRoom);
+            if (spot.X != site.Position.X || spot.Z != site.Position.Z) return spot;
+        }
+        return site.Position;
+    }
+
+    /// <summary>
+    /// True when every 14-unit sample from <paramref name="at2"/> straight into <paramref name="site2"/> lies inside a contiguous navmesh obstacle
+    /// cutout (allowing workers standing flush against any face of a wide building up to 80u radius to operate it without false triggers across open
+    /// floor behind a separate pillar or wall).
+    /// </summary>
+    internal static bool TouchingSiteNavmeshCutout(IWalkability walk, Vector2 at2, Vector2 site2, float floorY)
+    {
+        float dist = Vector2.Distance(at2, site2);
+        if (dist <= PorterBoxReach) return true;
+        if (dist > 80f || walk.IsOnSurface(site2.X, site2.Y, floorY)) return false;
+        Vector2 dir = (site2 - at2) / dist;
+        for (float step = 14f; step < dist; step += 14f)
+        {
+            if (walk.IsOnSurface(at2.X + dir.X * step, at2.Y + dir.Y * step, floorY))
+                return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Whether worker <paramref name="slot"/> has arrived on <paramref name="site"/>'s floor (and room when indoors) within storage/machine reach,
+    /// or flush against <paramref name="site"/>'s outer collision cutout for wide buildings such as an Item Furnace.
+    /// </summary>
+    bool AtSiteStandSpot(World world, int slot, BuildSite site)
+    {
+        var at = world.Characters.Next[slot].Position;
+        var walk = world.Walkability;
+        float floorY = SafeFloorAt(walk, site.Position);
+        bool indoors = SiteReach.InBuilding(site);
+        float heightLimit = SiteReach.HeightLimit(door: false, inBuilding: indoors);
+        if (MathF.Abs(at.Y - floorY) > heightLimit && MathF.Abs(at.Y - site.Position.Y) > heightLimit)
+            return false;
+        if (indoors)
+        {
+            string? canonParent = ResolveCanonicalParentKey(world, site);
+            string? nearRoom = walk.InteriorNear(site.Position, 20f) ?? walk.InteriorNear(site.Position, 65f);
+            string? roomId = nearRoom is not null && (nearRoom == site.Parent || nearRoom == canonParent) ? nearRoom : null;
+            if (roomId is not null && walk.InteriorNear(at, 4f) != roomId)
+                return false;
+        }
+        else if (site.Parent is null && walk.InteriorNear(at, 4f) is not null)
+        {
+            return false;
+        }
+
+        Vector2 at2 = new(at.X, at.Z);
+        Vector2 site2 = new(site.Position.X, site.Position.Z);
+        bool walkEnded = world.Characters.Next[slot].Task != (byte)CharacterTask.GoTo;
+        if (Vector2.Distance(at2, site2) <= (walkEnded ? 50f : PorterBoxReach))
+            return true;
+        if (TouchingSiteNavmeshCutout(walk, at2, site2, floorY))
+            return true;
+        var standSpot = FindSiteStandSpot(world, site, at);
+        if (standSpot.X != site.Position.X || standSpot.Z != site.Position.Z)
+            return Vector2.Distance(at2, new(standSpot.X, standSpot.Z)) <= (walkEnded ? 24f : 16f);
+        return false;
+    }
+
+    /// <summary>
     /// Ticks a hungry person who timed out or could not take a meal is skipped so porters never loop on them.
     /// </summary>
     const int MealSkipTicks = 900;
@@ -402,10 +499,10 @@ public sealed partial class FiefdomSystem
     /// </summary>
     bool IsTidyJunk(GroundItem g, int playerFaction)
     {
-        if (g.Fall is not null || g.Slot is not null || g.Camp is not null) return true;
+        if (g.Slot is not null || g.Camp is not null) return true;
         if (g.OwnedBy >= 0 && g.OwnedBy != playerFaction) return true;
         var item = g.Item;
-        if (item.LockedOn || item.Contents is not null) return true;
+        if (item.ItemFunction == SeveredLimbFunction || item.LockedOn || item.Contents is not null) return true;
         string baseName = BaseNameOf(item.Record);
         string name = baseName.Length > 0 ? baseName : item.Name;
         return name.Contains("Foul ", StringComparison.OrdinalIgnoreCase)
@@ -581,7 +678,8 @@ public sealed partial class FiefdomSystem
     /// Picks the nearest loose ground item in <paramref name="town"/> (or safely outside its gates) that a porter at <paramref name="from"/> with
     /// inventory <paramref name="inv"/> can pick up and store in town stock, skipping junk, claimed items, and items on retry cooldown.
     /// </summary>
-    (int GroundId, string BoxId)? FindGroundItem(World world, PlayerTown town, string key, Vector3 from, Inventory inv, HashSet<int> claimed)
+    (int GroundId, string BoxId)? FindGroundItem(World world, PlayerTown town, string key, Vector3 from, Inventory inv,
+        HashSet<int> claimed, in TownIncineratorGroundFilter incFilter)
     {
         int playerFaction = town.Owner;
         var from2 = new Vector2(from.X, from.Z);
@@ -594,6 +692,7 @@ public sealed partial class FiefdomSystem
             if (claimed.Contains(g.Id)) continue;
             if (_tidySkip.TryGetValue(g.Id, out long until) && until > world.Tick) continue;
             if (IsTidyJunk(g, playerFaction) || !InTownOrNearGate(world, g.Position, town) || !OutsideSpotSafe(world, town, key, g.Position)) continue;
+            if (incFilter.ShouldLeaveForIncinerator(g.Item)) continue;
             if (!HasRoomForItem(inv, g.Item)) continue;
             float d2 = Vector2.DistanceSquared(from2, new(g.Position.X, g.Position.Z));
             if (bestId >= 0 && (d2 > bestDist2 || (d2 == bestDist2 && g.Id >= bestId))) continue;
@@ -633,6 +732,18 @@ public sealed partial class FiefdomSystem
 
         var served = new HashSet<ulong>(_rounds.Values.SelectMany(r => r.To));
         var claimedGround = new HashSet<int>(_rounds.Values.Where(r => r.GroundId > 0).Select(r => r.GroundId));
+        foreach (var ir in _incinerateRounds.Values)
+            if (ir.TargetGroundId >= 0) claimedGround.Add(ir.TargetGroundId);
+        var incFiltersByTown = new Dictionary<string, TownIncineratorGroundFilter>(StringComparer.Ordinal);
+        TownIncineratorGroundFilter GetIncFilter(PlayerTown t, string k)
+        {
+            if (!incFiltersByTown.TryGetValue(k, out var f))
+            {
+                f = BuildTownIncineratorGroundFilter(world, t, k);
+                incFiltersByTown[k] = f;
+            }
+            return f;
+        }
         _runnerStepScratch.Clear();
         foreach (var (rid, rkey) in _runners) _runnerStepScratch.Add((rid, rkey, false, true, true));
         foreach (var (cid, _) in _customJobHolders)
@@ -752,7 +863,8 @@ public sealed partial class FiefdomSystem
                     if (!WakeForDuty(world, c, slot, cold, id)) DecisionSystem.Request(world, slot);
                     continue;
                 }
-                if (!IsCityProperty(town) && FindGroundItem(world, town, key, table.Next[slot].Position, inv, claimedGround) is { } pick)
+                var incFilter = GetIncFilter(town, key);
+                if (!IsCityProperty(town) && FindGroundItem(world, town, key, table.Next[slot].Position, inv, claimedGround, in incFilter) is { } pick)
                 {
                     if (isCustom) CancelLowerRankedDutyRounds(world, id, slot, cold, CustomDutyKind.TidyItems);
                     round = new Round { GroundId = pick.GroundId, TidyBox = pick.BoxId, LastActiveTick = world.Tick };
@@ -771,7 +883,10 @@ public sealed partial class FiefdomSystem
                 continue;
             }
             if (cold.OrderQueue.Front is { Row: TaskType.UseBed }) WakeForDuty(world, c, slot, cold, id);
-            if (cold.Running is { Row: (TaskType)RunnerRow })
+            bool runningRunner = cold.Running is { Row: (TaskType)RunnerRow };
+            bool justArrived = !runningRunner && round.Walking && table.Next[slot].Task == (byte)CharacterTask.Idle
+                && cold.Running is null && !Orders.Holding(cold) && world.Tick - round.LastActiveTick <= SettlerEvery + 15;
+            if (runningRunner || justArrived)
             {
                 round.LastActiveTick = world.Tick;
             }
@@ -846,11 +961,13 @@ public sealed partial class FiefdomSystem
                             string pileRec = item.Record;
                             float pileR2 = PileScoopRadius * PileScoopRadius;
                             var extras = new List<(int Id, bool SameRec, float D2)>();
+                            var pileIncFilter = GetIncFilter(town, key);
                             foreach (var other in world.GroundItems.All)
                             {
                                 if (claimedGround.Contains(other.Id)) continue;
                                 if (_tidySkip.TryGetValue(other.Id, out long skipUntil) && skipUntil > world.Tick) continue;
                                 if (IsTidyJunk(other, town.Owner)) continue;
+                                if (pileIncFilter.ShouldLeaveForIncinerator(other.Item)) continue;
                                 float d2 = Vector2.DistanceSquared(new(other.Position.X, other.Position.Z), new(pilePos.X, pilePos.Z));
                                 if (d2 > pileR2) continue;
                                 if (!InTownOrNearGate(world, other.Position, town) || !OutsideSpotSafe(world, town, key, other.Position)) continue;
@@ -911,7 +1028,7 @@ public sealed partial class FiefdomSystem
                 {
                     _rounds.Remove(id);
                 }
-                else if (Vector2.Distance(new(at.X, at.Z), new(site.Position.X, site.Position.Z)) > PorterBoxReach)
+                else if (!AtSiteStandSpot(world, slot, site))
                 {
                     if (round.WalkStarted > 0 && world.Tick - round.WalkStarted > round.WalkLimit)
                     {
@@ -983,7 +1100,7 @@ public sealed partial class FiefdomSystem
                 }
                 else
                 {
-                    if (Vector2.Distance(new(at.X, at.Z), new(site.Position.X, site.Position.Z)) > PorterBoxReach)
+                    if (!AtSiteStandSpot(world, slot, site))
                     {
                         if (round.WalkStarted > 0 && world.Tick - round.WalkStarted > round.WalkLimit)
                         {
@@ -1098,7 +1215,7 @@ public sealed partial class FiefdomSystem
                 {
                     _rounds.Remove(id);
                 }
-                else if (Vector2.Distance(new(at.X, at.Z), new(site.Position.X, site.Position.Z)) > PorterBoxReach)
+                else if (!AtSiteStandSpot(world, slot, site))
                 {
                     if (round.WalkStarted > 0 && world.Tick - round.WalkStarted > round.WalkLimit)
                     {
@@ -1374,6 +1491,7 @@ public sealed partial class FiefdomSystem
     {
         var table = world.Characters;
         if (table.Cold(slot) is not { LastingId.IsNone: false } cold || !_rounds.TryGetValue(cold.LastingId.Value, out var round)) return;
+        var from = table.Next[slot].Position;
         Vector3 point;
         string what;
         if (round.GroundId > 0 && world.GroundItems.Find(round.GroundId) is { } ground)
@@ -1383,17 +1501,17 @@ public sealed partial class FiefdomSystem
         }
         else if (round.SupplyBox is { } supply && world.Buildings.Find(supply) is { } supplySite)
         {
-            point = supplySite.Position;
+            point = FindSiteStandSpot(world, supplySite, from);
             what = supplySite.Name;
         }
         else if (round.TidyBox is { } tidyBox && world.Buildings.Find(tidyBox) is { } tidySite)
         {
-            point = tidySite.Position;
+            point = FindSiteStandSpot(world, tidySite, from);
             what = tidySite.Name;
         }
         else if (round.Box is { } box && world.Buildings.Find(box) is { } site)
         {
-            point = site.Position;
+            point = FindSiteStandSpot(world, site, from);
             what = site.Name;
         }
         else if (round.To.Count > 0 && world.LastingIds.Find(new LastingId(round.To[0])) is { IsNone: false } to && table.TryResolveNext(to, out int ts))
@@ -1411,7 +1529,6 @@ public sealed partial class FiefdomSystem
         if (round.WalkStarted == 0)
         {
             round.WalkStarted = world.Tick;
-            var from = table.Next[slot].Position;
             round.WalkLimit = TidyWalkTimeoutTicks + (long)(TidyTicksPerUnit * Vector2.Distance(new(from.X, from.Z), new(point.X, point.Z)));
         }
         Log($"{cold.Name}: porter walk to {what}: {result}");

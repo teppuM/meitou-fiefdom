@@ -155,6 +155,7 @@ public sealed partial class FiefdomSystem
             bool inActiveDutyOrTravel = tag.StartsWith(ShopTag, StringComparison.Ordinal)
                 || tag.StartsWith(RoadTag, StringComparison.Ordinal)
                 || tag.StartsWith(PatrolRoadTag, StringComparison.Ordinal)
+                || tag.StartsWith(ConvoyRoadTag, StringComparison.Ordinal)
                 || tag.StartsWith(RelocateTag, StringComparison.Ordinal);
 
             if (inActiveDutyOrTravel)

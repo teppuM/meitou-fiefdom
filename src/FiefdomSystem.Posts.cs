@@ -113,43 +113,43 @@ public readonly record struct GivenJob(TaskType Type, string Site);
 /// Puts someone on a line of work (the same furniture in the same building): <paramref name="Character"/>, or with none the first resident
 /// without a post.
 /// </summary>
-public sealed record AddWorker(int Town, string Line, CharacterId Character) : SettlerCommand;
+public sealed record AddWorker(int Town, string Line, CharacterId Character) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Takes the most recently added worker off a line of work.
 /// </summary>
-public sealed record RemoveWorker(int Town, string Line) : SettlerCommand;
+public sealed record RemoveWorker(int Town, string Line) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Sets the hours a line of work keeps; its workers' shifts follow, and any who no longer fit lose the post.
 /// </summary>
-public sealed record SetLineHours(int Town, string Line, Hours Hours) : SettlerCommand;
+public sealed record SetLineHours(int Town, string Line, Hours Hours) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Sets how many may work a line of work on each shift, from 0 (closed) up to its furniture's places; -1 takes the limit off. Workers past the
 /// new number lose the post, and nothing that fills posts (the steward, the fill button, the mining duty, covering similar work) goes past it.
 /// </summary>
-public sealed record SetLinePlaces(int Town, string Line, int Places) : SettlerCommand;
+public sealed record SetLinePlaces(int Town, string Line, int Places) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Hides or restores a work line in the Work tab. Hidden lines are skipped by automatic staffing while current manual workers keep working.
 /// </summary>
-public sealed record SetLineHidden(int Town, string Line, bool Hidden) : SettlerCommand;
+public sealed record SetLineHidden(int Town, string Line, bool Hidden) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Puts every resident of the town without a post on the first line with a place free.
 /// </summary>
-public sealed record PutIdleToWork(int Town) : SettlerCommand;
+public sealed record PutIdleToWork(int Town) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Puts a resident of the town on a post (a work machine or turret of the town with a place free on the shift).
 /// </summary>
-public sealed record AssignPost(int Town, CharacterId Character, string Site, int Offer = 0) : SettlerCommand;
+public sealed record AssignPost(int Town, CharacterId Character, string Site, int Offer = 0) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Takes a resident off their post.
 /// </summary>
-public sealed record ClearPost(CharacterId Character) : SettlerCommand
+public sealed record ClearPost(CharacterId Character) : SettlerCommand, IPausedCommand
 {
     /// <summary>Optional lasting id fallback when unassigning an unloaded/missing resident.</summary>
     public ulong LastingId { get; init; }
@@ -158,7 +158,7 @@ public sealed record ClearPost(CharacterId Character) : SettlerCommand
 /// <summary>
 /// Changes the shift of a resident's post.
 /// </summary>
-public sealed record SetShift(CharacterId Character, Shift Shift) : SettlerCommand;
+public sealed record SetShift(CharacterId Character, Shift Shift) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// For testing: every resident of the town without a post takes an open one.
@@ -480,7 +480,7 @@ public sealed partial class FiefdomSystem
     string? LineOf(World world, PostHolder holder) =>
         holder.Site.Length == 0 && holder.CustomKind is not null ? TownCustomLineKey(holder.CustomKind, holder.Town)
         : world.Buildings.Find(holder.Site) is { } site ? LineOf(site, holder.Offer, holder.CustomKind)
-        : ProductionSystem.IsNatural(holder.Site) && FindTown(world, holder.Town) is { } ntown && !IsCityProperty(ntown) && TryMakeNaturalSite(holder.Site, ntown, out var nsite)
+        : ProductionSystem.IsNatural(holder.Site) && FindTown(world, holder.Town) is { } ntown && !IsCityProperty(ntown) && TryMakeNaturalSite(world, holder.Site, ntown, out var nsite)
             ? LineOf(nsite, holder.Offer, holder.CustomKind)
         : null;
 
@@ -754,9 +754,28 @@ public sealed partial class FiefdomSystem
         }
 
         bool isMerchantLine = line.StartsWith(ShopLine, StringComparison.Ordinal);
-        foreach (var post in PostsOf(world, town.Number))
+        var linePosts = new List<WorkPost>();
+        bool anyMine = false;
+        foreach (var p in PostsOf(world, town.Number))
         {
-            if (LineOf(post) != line) continue;
+            if (LineOf(p) != line) continue;
+            linePosts.Add(p);
+            if (!anyMine && p.Kind == PostKind.Machine
+                && world.Machines.Find(p.Site.Id) is { Data.Function: MachineData.MineFunction or MachineData.NaturalMineFunction })
+                anyMine = true;
+        }
+        if (anyMine && linePosts.Count > 1)
+        {
+            linePosts.Sort((a, b) =>
+            {
+                float ya = world.Machines.Find(a.Site.Id)?.Yield ?? 0f;
+                float yb = world.Machines.Find(b.Site.Id)?.Yield ?? 0f;
+                int cmp = yb.CompareTo(ya);
+                return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.Site.Id, b.Site.Id);
+            });
+        }
+        foreach (var post in linePosts)
+        {
             var fallback = FiefdomApi.FindJobKind(post.CustomKind)?.DefaultHours ?? Hours.DayAndNight;
             var hours = HoursOf(key, line, fallback);
             if (FreeShift(world, key, post, hours, id) is not { } shift) continue;
@@ -1371,35 +1390,51 @@ public sealed partial class FiefdomSystem
         return false;
     }
 
+    bool IsNaturalFoliageLine(World world, int townNumber, string line)
+    {
+        bool sawAny = false;
+        foreach (var post in PostsOf(world, townNumber))
+        {
+            if (LineOf(post) != line) continue;
+            sawAny = true;
+            if (!ProductionSystem.IsNatural(post.Site.Id) && !IsFoliageResourceRecord(post.Site.Record))
+                return false;
+        }
+        return sawAny;
+    }
+
     string? BestOpenWorkFor(World world, PlayerTown town, TownState state, ulong idleId)
     {
         var roleLines = OpenAutoStaffRoleLines(world, town, state);
         string? bestLine = null;
-        bool bestBase = false;
+        int bestTier = -1;
         float bestScore = float.MinValue;
 
-        void Consider(string line, bool isBase)
+        void Consider(string line, int tier)
         {
             if (!LineHasOpenSlotFor(world, town, state, line, idleId, out _)) return;
             float score = ScoreResidentForWorkLine(world, town, state.Key, line, idleId);
             if (bestLine is null
-                || (isBase && !bestBase)
-                || (isBase == bestBase && (score > bestScore + 0.01f
+                || tier > bestTier
+                || (tier == bestTier && (score > bestScore + 0.01f
                     || (MathF.Abs(score - bestScore) <= 0.01f && StringComparer.Ordinal.Compare(line, bestLine) < 0))))
             {
                 bestLine = line;
-                bestBase = isBase;
+                bestTier = tier;
                 bestScore = score;
             }
         }
 
-        foreach (string rl in roleLines) Consider(rl, isBase: true);
+        foreach (string rl in roleLines) Consider(rl, tier: 2);
         var postLines = new HashSet<string>(StringComparer.Ordinal);
         foreach (var post in PostsOf(world, town.Number))
-            if (postLines.Add(LineOf(post))) Consider(LineOf(post), isBase: false);
+        {
+            string pl = LineOf(post);
+            if (postLines.Add(pl)) Consider(pl, tier: IsNaturalFoliageLine(world, town.Number, pl) ? 0 : 1);
+        }
         foreach (var def in _customJobs.Values)
             if (def.Town == state.Key && def.StewardFills && def.Duties.Count > 0)
-                Consider(CustomJobLine + def.Id, isBase: false);
+                Consider(CustomJobLine + def.Id, tier: 1);
 
         return bestLine;
     }
@@ -1415,24 +1450,24 @@ public sealed partial class FiefdomSystem
         while (remaining.Count > 0)
         {
             var roleLines = OpenAutoStaffRoleLines(world, town, state);
-            var candidateLines = new List<(string Line, bool IsBase)>(roleLines.Count + 16);
-            foreach (string rl in roleLines) candidateLines.Add((rl, true));
+            var candidateLines = new List<(string Line, int Tier)>(roleLines.Count + 16);
+            foreach (string rl in roleLines) candidateLines.Add((rl, 2));
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var post in PostsOf(world, town.Number))
             {
                 string pl = LineOf(post);
-                if (seen.Add(pl)) candidateLines.Add((pl, false));
+                if (seen.Add(pl)) candidateLines.Add((pl, IsNaturalFoliageLine(world, town.Number, pl) ? 0 : 1));
             }
             foreach (var def in _customJobs.Values)
                 if (def.Town == key && def.StewardFills && def.Duties.Count > 0)
-                    candidateLines.Add((CustomJobLine + def.Id, false));
+                    candidateLines.Add((CustomJobLine + def.Id, 1));
             if (candidateLines.Count == 0) break;
 
             ulong bestId = 0;
             string? bestLine = null;
-            bool bestBase = false;
+            int bestTier = -1;
             float bestScore = float.MinValue;
-            foreach (var (line, isBase) in candidateLines)
+            foreach (var (line, tier) in candidateLines)
             {
                 foreach (ulong rid in remaining)
                 {
@@ -1443,14 +1478,14 @@ public sealed partial class FiefdomSystem
                     }
                     float score = ScoreResidentForWorkLine(world, town, key, line, rid);
                     if (bestLine is null
-                        || (isBase && !bestBase)
-                        || (isBase == bestBase && (score > bestScore + 0.01f
+                        || tier > bestTier
+                        || (tier == bestTier && (score > bestScore + 0.01f
                             || (MathF.Abs(score - bestScore) <= 0.01f && (StringComparer.Ordinal.Compare(line, bestLine) < 0
                                 || (line == bestLine && rid < bestId))))))
                     {
                         bestId = rid;
                         bestLine = line;
-                        bestBase = isBase;
+                        bestTier = tier;
                         bestScore = score;
                     }
                 }
@@ -1527,7 +1562,7 @@ public sealed partial class FiefdomSystem
         if (townObj is not null && !isCity)
         {
             foreach (var m in widx.UnboundOperableMachines)
-                if (IsAssignableWorkMachine(m.Data) && TryMakeNaturalSite(m.Site, townObj, out var natural))
+                if (IsAssignableWorkMachine(m.Data) && TryMakeNaturalSite(world, m.Site, townObj, out var natural))
                     yield return new WorkPost(natural, PostKind.Machine, Math.Max(1, m.Data.MaxOperators), Cover: CoverOf(m.Data));
         }
         foreach (var (m, site) in bucket.CompleteMachines)
@@ -2138,13 +2173,13 @@ public sealed partial class FiefdomSystem
             else
             {
                 peers.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Site.Id, b.Site.Id));
-            }
-            int offset = holderId != 0 ? (int)(Rng.Hash(world.Seed, holderId, RollPurpose, 0xC07E5UL) % (ulong)peers.Count) : 0;
-            if (offset > 0)
-            {
-                var rotated = new List<WorkPost>(peers.Count);
-                for (int i = 0; i < peers.Count; i++) rotated.Add(peers[(offset + i) % peers.Count]);
-                peers = rotated;
+                int offset = holderId != 0 ? (int)(Rng.Hash(world.Seed, holderId, RollPurpose, 0xC07E5UL) % (ulong)peers.Count) : 0;
+                if (offset > 0)
+                {
+                    var rotated = new List<WorkPost>(peers.Count);
+                    for (int i = 0; i < peers.Count; i++) rotated.Add(peers[(offset + i) % peers.Count]);
+                    peers = rotated;
+                }
             }
         }
         foreach (var other in peers)
@@ -2175,7 +2210,7 @@ public sealed partial class FiefdomSystem
                 }
             }
             if (ownMachine is not null && (ownMachine.Data.Farm is not null || ownMachine.Data.IsCrafting
-                || (ownMachine.Data.IsProductionBuilding && !ownMachine.Data.IsAutomatic
+                || ((ownMachine.Data.IsProductionBuilding || ownMachine.Data.Function == MachineData.NaturalMineFunction) && !ownMachine.Data.IsAutomatic
                     && ownMachine.Data.Function is not (MachineData.ResourceStorageFunction or MachineData.GeneralStorageFunction or MachineData.ItemFurnaceFunction or MachineData.ResearchFunction))))
             {
                 var storageSites = new List<string>();
@@ -2639,10 +2674,15 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// A building's name, or "building" when it is gone.
     /// </summary>
-    bool TryMakeNaturalSite(string siteId, PlayerTown town, out BuildSite site)
+    bool TryMakeNaturalSite(World world, string siteId, PlayerTown town, out BuildSite site)
     {
         site = null!;
         if (!ProductionSystem.IsNatural(siteId) || ProductionSystem.NaturalRecord(siteId) is not { } record) return false;
+        if (_production is not null)
+        {
+            string canon = EngineHooks.CanonicalSiteId(_production, world, siteId);
+            if (!string.Equals(canon, siteId, StringComparison.Ordinal)) return false;
+        }
         int at = siteId.LastIndexOf('@');
         if (at < 0) return false;
         var parts = siteId[(at + 1)..].Split(',');
@@ -2651,9 +2691,14 @@ public sealed partial class FiefdomSystem
             || !float.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float y)
             || !float.TryParse(parts[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float z))
             return false;
-        var centre = Centre(town);
-        float dx = x - centre.X, dz = z - centre.Y;
-        if (dx * dx + dz * dz > town.Radius * town.Radius) return false;
+        if (!NaturalRockBelongsToTown(world, town, x, z)) return false;
+
+        if (_production is not null && EngineHooks.ResolveNaturalSite(_production, siteId) is { } resolved)
+        {
+            if (RockBlockedByExistingTown(world, town, resolved.Owner, resolved.Town, x, z)) return false;
+            site = resolved;
+            return true;
+        }
 
         string name = _data.Db.Find(record)?.Name ?? "Resource";
         site = new BuildSite

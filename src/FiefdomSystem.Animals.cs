@@ -71,16 +71,16 @@ public sealed class TownAnimal
 }
 
 /// <summary>Sets a town's separate animal cap (0: no animals).</summary>
-public sealed record SetAnimalCap(int Town, int Cap) : SettlerCommand;
+public sealed record SetAnimalCap(int Town, int Cap) : SettlerCommand, IPausedCommand;
 
 /// <summary>Assigns a settled town animal to a role (or clears its role back to Free).</summary>
-public sealed record SetAnimalRole(int Town, CharacterId Animal, AnimalRole Role, string Site = "", int JobType = 0) : SettlerCommand;
+public sealed record SetAnimalRole(int Town, CharacterId Animal, AnimalRole Role, string Site = "", int JobType = 0) : SettlerCommand, IPausedCommand;
 
 /// <summary>Returns a player-settled town animal back to a controllable player squad.</summary>
-public sealed record ReclaimAnimal(CharacterId Animal) : SettlerCommand;
+public sealed record ReclaimAnimal(CharacterId Animal) : SettlerCommand, IPausedCommand;
 
 /// <summary>Dismisses a settled town animal from the town and player faction.</summary>
-public sealed record EvictAnimal(CharacterId Animal) : SettlerCommand;
+public sealed record EvictAnimal(CharacterId Animal) : SettlerCommand, IPausedCommand;
 
 /// <summary>For testing: spawns a live Pack Bull in the player's squad right inside the town so town animals can be tested headlessly.</summary>
 public sealed record SpawnTestAnimal(int Town, string CharacterRecord = "41790-gamedata.base") : SettlerCommand;
@@ -1122,12 +1122,15 @@ public sealed partial class FiefdomSystem
         return town.Position;
     }
 
-    void OrderAnimalTetherWalk(World world, PlayerTown town, ulong id, CharacterId c, int slot, CharacterCold cold, Vector3 apos, Vector3 goal, bool breakCombat)
+    void OrderAnimalTetherWalk(World world, PlayerTown town, ulong id, CharacterId c, int slot, CharacterCold cold, Vector3 apos, Vector3 goal, bool breakCombat, bool pastPerimeter = true)
     {
-        if (!cold.InCombat && world.Characters.Next[slot].Task == (byte)CharacterTask.GoTo && cold.WalkEnd == WalkEnd.None && cold.OrderQueue.Front is { IsMove: true })
+        byte curTask = world.Characters.Next[slot].Task;
+        if (!cold.InCombat && curTask == (byte)CharacterTask.GoTo && cold.WalkEnd == WalkEnd.None && cold.OrderQueue.Front is { IsMove: true })
             return;
-        if (!cold.InCombat && (world.Characters.Next[slot].Task is (byte)CharacterTask.Treat or (byte)CharacterTask.PickUp or (byte)CharacterTask.PutDown
-            || cold.Running is { Row: TaskType.AquireFoodAtHomebase or TaskType.GrabOneFood }))
+        if (!cold.InCombat && curTask is (byte)CharacterTask.Treat or (byte)CharacterTask.PickUp or (byte)CharacterTask.PutDown)
+            return;
+        if (!cold.InCombat && !pastPerimeter && curTask != (byte)CharacterTask.Idle
+            && cold.Running is { Row: TaskType.AquireFoodAtHomebase or TaskType.GrabOneFood })
             return;
         bool hasRec = _animalTetherWalk.TryGetValue(id, out var rec);
         if (hasRec && world.Tick >= rec.Tick && world.Tick - rec.Tick < 150) return;
@@ -1136,7 +1139,8 @@ public sealed partial class FiefdomSystem
         if (breakCombat && cold.InCombat)
             TaskStart.End(world, slot, TaskEnd.Stopped);
         world.GiveOrder(c, TaskType.MoveCusOrdered, point: step);
-        _animalTetherWalk[id] = (world.Tick, retries, step);
+        var recordedTarget = cold.OrderQueue.Front is { IsMove: true } front ? front.Point : step;
+        _animalTetherWalk[id] = (world.Tick, retries, recordedTarget);
     }
 
     /// <summary>Periodic animal role driver: keeps Guard, Pack, CaravanGuard, and ModJob town animals on their assignments.</summary>
@@ -1193,11 +1197,11 @@ public sealed partial class FiefdomSystem
                     float combatRecall = freeTown.Radius + 90f;
                     float driftRadius = MathF.Max(120f, freeTown.Radius * 0.72f);
                     if (dist > combatRecall)
-                        OrderAnimalTetherWalk(world, freeTown, id, c, slot, cold, apos, FindAnimalHomeAnchorSpot(world, freeTown), breakCombat: true);
+                        OrderAnimalTetherWalk(world, freeTown, id, c, slot, cold, apos, FindAnimalHomeAnchorSpot(world, freeTown), breakCombat: true, pastPerimeter: true);
                     else if (dist > hardLeash && !cold.InCombat)
-                        OrderAnimalTetherWalk(world, freeTown, id, c, slot, cold, apos, FindAnimalHomeAnchorSpot(world, freeTown), breakCombat: false);
+                        OrderAnimalTetherWalk(world, freeTown, id, c, slot, cold, apos, FindAnimalHomeAnchorSpot(world, freeTown), breakCombat: false, pastPerimeter: true);
                     else if (dist > driftRadius && !cold.InCombat && table.Next[slot].Task is (byte)CharacterTask.Idle or (byte)CharacterTask.Wander)
-                        OrderAnimalTetherWalk(world, freeTown, id, c, slot, cold, apos, FindAnimalHomeAnchorSpot(world, freeTown), breakCombat: false);
+                        OrderAnimalTetherWalk(world, freeTown, id, c, slot, cold, apos, FindAnimalHomeAnchorSpot(world, freeTown), breakCombat: false, pastPerimeter: false);
                     else if (dist <= driftRadius)
                         _animalTetherWalk.Remove(id);
                 }

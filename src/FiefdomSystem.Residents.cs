@@ -54,6 +54,7 @@ public sealed partial class FiefdomSystem
     {
         if (_relocations.ContainsKey(id)) return true;
         if (_traderTrips.ContainsKey(id)) return true;
+        if (IsInPrisonerConvoy(id)) return true;
         if (FindTown(world, townKey) is not { } town) return false;
         if (CaravanOfGuard(id) is { } cv && CaravanAway(world, cv, town)) return true;
         if (PatrolLedBy(id) is { } lp && PatrolAway(world, lp, town)) return true;

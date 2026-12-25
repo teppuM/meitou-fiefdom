@@ -35,13 +35,13 @@ public enum Goods : byte
 /// Sets what kinds of goods a shop counter in a Fiefdom town sells. Changing a staffed shop's goods wipes its current stock so new goods trickle
 /// in slowly from baseline.
 /// </summary>
-public sealed record SetSells(string Site, Goods Goods) : SettlerCommand;
+public sealed record SetSells(string Site, Goods Goods) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Sets whether the merchant at shop counter <paramref name="Site"/> buys excess goods from town stock at wholesale to resell to visitors
 /// (default off: stocks only from outside and never touches town stock).
 /// </summary>
-public sealed record SetBuySurplus(string Site, bool On) : SettlerCommand;
+public sealed record SetBuySurplus(string Site, bool On) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Per-counter merchant shop state (saved in format 12): whether the merchant buys town surplus, when the next outside stock trickle is due, and

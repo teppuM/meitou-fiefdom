@@ -13,7 +13,7 @@ namespace Fiefdom;
 /// <summary>
 /// Marks or unmarks a piece of cosmetic furniture (<paramref name="Site"/>) as a Fiefdom work post.
 /// </summary>
-public sealed record SetCosmeticPost(string Site, bool On) : SimCommand;
+public sealed record SetCosmeticPost(string Site, bool On) : SimCommand, IPausedCommand;
 
 public sealed partial class FiefdomSystem
 {
@@ -51,12 +51,20 @@ public sealed partial class FiefdomSystem
     /// </summary>
     bool CanBeCosmeticPost(World world, BuildSite site)
     {
-        if (!site.Complete || !IsHumanFaction(world, site.Owner)) return false;
-        if (!CosmeticRecords.Contains(site.Record)) return false;
-        if (world.Machines.Find(site.Id) is not null) return false;
-        if (world.Fixtures.Find(site.Id) is { Kind: FixtureKind.Bed or FixtureKind.Cage }) return false;
+        if (!site.Complete || site.Destroyed || !CosmeticRecords.Contains(site.Record) || !IsHumanFaction(world, site.Owner)) return false;
+        if (world.Machines.Find(site.Id) is { } m && FiefdomMod.IsNonCosmeticMachine(m.Data)) return false;
+        if (HasBedOrCageFixture(world, site.Id)) return false;
         if (TownOf(world, site) < 0 && string.IsNullOrEmpty(site.Parent)) return false;
         return true;
+    }
+
+    static bool HasBedOrCageFixture(World world, string siteId)
+    {
+        if (world.Fixtures.Find(siteId + "@bed0") is { Kind: FixtureKind.Bed or FixtureKind.Cage }) return true;
+        if (world.Fixtures.Find(siteId) is { Kind: FixtureKind.Bed or FixtureKind.Cage }) return true;
+        foreach (var fix in world.Fixtures.OfBuilding(siteId))
+            if (fix.Kind is FixtureKind.Bed or FixtureKind.Cage) return true;
+        return false;
     }
 
     /// <summary>

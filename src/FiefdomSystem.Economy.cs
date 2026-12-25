@@ -18,7 +18,7 @@ public enum TownEconomyField : byte
 /// Sets or resets one per-town economic rate override (worker wage per shift, guard wage per day, or inn bed price per night).
 /// Pass <see langword="null"/> for <paramref name="Value"/> to reset back to the global mod setting.
 /// </summary>
-public sealed record SetTownEconomy(int Town, TownEconomyField Field, int? Value) : SimCommand;
+public sealed record SetTownEconomy(int Town, TownEconomyField Field, int? Value) : SimCommand, IPausedCommand;
 
 /// <summary>
 /// Sentiment tier for a town's economic rate compared against its baseline or town fair ceiling, used for UI color coding and tooltips.

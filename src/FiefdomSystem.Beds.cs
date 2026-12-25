@@ -15,17 +15,17 @@ namespace Fiefdom;
 /// Forbids or allows a bed for Fiefdom town use (excluded from usable bed counts and blocked for residents, guards, visitors, and healing).
 /// Any specific bed assignment hibernates while forbidden and returns when allowed again.
 /// </summary>
-public sealed record SetBedForbidden(string Site, bool Forbidden) : SimCommand;
+public sealed record SetBedForbidden(string Site, bool Forbidden) : SimCommand, IPausedCommand;
 
 /// <summary>
 /// Toggles a non-robot, non-animal town resident in a regular bed's specific assignment list.
 /// </summary>
-public sealed record ToggleBedOwner(string Site, ulong ResidentId) : SimCommand;
+public sealed record ToggleBedOwner(string Site, ulong ResidentId) : SimCommand, IPausedCommand;
 
 /// <summary>
 /// Clears all specific resident assignments on a regular bed so any eligible town resident may use it.
 /// </summary>
-public sealed record ClearBedOwners(string Site) : SimCommand;
+public sealed record ClearBedOwners(string Site) : SimCommand, IPausedCommand;
 
 /// <summary>
 /// One bed in a Fiefdom town, for its building panel buttons and the Residents -&gt; Homes bed list.

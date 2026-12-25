@@ -1129,9 +1129,7 @@ public sealed class FiefdomMod : IMod
                 if (machine.Function == Meitou.Data.World.ObjectRanges.TurretFunction) turrets.Add(build.Id);
             }
             if ((build.IsInteriorFurniture || build.IsExteriorFurniture) && !build.IsDoor && !build.IsNode
-                && (machine is null || (!machine.IsStorage && !machine.Operable
-                    && machine.Function != FiefdomSystem.ShopCounterFunction
-                    && machine.Function != Meitou.Data.World.ObjectRanges.TurretFunction)))
+                && (machine is null || !IsNonCosmeticMachine(machine)))
             {
                 cosmetic.Add(build.Id);
             }
@@ -1145,6 +1143,30 @@ public sealed class FiefdomMod : IMod
         FiefdomSystem.SeatRecords = seats;
         FiefdomSystem.TurretRecords = turrets;
     }
+
+    /// <summary>
+    /// Returns true when <paramref name="machine"/> is a functional workstation, storage box, furnace, corpse furnace, shop counter, turret,
+    /// generator, battery, rain collector, training dummy, bed, skeleton repair bed, cage, or gate rather than decorative furniture (such as
+    /// chairs, stools, benches, thrones, tables, and lamps, which MeitouClient also registers in <c>world.Machines</c>).
+    /// </summary>
+    internal static bool IsNonCosmeticMachine(MachineData machine) =>
+        machine.IsStorage
+        || machine.Operable
+        || machine.IsFurnace
+        || machine.PowerCapacity > 0
+        || machine.PowerOutput > 0
+        || machine.Function is MachineData.GeneratorFunction
+            or 6  // BF_BED
+            or MachineData.TrainingFunction
+            or 8  // BF_CAGE
+            or FiefdomSystem.ShopCounterFunction
+            or 11 // BF_CORPSE_DISPOSAL
+            or Meitou.Data.World.ObjectRanges.TurretFunction
+            or MachineData.ItemFurnaceFunction
+            or 21 // BF_GATE
+            or MachineData.BatteryFunction
+            or 25 // BF_SKELETON_BED
+            or MachineData.RainCollectorFunction;
 
     /// <summary>
     /// A building with an inside that is not furniture, a node, or a wall piece other than a gate.

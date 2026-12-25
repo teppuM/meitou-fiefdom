@@ -922,19 +922,16 @@ public sealed partial class FiefdomSystem
             ? "City locals and passing travelers shop at indoor public counters."
             : VisitorDrawSummary(world, town);
         List<DisposalBoxOption> disposalOptions = [];
-        if (!isCity)
+        foreach (var (m, site) in GetWorldIndex(world).ForTown(town.Number).CompleteMachines)
         {
-            foreach (var (m, site) in GetWorldIndex(world).ForTown(town.Number).CompleteMachines)
-            {
-                if (!m.Data.IsStorage || IsArmory(site) || m.Data.ItemTypeLimit == Meitou.Data.Fcs.FcsRecordType.Building) continue;
-                disposalOptions.Add(new DisposalBoxOption(site.Id, EngineHooks.SiteDisplayName(site), IsDisposalBox(site.Id)));
-            }
-            disposalOptions.Sort(static (a, b) =>
-            {
-                int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
-                return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.SiteId, b.SiteId);
-            });
+            if (!m.Data.IsStorage || IsArmory(site) || m.Data.ItemTypeLimit == Meitou.Data.Fcs.FcsRecordType.Building) continue;
+            disposalOptions.Add(new DisposalBoxOption(site.Id, EngineHooks.SiteDisplayName(site), IsDisposalBox(site.Id)));
         }
+        disposalOptions.Sort(static (a, b) =>
+        {
+            int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
+            return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.SiteId, b.SiteId);
+        });
         return new TownView(town.Number, town.Name, region?.Name ?? "unknown", state.Open, state.Cap, state.Pace, state.AllowHarmed,
             region is { Harms.Count: > 0 } ? string.Join(", ", region.Harms.Select(SettlerData.NameOf)) : "",
             races, steward, note, pull, reasons, NextGroupText(world, state, groups.Count > 0, homes.Count > 0, free, residents, pull, anyCandidate, wouldFitWithBeds), residents,

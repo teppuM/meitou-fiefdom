@@ -37,17 +37,17 @@ public enum Living : byte
 /// Sets who lives in the player's building <paramref name="Site"/>: residents, guards, guests or nobody the town places. Automatically
 /// relocates existing residents or guards into other homes or guardhouses with room, or refuses cleanly when not enough room exists.
 /// </summary>
-public sealed record SetLiving(string Site, Living Living) : SimCommand;
+public sealed record SetLiving(string Site, Living Living) : SimCommand, IPausedCommand;
 
 /// <summary>
 /// Sets a guardhouse's duty: watching the gates (<paramref name="Gate"/>) or patrolling the town.
 /// </summary>
-public sealed record SetDuty(string Site, bool Gate) : SettlerCommand;
+public sealed record SetDuty(string Site, bool Gate) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// Sends one guard back to live as a resident (in a home with a free bed).
 /// </summary>
-public sealed record ReleaseGuard(CharacterId Character) : SettlerCommand
+public sealed record ReleaseGuard(CharacterId Character) : SettlerCommand, IPausedCommand
 {
     /// <summary>Optional lasting id fallback when taking an unloaded/missing guard off duty.</summary>
     public ulong LastingId { get; init; }
@@ -56,7 +56,7 @@ public sealed record ReleaseGuard(CharacterId Character) : SettlerCommand
 /// <summary>
 /// Appoints <paramref name="Character"/> as the guard captain of <paramref name="Town"/> (or clears the captain when <see cref="CharacterId.None"/>).
 /// </summary>
-public sealed record AppointCaptain(int Town, CharacterId Character) : SettlerCommand;
+public sealed record AppointCaptain(int Town, CharacterId Character) : SettlerCommand, IPausedCommand;
 
 /// <summary>
 /// One guardhouse of a town: its building, its beds, its duty and the guard squads living there (Fiefdom's own plus any lent guard squads).
@@ -679,6 +679,7 @@ public sealed partial class FiefdomSystem
     List<Guardhouse> Guardhouses(World world, PlayerTown town)
     {
         var houses = new List<Guardhouse>();
+        var table = world.Characters;
         foreach (var (id, rules) in _rules)
         {
             if ((rules & BuildingRule.Guards) == 0 || world.Buildings.Find(id) is not { Complete: true, Destroyed: false, Ruined: false } site) continue;
@@ -693,6 +694,23 @@ public sealed partial class FiefdomSystem
                 GiveTownSquadOptions(world, squad, IsLentSquad(squad.Id) ? "lent guard" : "guard");
             }
             houses.Add(house);
+        }
+        if (houses.Count > 0)
+        {
+            foreach (var (rid, r) in _residents)
+            {
+                if (r.Home.Length == 0 || !IsGuardOrCustomGuard(rid)) continue;
+                if (houses.Find(h => h.Site.Id == r.Home) is not { } house) continue;
+                var c = world.LastingIds.Find(new LastingId(rid));
+                if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive
+                    || table.Cold(slot) is not { } cold) continue;
+                bool alreadyCounted = false;
+                for (int i = 0; i < house.Squads.Count; i++)
+                    if (house.Squads[i].Id == cold.SquadId) { alreadyCounted = true; break; }
+                if (alreadyCounted) continue;
+                house.Members++;
+                if (!IsRobot(cold)) house.BedUsers++;
+            }
         }
         return houses;
     }
@@ -1755,10 +1773,11 @@ public sealed partial class FiefdomSystem
         var table = world.Characters;
         foreach (var (id, r) in _residents.ToList())
         {
-            if (!IsGuardOrCustomGuard(id)) continue;
+            if (!IsGuardOrCustomGuard(id) || IsInPrisonerConvoy(id)) continue;
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive
-                || table.Cold(slot) is not { } cold || !IsHumanMember(world, cold)) continue;
+                || table.Cold(slot) is not { } cold || !IsHumanMember(world, cold)
+                || InRoadSquad(world, cold.SquadId)) continue;
             if (FindTown(world, r.Town) is not { } town) continue;
 
             bool robot = IsRobot(cold);

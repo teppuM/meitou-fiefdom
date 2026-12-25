@@ -179,6 +179,8 @@ public sealed partial class FiefdomSystem
             return $"Fill: {siteName}";
         return d.Kind switch
         {
+            CustomDutyKind.OperateMachine when world.Machines.Find(d.Site) is { Data.Function: MachineData.MineFunction or MachineData.NaturalMineFunction, Yield: > 0f } mm
+                => $"Operate: {siteName} ({MathF.Round(mm.Yield * 100f):0}%)",
             CustomDutyKind.OperateMachine => $"Operate: {siteName}",
             CustomDutyKind.ManTurret => $"Turret: {siteName}",
             CustomDutyKind.GuardGate => $"Guard gate: {siteName}",
@@ -624,9 +626,10 @@ public sealed partial class FiefdomSystem
 
     void MoveCustomWorkerToGuardSquad(World world, PlayerTown town, ulong id)
     {
-        if (!_residents.TryGetValue(id, out var res)) return;
+        if (IsInPrisonerConvoy(id) || !_residents.TryGetValue(id, out var res)) return;
         var c = world.LastingIds.Find(new LastingId(id));
-        if (c.IsNone || !world.Characters.TryResolveNext(c, out int slot) || world.Characters.Cold(slot) is not { } cold) return;
+        if (c.IsNone || !world.Characters.TryResolveNext(c, out int slot) || world.Characters.Cold(slot) is not { } cold
+            || InRoadSquad(world, cold.SquadId)) return;
 
         bool robot = IsRobot(cold);
         if (robot)
@@ -648,9 +651,10 @@ public sealed partial class FiefdomSystem
 
     void MoveCustomWorkerToHomeSquad(World world, PlayerTown town, ulong id)
     {
-        if (!_residents.TryGetValue(id, out var res)) return;
+        if (IsInPrisonerConvoy(id) || !_residents.TryGetValue(id, out var res)) return;
         var c = world.LastingIds.Find(new LastingId(id));
-        if (c.IsNone || !world.Characters.TryResolveNext(c, out int slot) || world.Characters.Cold(slot) is not { } cold) return;
+        if (c.IsNone || !world.Characters.TryResolveNext(c, out int slot) || world.Characters.Cold(slot) is not { } cold
+            || InRoadSquad(world, cold.SquadId)) return;
 
         bool robot = IsRobot(cold);
         if (robot)
@@ -732,7 +736,8 @@ public sealed partial class FiefdomSystem
             _rowRanks.Clear();
             bool hasPatrolDuty = false;
             bool becameOnShift = false;
-            if (on && !_mustered.ContainsKey(res.Town))
+            bool musteredSelf = _musterActive.ContainsKey(c) || HasRow(cold, MusterRow) || IsInPrisonerConvoy(id);
+            if (on && !musteredSelf)
             {
                 becameOnShift = _customOnShift.Add(id);
                 for (int di = 0; di < def.Duties.Count; di++)
@@ -756,13 +761,25 @@ public sealed partial class FiefdomSystem
                             _wanted.Add((new GivenJob(TaskType.JobBuilder, ""), TaskType.JobBuilder));
                             break;
                         case CustomDutyKind.OperateMachine:
-                            if (world.Buildings.Find(d.Site) is { Complete: true, Destroyed: false }
-                                || (ProductionSystem.IsNatural(d.Site) && world.Machines.Find(d.Site) is not null))
+                        {
+                            string opSite = _production is not null && ProductionSystem.IsNatural(d.Site)
+                                ? EngineHooks.CanonicalSiteId(_production, world, d.Site)
+                                : d.Site;
+                            if (!string.Equals(opSite, d.Site, StringComparison.Ordinal))
+                                def.Duties[di] = d = d with { Site = opSite };
+                            if (PostAt(world, town.Number, opSite) is not null
+                                && world.Machines.Find(opSite) is { } om
+                                && IsAssignableWorkMachine(om.Data))
                             {
-                                if (world.Machines.Find(d.Site) is { } om && IsAssignableWorkMachine(om.Data))
-                                    _wanted.Add((new GivenJob(TaskType.OperateMachinery, d.Site), TaskType.OperateMachinery));
+                                AddWantedUnique(new GivenJob(TaskType.OperateMachinery, opSite), TaskType.OperateMachinery);
+                                if (om.Data.Function is MachineData.MineFunction or MachineData.NaturalMineFunction
+                                    && om.Data.Output is { Item.Length: > 0 } omOut)
+                                {
+                                    AppendTownStockStorageForOutput(world, town, omOut.Item);
+                                }
                             }
                             break;
+                        }
                         case CustomDutyKind.ManTurret:
                             if (world.Buildings.Find(d.Site) is { Complete: true, Destroyed: false })
                                 _wanted.Add((new GivenJob(TaskType.ManATurretPlayerJob, d.Site), TaskType.UseTurret));
@@ -795,7 +812,7 @@ public sealed partial class FiefdomSystem
                             AppendTownResearch(world, town);
                             break;
                         case CustomDutyKind.TownMining:
-                            AppendTownMining(town, id, townMinePicks, townMines);
+                            AppendTownMining(world, town, id, townMinePicks, townMines);
                             break;
                         case CustomDutyKind.TownFarming:
                             AppendTownFarming(town, id, townFarms, townFarmers);
@@ -812,7 +829,7 @@ public sealed partial class FiefdomSystem
                 _customOnShift.Remove(id);
             }
             KeepJobs(world, id, c, cold, keepOrder: false);
-            if (on && !_mustered.ContainsKey(res.Town)
+            if (on && !musteredSelf
                 && (becameOnShift || ((def.EffectiveGuardClass || !InCivilianBedHours(world)) && cold.OrderQueue.Front is { Row: TaskType.UseBed })))
             {
                 WakeForDuty(world, c, slot, cold, id, clearPatrolWalk: !hasPatrolDuty);
@@ -1037,11 +1054,11 @@ public sealed partial class FiefdomSystem
         {
             if (!_customJobs.TryGetValue(jobId, out var def) || !_residents.TryGetValue(id, out var res)) continue;
             if (!def.Duties.Any(static d => d.Kind == CustomDutyKind.TownMining)) continue;
-            if (_mustered.ContainsKey(res.Town)) continue;
 
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) continue;
             if (table.Cold(slot) is not { } cold) continue;
+            if (_musterActive.ContainsKey(c) || HasRow(cold, MusterRow) || IsInPrisonerConvoy(id)) continue;
             if (IsResidentAwayCaptured(world, id, res.Town)) continue;
 
             var shift = CustomJobShiftOf(def, id);
@@ -1129,15 +1146,76 @@ public sealed partial class FiefdomSystem
         return list;
     }
 
-    void AppendTownMining(PlayerTown town, ulong workerId, Dictionary<ulong, string> picks, Dictionary<int, List<string>> minesByTown)
+    void AppendTownMining(World world, PlayerTown town, ulong workerId, Dictionary<ulong, string> picks, Dictionary<int, List<string>> minesByTown)
     {
+        HashSet<string>? minedOutputs = null;
+        void NoteMineOutput(string siteId)
+        {
+            if (world.Machines.Find(siteId)?.Data.Output is { Item.Length: > 0 } outp)
+                (minedOutputs ??= new(StringComparer.Ordinal)).Add(outp.Item);
+        }
+
         if (picks.TryGetValue(workerId, out string? primary))
+        {
             AddWantedUnique(new GivenJob(TaskType.OperateMachinery, primary), TaskType.OperateMachinery);
+            NoteMineOutput(primary);
+        }
 
         // Append remaining mines in descending efficiency order as fallbacks if the primary node's output fills up.
         if (minesByTown.TryGetValue(town.Number, out var ordered))
+        {
             foreach (string siteId in ordered)
+            {
                 AddWantedUnique(new GivenJob(TaskType.OperateMachinery, siteId), TaskType.OperateMachinery);
+                NoteMineOutput(siteId);
+            }
+        }
+
+        // Append Town Stock resource storage containers accepting any mined output item below the mining jobs so Custom Job miners empty full 5/5
+        // veins into Ore/Copper/Stone Storage even when HaulAllStorage was not added separately.
+        if (minedOutputs is { Count: > 0 })
+            AppendTownStockStorageForOutputs(world, town, minedOutputs);
+    }
+
+    void AppendTownStockStorageForOutput(World world, PlayerTown town, string outputItem)
+    {
+        if (string.IsNullOrEmpty(outputItem)) return;
+        var storageSites = new List<string>();
+        foreach (var (sm, ssite) in GetWorldIndex(world).ForTown(town.Number).CompleteMachines)
+        {
+            if (sm.Closed || !sm.Data.IsStorageBuilding || sm.Storage is null || !CanQueueAutoHaulOn(sm, ssite)) continue;
+            if (!IsTownStock(world, ssite) || IsArmory(ssite) || IsDisposalBox(ssite.Id)) continue;
+            if (sm.Data.Accepts(outputItem, FcsRecordType.Item))
+                storageSites.Add(ssite.Id);
+        }
+        storageSites.Sort(StringComparer.Ordinal);
+        foreach (string sid in storageSites)
+        {
+            _autoHauledSites.Add(sid);
+            AddWantedUnique(new GivenJob(TaskType.OperateStorage, sid), TaskType.OperateStorage);
+        }
+    }
+
+    void AppendTownStockStorageForOutputs(World world, PlayerTown town, HashSet<string> minedOutputs)
+    {
+        var storageSites = new List<string>();
+        foreach (var (sm, ssite) in GetWorldIndex(world).ForTown(town.Number).CompleteMachines)
+        {
+            if (sm.Closed || !sm.Data.IsStorageBuilding || sm.Storage is null || !CanQueueAutoHaulOn(sm, ssite)) continue;
+            if (!IsTownStock(world, ssite) || IsArmory(ssite) || IsDisposalBox(ssite.Id)) continue;
+            bool takesMined = false;
+            foreach (string item in minedOutputs)
+            {
+                if (sm.Data.Accepts(item, FcsRecordType.Item)) { takesMined = true; break; }
+            }
+            if (takesMined) storageSites.Add(ssite.Id);
+        }
+        storageSites.Sort(StringComparer.Ordinal);
+        foreach (string sid in storageSites)
+        {
+            _autoHauledSites.Add(sid);
+            AddWantedUnique(new GivenJob(TaskType.OperateStorage, sid), TaskType.OperateStorage);
+        }
     }
 
     /// <summary>
@@ -1256,10 +1334,11 @@ public sealed partial class FiefdomSystem
             if (world.Characters.Cold(slot) is not { LastingId.IsNone: false } cold) return;
             if (!owner._unloadRounds.TryGetValue(cold.LastingId.Value, out var round)) return;
             if (world.Buildings.Find(round.BoxId) is not { Complete: true, Destroyed: false } site) return;
+            var from = world.Characters.Next[slot].Position;
             TaskStart.Start(world, slot, new TaskRequest(CharacterTask.GoTo, (TaskType)UnloadRow, TaskSource.Job)
             {
                 Job = jobIndex,
-                Point = site.Position,
+                Point = owner.FindSiteStandSpot(world, site, from),
                 Mode = (byte)SpeedMode.Free,
             });
         }
@@ -1662,6 +1741,9 @@ public sealed partial class FiefdomSystem
                 continue;
             }
 
+            if (!_incinerateRounds.ContainsKey(id))
+                DropTaggedIncinerateBackItem(world, slot, cold);
+
             var task = (CharacterTask)table.Next[slot].Task;
             if (!IsEligibleForWorkerUnload(world, res.Town, id, c, cold, slot, town))
             {
@@ -1683,9 +1765,7 @@ public sealed partial class FiefdomSystem
                     continue;
                 }
 
-                var at = table.Next[slot].Position;
-                float dist = Vector2.Distance(new(at.X, at.Z), new(site.Position.X, site.Position.Z));
-                if (dist <= PorterBoxReach)
+                if (AtSiteStandSpot(world, slot, site))
                 {
                     CollectWorkerClutter(world, id, cold, inv, town, _clutterScratch, round.IncludeJobInputs);
                     int moved = 0;
@@ -1980,7 +2060,10 @@ public sealed partial class FiefdomSystem
             if (!cold.Carrying.IsNone || !cold.CarriedBy.IsNone || Orders.Holding(cold)) return DecisionCheck.No("busy");
 
             ulong lid = cold.LastingId.Value;
-            if (!system._residents.TryGetValue(lid, out var res) || system._mustered.ContainsKey(res.Town))
+            var cid = table.IdOf(slot);
+            if (!system._residents.TryGetValue(lid, out var res)
+                || system._musterActive.ContainsKey(cid)
+                || HasRow(cold, MusterRow))
                 return DecisionCheck.No("not available");
             if (system.NeedsToEatForRest(cold, lid))
                 return DecisionCheck.No("needs to eat");
@@ -2386,14 +2469,25 @@ public sealed partial class FiefdomSystem
     {
         foreach (var def in _customJobs.Values)
         {
+            var defTown = FindTown(world, def.Town);
             _customDutyPruneScratch.Clear();
             for (int i = 0; i < def.Duties.Count; i++)
             {
                 var d = def.Duties[i];
                 if (!d.NeedsSite) continue;
+                if (d.Kind == CustomDutyKind.OperateMachine && ProductionSystem.IsNatural(d.Site) && _production is not null)
+                {
+                    string canon = EngineHooks.CanonicalSiteId(_production, world, d.Site);
+                    if (!string.Equals(canon, d.Site, StringComparison.Ordinal))
+                        def.Duties[i] = d = d with { Site = canon };
+                }
                 bool missing = d.Kind == CustomDutyKind.OperateMachine && ProductionSystem.IsNatural(d.Site)
-                    ? world.Machines.Find(d.Site) is null
-                    : world.Buildings.Find(d.Site) is not { } bsite || (d.Kind == CustomDutyKind.GuardGate && !GateRecords.Contains(bsite.Record));
+                    ? (world.Machines.Find(d.Site) is null && (_production is null || EngineHooks.ResolveNaturalSite(_production, d.Site) is null))
+                      || (defTown is not null && !TryMakeNaturalSite(world, d.Site, defTown, out _))
+                    : world.Buildings.Find(d.Site) is not { } bsite
+                      || (d.Kind == CustomDutyKind.GuardGate && !GateRecords.Contains(bsite.Record))
+                      || (d.Kind == CustomDutyKind.OperateMachine && defTown is not null && !IsCityProperty(defTown)
+                          && string.IsNullOrEmpty(bsite.Parent) && bsite.Town > 0 && bsite.Town != defTown.Number);
                 if (missing)
                     _customDutyPruneScratch.Add(i);
             }
