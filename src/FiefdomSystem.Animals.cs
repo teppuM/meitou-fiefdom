@@ -998,8 +998,9 @@ public sealed partial class FiefdomSystem
         return movedTotal;
     }
 
-    void SellFromInventory(Inventory target, bool mainOnly, Dictionary<string, int> wanted, float bonusFactor, ref long proceeds, ref int soldUnits,
-        Meitou.Simulation.Trading.Market? market = null, Meitou.Simulation.Trading.Trader? shopTerms = null,
+    void SellFromInventory(World world, string townKey, string destinationId, Inventory target, bool mainOnly, Dictionary<string, int> wanted,
+        float bonusFactor, ref long proceeds, ref int soldUnits, Meitou.Simulation.Trading.Market? market = null,
+        Meitou.Simulation.Trading.Trader? shopTerms = null,
         List<(string Record, string Name, byte GradeBucket, int Qty, long Cats)>? soldItems = null)
     {
         for (int i = target.Items.Count - 1; i >= 0; i--)
@@ -1009,7 +1010,8 @@ public sealed partial class FiefdomSystem
             if (!wanted.TryGetValue(item.Record, out int need) || need <= 0) continue;
             int sell = Math.Min(need, item.Quantity);
             float shopMult = ShopPriceMultiplier(market, shopTerms, item);
-            long earned = (long)Math.Round(PriceOf(item) * sell * bonusFactor * shopMult);
+            long baseEarned = (long)Math.Round(PriceOf(item) * sell * bonusFactor * shopMult);
+            long earned = AskCaravanSale(world, townKey, destinationId, item.Record, sell, baseEarned);
             proceeds += earned;
             soldUnits += sell;
             soldItems?.Add((item.Record, item.Name, GearGradeBucket(item), sell, earned));

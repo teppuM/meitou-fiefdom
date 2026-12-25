@@ -22,6 +22,11 @@ public sealed partial class FiefdomSystem
     readonly HashSet<string> _brokenCrime = new(StringComparer.Ordinal);
 
     /// <summary>
+    /// Ids of caravan sale handlers that threw in this world and are left out.
+    /// </summary>
+    readonly HashSet<string> _brokenCaravanSales = new(StringComparer.Ordinal);
+
+    /// <summary>
     /// True while some mod has switched town crime on in this world: a crime hook is registered that has not been switched off here for
     /// throwing.
     /// </summary>
@@ -481,6 +486,32 @@ public sealed partial class FiefdomSystem
             catch (Exception ex) { proceeds = proceedsWas; DecisionFailed(id, nameof(IFiefdomDecisions.CaravanProceeds), ex); }
         }
         return Math.Max(0, proceeds);
+    }
+
+    internal const long MaxCaravanStackPrice = 1_000_000_000_000L;
+
+    /// <summary>
+    /// What one stack a caravan trader sells makes, after the registered sale handlers have seen it.
+    /// </summary>
+    internal long AskCaravanSale(World world, string townKey, string destinationId, string itemRecord, int units, long price) =>
+        AskCaravanSaleCore(world, townKey, destinationId, itemRecord, units, price, _brokenCaravanSales);
+
+    internal static long AskCaravanSaleCore(World world, string townKey, string destinationId, string itemRecord, int units, long price,
+        HashSet<string> broken)
+    {
+        var handlers = FiefdomApi.CaravanSaleHandlers;
+        if (handlers.Length == 0 || units <= 0) return price;
+        foreach (var (id, handler) in handlers)
+        {
+            if (broken.Contains(id)) continue;
+            try { price = Math.Clamp(handler(world, townKey, destinationId, itemRecord, units, price), 0L, MaxCaravanStackPrice); }
+            catch (Exception ex)
+            {
+                broken.Add(id);
+                Log($"caravan sale handler {id} threw and is switched off for this world: {ex.Message}");
+            }
+        }
+        return Math.Clamp(price, 0L, MaxCaravanStackPrice);
     }
 
     #endregion

@@ -19,6 +19,7 @@ public sealed partial class FiefdomSystem
         _bedFilter = BedFilterSnapshot.Empty;
         ResetStoreCache();
         _brokenDecisions.Clear();
+        _brokenCaravanSales.Clear();
         _brokenCrime.Clear();
         _brokenCageFilters.Clear();
         _brokenExecutions.Clear();

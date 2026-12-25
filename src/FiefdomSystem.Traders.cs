@@ -2097,7 +2097,7 @@ public sealed partial class FiefdomSystem
                         if (trip.PackCatchUpUntil <= 0) trip.PackCatchUpUntil = world.GameHours + 1.5;
                         if (world.GameHours < trip.PackCatchUpUntil) return;
                     }
-                    if (trip.TripProceeds > 0)
+                    if (trip.TripProceeds > 0 || trip.TripSoldUnits > 0)
                         AnnounceTripProceeds(world, town, state, cold, trip);
                     else
                         state.Tell(world.GameHours, $"{cold.Name} turned back from {trip.DestinationName}: no trade goods left to sell");
@@ -2911,8 +2911,8 @@ public sealed partial class FiefdomSystem
                 foreach (string rec in trip.Manifest) wanted[rec] = wanted.GetValueOrDefault(rec) + 1;
 
                 if (inv.Backpack?.Contents is { } bag)
-                    SellFromInventory(bag, mainOnly: false, wanted, bonusFactor, ref proceeds, ref soldUnits, market, shopTerms, soldItems);
-                SellFromInventory(inv, mainOnly: true, wanted, bonusFactor, ref proceeds, ref soldUnits, market, shopTerms, soldItems);
+                    SellFromInventory(world, state.Key, trip.DestinationId, bag, mainOnly: false, wanted, bonusFactor, ref proceeds, ref soldUnits, market, shopTerms, soldItems);
+                SellFromInventory(world, state.Key, trip.DestinationId, inv, mainOnly: true, wanted, bonusFactor, ref proceeds, ref soldUnits, market, shopTerms, soldItems);
             }
 
             // Also sell any extra player-packed trade goods in the trader's backpack matching TraderGoods (excluding personal weapons/armour,
@@ -2960,7 +2960,8 @@ public sealed partial class FiefdomSystem
                     }
                     if (sell <= 0) continue;
                     float shopMult = ShopPriceMultiplier(market, shopTerms, item);
-                    long earned = (long)Math.Round(PriceOf(item) * sell * bonusFactor * shopMult);
+                    long baseEarned = (long)Math.Round(PriceOf(item) * sell * bonusFactor * shopMult);
+                    long earned = AskCaravanSale(world, state.Key, trip.DestinationId, item.Record, sell, baseEarned);
                     proceeds += earned;
                     soldUnits += sell;
                     soldItems?.Add((item.Record, item.Name, GearGradeBucket(item), sell, earned));
@@ -2985,7 +2986,7 @@ public sealed partial class FiefdomSystem
                     entry.Record, entry.Name, entry.Qty, entry.GradeBucket, entry.Cats,
                     cold.Name, cvNum, sName, trip.DestinationName, saleDay, saleHour));
         }
-        if (proceeds > 0)
+        if (proceeds > 0 || soldUnits > 0)
         {
             ulong tLid = cold.LastingId.IsNone ? 0 : cold.LastingId.Value;
             if (tLid != 0)
@@ -3007,9 +3008,12 @@ public sealed partial class FiefdomSystem
                     }
                 }
             }
-            AddTownMoney(world, state.Key, proceeds);
-            RecordTraderProfit(state.Key, proceeds);
-            trip.TripProceeds += proceeds;
+            if (proceeds > 0)
+            {
+                AddTownMoney(world, state.Key, proceeds);
+                RecordTraderProfit(state.Key, proceeds);
+                trip.TripProceeds += proceeds;
+            }
             trip.TripSoldUnits += soldUnits;
             trip.LastShopWhere = where;
             Log($"{town.Name}: trader {cold.Name} sold batch of {soldUnits} units at {where} for {proceeds} cats");
@@ -3041,7 +3045,7 @@ public sealed partial class FiefdomSystem
             return;
         }
 
-        if (trip.TripProceeds > 0)
+        if (trip.TripProceeds > 0 || trip.TripSoldUnits > 0)
             AnnounceTripProceeds(world, town, state, cold, trip);
         else
             state.Tell(world.GameHours, $"{cold.Name} arrived in {trip.DestinationName} with nothing left to sell");
@@ -3052,7 +3056,7 @@ public sealed partial class FiefdomSystem
 
     void AnnounceTripProceeds(World world, PlayerTown town, TownState state, CharacterCold cold, TraderTrip trip)
     {
-        if (trip.TripProceeds <= 0) return;
+        if (trip.TripProceeds <= 0 && trip.TripSoldUnits <= 0) return;
         string where = !string.IsNullOrWhiteSpace(trip.LastShopWhere) ? trip.LastShopWhere : trip.DestinationName;
         state.Tell(world.GameHours, $"{cold.Name} sold {trip.TripSoldUnits} goods at {where} for {trip.TripProceeds} cats");
         Log($"{town.Name}: trader {cold.Name} finished selling {trip.TripSoldUnits} total units at {where} for {trip.TripProceeds} cats");

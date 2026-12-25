@@ -621,6 +621,50 @@ public static partial class FiefdomApi
         lock (s_gate) return [.. s_behaviorProviders];
     }
 
+    #region Caravan sale handlers
+
+    /// <summary>
+    /// The registered caravan sale handlers in id order (replaced as a whole, never changed in place).
+    /// </summary>
+    internal static (string Id, Func<World, string, string, string, int, long, long> Handler)[] CaravanSaleHandlers => s_caravanSales;
+    static volatile (string Id, Func<World, string, string, string, int, long, long> Handler)[] s_caravanSales = [];
+
+    /// <summary>
+    /// Registers a handler told of each stack of goods a caravan trader sells in a settlement that is not a Fiefdom town, which may change what
+    /// the stack makes. Receives (world, townKey, destinationId, itemRecord, units, price) and returns the price; destinationId is the
+    /// settlement's instance id in the game data (its town record's id when it has none) and price is what the whole stack makes. Called once
+    /// per stack, as it is sold, on the simulation thread, in handler id order (each is given the price the one before returned). A price below
+    /// 0 counts as 0. A handler that throws is left out for the rest of the world and logged once. Safe to register via reflection with no
+    /// compile-time reference to Fiefdom.
+    /// </summary>
+    public static void RegisterCaravanSaleHandler(string id, Func<World, string, string, string, int, long, long> handler)
+    {
+        if (string.IsNullOrWhiteSpace(id)) throw new ArgumentException("Handler id is required.", nameof(id));
+        ArgumentNullException.ThrowIfNull(handler);
+        lock (s_gate)
+        {
+            s_caravanSales = [.. s_caravanSales.Where(h => !string.Equals(h.Id, id, StringComparison.Ordinal)).Append((id, handler))
+                .OrderBy(h => h.Item1, StringComparer.Ordinal)];
+        }
+    }
+
+    /// <summary>
+    /// Unregisters a previously registered caravan sale handler.
+    /// </summary>
+    public static bool UnregisterCaravanSaleHandler(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return false;
+        lock (s_gate)
+        {
+            var current = s_caravanSales;
+            if (!Array.Exists(current, h => string.Equals(h.Id, id, StringComparison.Ordinal))) return false;
+            s_caravanSales = [.. current.Where(h => !string.Equals(h.Id, id, StringComparison.Ordinal))];
+            return true;
+        }
+    }
+
+    #endregion
+
     #region Cage filters and prisoner management control
 
     static readonly List<(string Id, Func<World, string, bool> Allows)> s_cageFilters = [];
