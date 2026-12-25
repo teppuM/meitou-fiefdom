@@ -337,7 +337,7 @@ public sealed partial class FiefdomSystem
             _ => TownStores.NoTown,
         };
         if (FindTownByNumber(world, number) is not { } town || !IsFiefdom(world, town) || KeyOf(town) is not { } key) return null;
-        if (IsCityProperty(town) && command is not (SettleMember or SetJobUniform or LogMinds or TakePosts or FillTownStock or FillTownShops or RestockTownShops))
+        if (IsCityProperty(town) && command is not (SettleMember or SetJobUniform or LogMinds or TakePosts or FillTownStock or FillTownShops or RestockTownShops or PlanBeds or PlanFurniture or BringVisitors))
             return null;
         return (town, TownOf(key));
     }
@@ -398,7 +398,7 @@ public sealed partial class FiefdomSystem
                 LogTownspeople(world);
                 break;
             case BringVisitors bring:
-                ReplaceTravelling(world, state, visiting: true);
+                if (!IsCityProperty(town)) ReplaceTravelling(world, state, visiting: true);
                 state.NextVisit = world.GameHours;
                 _hurry.Add(state.Key);
                 if (bring.MinSize > 0) _hurryMinSize[state.Key] = bring.MinSize;
@@ -828,7 +828,11 @@ public sealed partial class FiefdomSystem
         foreach (var group in _groups.Values.ToList()) StepGroup(world, group);
         foreach (var (town, state) in LiveTowns(world))
         {
-            if (IsCityProperty(town)) continue;
+            if (IsCityProperty(town))
+            {
+                StepCityPropertyShoppers(world, town, state);
+                continue;
+            }
             Arrivals(world, town, state);
             Visits(world, town, state);
             CaravanVisits(world, town, state);

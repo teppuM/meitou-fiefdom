@@ -108,6 +108,7 @@ public sealed partial class FiefdomSystem
         or CustomDutyKind.HaulAllStorage
         or CustomDutyKind.FillWorkstations
         or CustomDutyKind.TownResearch
+        or CustomDutyKind.Incinerate
         or CustomDutyKind.Rest;
 
     void ClearCityPropertyRuntime()
@@ -129,6 +130,9 @@ public sealed partial class FiefdomSystem
     /// </summary>
     CityPropertyRuntime EnsureCityPropertyRuntime(World world)
     {
+        if (world.Characters.Phase == TablePhase.Parallel)
+            return _cityRuntime;
+
         if (_cityProperties.Count == 0)
         {
             if (_cityRuntime.ActiveList.Count > 0) ClearCityPropertyRuntime();
@@ -391,6 +395,7 @@ public sealed partial class FiefdomSystem
         string? keyOff = KeyOf(activeTown);
         if (keyOff is null || !_cityProperties.TryGetValue(keyOff, out var entryOff) || !entryOff.Active) return;
 
+        CancelCityPropertyShopper(world, keyOff);
         ReturnLentForTown(world, keyOff, "city property turned off");
         var table = world.Characters;
         foreach (var (rid, res) in _residents)

@@ -457,35 +457,38 @@ public sealed partial class FiefdomSystem
             }
         }
 
-        // Step C: fall back to safe loose ground items within town or near gates.
-        var from2 = new Vector2(from.X, from.Z);
-        int bestGround = -1;
-        string? bestFurnace = null;
-        float bestD2 = float.MaxValue;
-        foreach (var g in world.GroundItems.All)
+        // Step C: fall back to safe loose ground items within town or near gates (player outposts only; never sweep host NPC city streets).
+        if (!IsCityProperty(town))
         {
-            if (claimedGround.Contains(g.Id)) continue;
-            if (_incinerateGroundSkip.TryGetValue(g.Id, out long gsu) && gsu > world.Tick) continue;
-            if (!IsSafeGroundIncinerateItem(world, town, state, g)) continue;
-            if (!MayIncinerateItem(g.Item, state.IncinerateCategories, state.IncinerateMaxGrade, uniforms, _cachedAmmoRecords, _cachedResearchRecords)) continue;
-            if (!HasRoomForItem(inv, g.Item)) continue;
-            if (PickTownFurnace(world, town, workerId, preferredFurnace, requireIdleAndRoom: true, g.Item) is not { } fId) continue;
-            float d2 = Vector2.DistanceSquared(from2, new(g.Position.X, g.Position.Z));
-            if (bestGround < 0 || d2 < bestD2 || (d2 == bestD2 && g.Id < bestGround))
+            var from2 = new Vector2(from.X, from.Z);
+            int bestGround = -1;
+            string? bestFurnace = null;
+            float bestD2 = float.MaxValue;
+            foreach (var g in world.GroundItems.All)
             {
-                bestGround = g.Id;
-                bestFurnace = fId;
-                bestD2 = d2;
+                if (claimedGround.Contains(g.Id)) continue;
+                if (_incinerateGroundSkip.TryGetValue(g.Id, out long gsu) && gsu > world.Tick) continue;
+                if (!IsSafeGroundIncinerateItem(world, town, state, g)) continue;
+                if (!MayIncinerateItem(g.Item, state.IncinerateCategories, state.IncinerateMaxGrade, uniforms, _cachedAmmoRecords, _cachedResearchRecords)) continue;
+                if (!HasRoomForItem(inv, g.Item)) continue;
+                if (PickTownFurnace(world, town, workerId, preferredFurnace, requireIdleAndRoom: true, g.Item) is not { } fId) continue;
+                float d2 = Vector2.DistanceSquared(from2, new(g.Position.X, g.Position.Z));
+                if (bestGround < 0 || d2 < bestD2 || (d2 == bestD2 && g.Id < bestGround))
+                {
+                    bestGround = g.Id;
+                    bestFurnace = fId;
+                    bestD2 = d2;
+                }
             }
-        }
-        if (bestGround >= 0 && bestFurnace is not null)
-        {
-            return new IncinerateRound
+            if (bestGround >= 0 && bestFurnace is not null)
             {
-                FurnaceId = bestFurnace,
-                TargetGroundId = bestGround,
-                LastActiveTick = world.Tick,
-            };
+                return new IncinerateRound
+                {
+                    FurnaceId = bestFurnace,
+                    TargetGroundId = bestGround,
+                    LastActiveTick = world.Tick,
+                };
+            }
         }
         return null;
     }

@@ -26,13 +26,19 @@ static class Placement
     /// Whether the game's "must be placed inside a building" is lifted: for furniture standing outdoors inside a Fiefdom town. Asked on the
     /// interface's thread for each ghost, so it reads only the published view.
     /// </summary>
-    public static bool MayStandOutdoors(int failure, Vector3 position, string? parent)
+    public static bool MayStandOutdoors(int failure, Vector3 position, string? parent) =>
+        MayStandOutdoors(failure, position, parent, FiefdomSystem.View.Areas);
+
+    internal static bool MayStandOutdoors(int failure, Vector3 position, string? parent, IReadOnlyList<TownArea> areas)
     {
         if (failure != (int)PlacementFailure.MustBeInside || parent is not null) return false;
 
         var at = new Vector2(position.X, position.Z);
-        foreach (var area in FiefdomSystem.View.Areas)
+        foreach (var area in areas)
+        {
+            if (area.Town <= 0) continue;
             if (Vector2.DistanceSquared(at, area.Centre) <= area.Radius * area.Radius) return true;
+        }
 
         return false;
     }

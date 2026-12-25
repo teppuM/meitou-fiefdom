@@ -199,7 +199,9 @@ public sealed partial class FiefdomSystem
         float floorY = SafeFloorAt(walk, counter.Position);
         bool indoors = SiteReach.InBuilding(counter);
         float heightLimit = SiteReach.HeightLimit(door: false, inBuilding: indoors);
-        string? roomId = indoors && walk.InteriorNear(counter.Position, 20f) == counter.Parent ? counter.Parent : null;
+        string? canonParent = indoors ? ResolveCanonicalParentKey(world, counter) : null;
+        string? nearRoom = indoors ? walk.InteriorNear(counter.Position, 20f) : null;
+        string? roomId = nearRoom is not null && (nearRoom == counter.Parent || nearRoom == canonParent) ? nearRoom : null;
         Func<Vector3, bool>? inRoom = roomId is not null ? p => walk.InteriorNear(p, 4f) == roomId : null;
 
         if (walk.AwaitsMesh(counter.Position.X, counter.Position.Z))
@@ -964,4 +966,356 @@ public sealed partial class FiefdomSystem
     /// </summary>
     static ulong BuyerLid(CharacterTable table, int slot) =>
         table.Cold(slot) is { LastingId.IsNone: false } buyer ? buyer.LastingId.Value : 0;
+
+    sealed class CityShopperPlan
+    {
+        public CharacterId Buyer;
+        public int SquadId;
+        public string CounterId = "";
+        public long StartedTick;
+        public int StalledWalks;
+        public float BestDist3D = float.MaxValue;
+        public ulong RollKey;
+    }
+
+    readonly SortedDictionary<string, CityShopperPlan> _cityShopperPlans = new(StringComparer.Ordinal);
+
+    void CancelCityPropertyShopper(World world, string townKey)
+    {
+        if (_cityShopperPlans.Remove(townKey, out var plan))
+            StopCityShopperWalk(world, plan.Buyer);
+    }
+
+    void StopCityShopperWalk(World world, CharacterId id)
+    {
+        bool wasOurs = _walking.Remove(id);
+        if (!wasOurs || id.IsNone) return;
+        if (!world.Characters.TryResolveNext(id, out int slot) || world.Characters.Cold(slot) is not { } cold) return;
+        bool moveQueued = cold.OrderQueue.Front is { IsMove: true };
+        bool moveRunning = cold.Running is { Row: TaskType.MoveCusOrdered, Source: TaskSource.Order };
+        if (moveQueued) cold.OrderQueue.Clear();
+        if ((PlayerOrders.Holds(world, slot) && moveQueued) || moveRunning)
+        {
+            TaskStart.End(world, slot, TaskEnd.Stopped);
+            DecisionSystem.Request(world, slot);
+        }
+    }
+
+    bool IsCityCounterBuildingOpen(World world, BuildSite counter)
+    {
+        if (FindParentSiteOrShell(world, counter) is not { Complete: true, Destroyed: false, Ruined: false, Public: true })
+            return false;
+        string? hostKey = ResolveCanonicalParentKey(world, counter);
+        if (string.IsNullOrEmpty(hostKey)) return false;
+        return !world.Fixtures.IsShut(hostKey) && !world.Fixtures.AllDoorsLocked(hostKey);
+    }
+
+    /// <summary>
+    /// Draws existing non-hostile local shoppers and passersby already inside a non-player city to stocked, staffed public Fiefdom shop counters
+    /// inside an owned City Property, without spawning outside visitor platoons. Unstaffed player counters remain on the engine's native shopping goal.
+    /// </summary>
+    void StepCityPropertyShoppers(World world, PlayerTown town, TownState state)
+    {
+        double baseEvery = FiefdomSettings.Current.VisitorHours;
+        if (baseEvery <= 0)
+        {
+            CancelCityPropertyShopper(world, state.Key);
+            return;
+        }
+
+        double now = world.GameHours;
+        var table = world.Characters;
+
+        if (_cityShopperPlans.TryGetValue(state.Key, out var active))
+        {
+            if (active.Buyer.IsNone
+                || !table.TryResolveNext(active.Buyer, out int slot)
+                || !table.Next[slot].Alive
+                || table.Cold(slot) is not { Medical: { Dead: false, Incapacitated: false, Crawling: false }, Inventory: not null } cold
+                || cold.InCombat || cold.Fleeing || cold.IsImprisoned || cold.SlaveState != 0
+                || !cold.CarriedBy.IsNone || !cold.Carrying.IsNone
+                || IsHumanFaction(world, cold.Faction) || IsLiveEnemy(cold.Faction, town.Owner)
+                || (_aggro is not null && (_aggro.Relations.IsHostile(cold.Faction, town.Owner) || _aggro.Relations.AtWar(cold.Faction, town.Owner)))
+                || world.Squads.Find(cold.SquadId) is not { Dead: false, Shop: null } sq
+                || sq.Ai?.Contract is not null
+                || !TryResolveStockedCounter(world, town, active.CounterId, includePublic: false, out var counterSite, out var stock, out var merchantSquad)
+                || merchantSquad is null
+                || !IsCityCounterBuildingOpen(world, counterSite)
+                || world.Tick - active.StartedTick > 3600)
+            {
+                CancelCityPropertyShopper(world, state.Key);
+                return;
+            }
+
+            var spot = CustomerCounterSpot(world, counterSite);
+            var at = table.Next[slot].Position;
+            float horizontal = Vector2.Distance(new(at.X, at.Z), new(spot.X, spot.Z));
+            float dy = MathF.Abs(at.Y - spot.Y);
+            float heightLimit = SiteReach.HeightLimit(door: false, inBuilding: SiteReach.InBuilding(counterSite));
+            float dist3D = Vector3.Distance(at, spot);
+
+            if (horizontal <= 45f && dy <= heightLimit)
+            {
+                StopCityShopperWalk(world, active.Buyer);
+                _cityShopperPlans.Remove(state.Key);
+                CityShopperBuysAtCounter(world, town, state, active, sq, slot, spot, heightLimit, counterSite.Id, stock, merchantSquad);
+                var (everyNext, _, _) = VisitorCadenceOf(world, town);
+                ulong nextRoll = Rng.Hash(world.Seed, active.RollKey ^ 0x7159UL, RollPurpose, 0x7159);
+                state.NextVisit = now + everyNext * (0.65 + 0.7 * Rng.Float(nextRoll));
+                _dirty = true;
+                return;
+            }
+
+            if (OnOurWalk(world, slot)) return;
+            if (!FreeToWalk(cold)) return;
+
+            if (active.BestDist3D == float.MaxValue || dist3D < active.BestDist3D - Progress)
+            {
+                active.BestDist3D = dist3D;
+                active.StalledWalks = 0;
+            }
+            else
+            {
+                active.StalledWalks++;
+            }
+
+            if (active.StalledWalks >= 6)
+            {
+                Log($"{town.Name}: city shopper {cold.Name} could not reach counter {active.CounterId}; cancelling visit");
+                CancelCityPropertyShopper(world, state.Key);
+                state.NextVisit = now + 1.0;
+                _dirty = true;
+                return;
+            }
+
+            world.GiveOrder(active.Buyer, TaskType.MoveCusOrdered, point: spot);
+            _walking.Add(active.Buyer);
+            return;
+        }
+
+        List<(BuildSite Site, double Weight)>? stocked = null;
+        foreach (var (site, _, stock) in ActiveMerchantShops(world, town))
+        {
+            if (stock.Items.Count == 0 || !IsCityCounterBuildingOpen(world, site)) continue;
+            (stocked ??= []).Add((site, ShopTierOf(SellsAt(site.Id)).DrawWeight));
+        }
+        if (stocked is not { Count: > 0 }) return;
+
+        bool hurried = _hurry.Remove(state.Key);
+        var (every, _, _) = VisitorCadenceOf(world, town);
+        ulong baseRollKey = Rng.StableHash(state.Key) ^ (ulong)(uint)Math.Max(1, world.Tick);
+        if (hurried)
+        {
+            state.NextVisit = now;
+            _dirty = true;
+        }
+        else if (double.IsNaN(state.NextVisit))
+        {
+            ulong initRoll = Rng.Hash(world.Seed, baseRollKey, RollPurpose, 0x7157);
+            state.NextVisit = now + Math.Min(1.5, every * (0.1 + 0.15 * Rng.Float(initRoll)));
+            _dirty = true;
+            return;
+        }
+        if (now < state.NextVisit) return;
+
+        double totalWeight = 0;
+        foreach (var (_, w) in stocked) totalWeight += Math.Max(0.1, w);
+        ulong pickRoll = Rng.Hash(world.Seed, baseRollKey, RollPurpose, 0x7158);
+        double pickVal = Rng.Float(pickRoll) * totalWeight;
+        BuildSite chosenCounter = stocked[^1].Site;
+        foreach (var (site, w) in stocked)
+        {
+            if ((pickVal -= Math.Max(0.1, w)) <= 0)
+            {
+                chosenCounter = site;
+                break;
+            }
+        }
+
+        if (PickCityPropertyShopper(world, town, chosenCounter) is not { } shopper)
+        {
+            state.NextVisit = now + 0.5;
+            _dirty = true;
+            return;
+        }
+
+        double draw = VisitorDrawOf(world, town, out _);
+        long purseFloor = (long)(500 + 350 * Math.Min(draw, 8.0));
+        if (shopper.Squad.Money < purseFloor) shopper.Squad.Money = purseFloor;
+
+        var targetSpot = CustomerCounterSpot(world, chosenCounter);
+        var plan = new CityShopperPlan
+        {
+            Buyer = shopper.Id,
+            SquadId = shopper.Squad.Id,
+            CounterId = chosenCounter.Id,
+            StartedTick = world.Tick,
+            RollKey = baseRollKey,
+        };
+        _cityShopperPlans[state.Key] = plan;
+        world.GiveOrder(shopper.Id, TaskType.MoveCusOrdered, point: targetSpot);
+        _walking.Add(shopper.Id);
+        Log($"{town.Name}: local shopper {shopper.Name} ({shopper.Squad.Id}) walking to city counter {chosenCounter.Id} (purse {shopper.Squad.Money})");
+    }
+
+    (CharacterId Id, Squad Squad, string Name)? PickCityPropertyShopper(World world, PlayerTown town, BuildSite counterSite)
+    {
+        HashSet<int>? trackedGroupSquads = null;
+        if (_groups.Count > 0)
+        {
+            foreach (var g in _groups.Values)
+                if (PlatoonOf(world, g) is { State: PlatoonState.Loaded } p)
+                    (trackedGroupSquads ??= []).Add(p.SquadId);
+        }
+        if (_cityShopperPlans.Count > 0)
+        {
+            foreach (var p in _cityShopperPlans.Values)
+                if (p.SquadId >= 0)
+                    (trackedGroupSquads ??= []).Add(p.SquadId);
+        }
+
+        var table = world.Characters;
+        var counterPos2 = new Vector2(counterSite.Position.X, counterSite.Position.Z);
+        const float maxSearchDistSq = 2200f * 2200f;
+
+        CharacterId bestId = CharacterId.None;
+        Squad? bestSquad = null;
+        string bestName = "";
+        bool bestIsShopBehaviour = false;
+        float bestD2 = float.MaxValue;
+        ulong bestTie = ulong.MaxValue;
+
+        for (int s = 0; s < table.HighWater; s++)
+        {
+            if (!table.Next[s].Alive || table.Next[s].Task == (byte)CharacterTask.Sleep) continue;
+            if (table.Cold(s) is not { Medical: { Dead: false, Incapacitated: false, Crawling: false }, Inventory: not null } cold) continue;
+            if (cold.Faction < 0 || IsHumanFaction(world, cold.Faction) || SquadRegistry.IsAnimal(cold)) continue;
+            if (cold.InCombat || cold.Fleeing || cold.IsImprisoned || cold.SlaveState != 0) continue;
+            if (!cold.CarriedBy.IsNone || !cold.Carrying.IsNone || cold.InSomething != HeldState.None) continue;
+            if (cold.OrderQueue.Count > 0 || cold.Jobs.Count > 0) continue;
+            if (cold.Ai?.Behaviour is not (AiBehaviour.Shop or AiBehaviour.TownNode or AiBehaviour.Relax or AiBehaviour.ToTown)) continue;
+            if (IsLiveEnemy(cold.Faction, town.Owner)) continue;
+            if (_aggro is not null && (_aggro.Relations.IsHostile(cold.Faction, town.Owner) || _aggro.Relations.AtWar(cold.Faction, town.Owner))) continue;
+
+            var cid = table.IdOf(s);
+            if (cid.IsNone || _walking.Contains(cid)) continue;
+
+            if (world.Squads.Find(cold.SquadId) is not { Dead: false, Shop: null } sq) continue;
+            if (sq.Ai?.Contract is not null || sq.ModTags.ContainsKey(ModId)) continue;
+            if (trackedGroupSquads is not null && trackedGroupSquads.Contains(sq.Id)) continue;
+            if (sq.TemplateId is { Length: > 0 } stid && _data.Db.Find(stid) is { } tmplRec
+                && (tmplRec.GetBool("is trader") || tmplRec.GetReferences("vendors").Count > 0))
+                continue;
+
+            var pos = table.Next[s].Position;
+            if (!InTown(pos, town)) continue;
+            float d2 = Vector2.DistanceSquared(new(pos.X, pos.Z), counterPos2);
+            if (d2 > maxSearchDistSq) continue;
+
+            bool isShop = cold.Ai.Behaviour == AiBehaviour.Shop;
+            ulong tie = !cold.LastingId.IsNone ? cold.LastingId.Value : (ulong)(uint)s;
+            bool better = bestSquad is null
+                || (isShop && !bestIsShopBehaviour)
+                || (isShop == bestIsShopBehaviour && (d2 < bestD2 - 1f || (MathF.Abs(d2 - bestD2) <= 1f && tie < bestTie)));
+            if (better)
+            {
+                bestId = cid;
+                bestSquad = sq;
+                bestName = cold.Name;
+                bestIsShopBehaviour = isShop;
+                bestD2 = d2;
+                bestTie = tie;
+            }
+        }
+
+        return bestSquad is not null ? (bestId, bestSquad, bestName) : null;
+    }
+
+    void CityShopperBuysAtCounter(World world, PlayerTown town, TownState state, CityShopperPlan plan, Squad squad,
+        int primarySlot, Vector3 counterSpot, float heightLimit, string siteId, Inventory stock, Squad merchantSquad)
+    {
+        var table = world.Characters;
+        int cutPercent = Math.Clamp(FiefdomSettings.Current.PlayerSalesCutPercent, 0, 100);
+        int boughtTotal = 0;
+        long spentTotal = 0;
+        long playerCutTotal = 0;
+
+        var buyerSlots = new List<int>(3) { primarySlot };
+        foreach (var m in squad.Members)
+        {
+            if (buyerSlots.Count >= 3) break;
+            if (!table.TryResolveNext(m, out int mslot) || mslot == primarySlot || !table.Next[mslot].Alive) continue;
+            if (table.Cold(mslot) is not { Medical: { Dead: false, Incapacitated: false }, Inventory: not null }) continue;
+            var mpos = table.Next[mslot].Position;
+            if (MathF.Abs(mpos.Y - counterSpot.Y) > heightLimit * 1.5f) continue;
+            if (Vector2.Distance(new(mpos.X, mpos.Z), new(counterSpot.X, counterSpot.Z)) <= 85f)
+                buyerSlots.Add(mslot);
+        }
+
+        for (int bi = 0; bi < buyerSlots.Count; bi++)
+        {
+            if (stock.Items.Count == 0) break;
+            int slot = buyerSlots[bi];
+            if (table.Cold(slot) is not { Medical.Incapacitated: false, Inventory: { } inv } buyerCold) continue;
+
+            int extraItems = 0;
+            for (int pass = 0; pass <= extraItems; pass++)
+            {
+                if (stock.Items.Count == 0) break;
+
+                var candidates = new List<ItemInstance>();
+                foreach (var it in stock.Items)
+                {
+                    if (PriceOf(it) > squad.Money) continue;
+                    var sample = it.Quantity == 1 ? it : it.WithQuantity(1);
+                    if (inv.HasRoomIn(Carried, sample)) candidates.Add(it);
+                }
+                if (candidates.Count == 0) break;
+
+                ulong itemRoll = Rng.Hash(world.Seed, (plan.RollKey * 97 + (ulong)(bi + 1)) ^ Rng.StableHash(siteId), RollPurpose, (ulong)pass + 0x715A);
+                var item = candidates[(int)(itemRoll % (ulong)candidates.Count)];
+                long price = PriceOf(item);
+                var one = item.Quantity == 1 ? item : item.WithQuantity(1);
+                if (one == item) stock.Remove(item);
+                else item.Quantity -= 1;
+                inv.AddTo(Carried, one);
+                squad.Money -= price;
+
+                long cut = price * cutPercent / 100;
+                ulong? merchantLid = MerchantOf(world, siteId);
+                if (merchantLid is { } dlid && FiefdomApi.DecisionHooks.Length > 0)
+                {
+                    var (decidedCut, extra) = DecideSaleSplit(world, state.Key, dlid, price, cut);
+                    cut = decidedCut;
+                    if (pass == 0) extraItems = Math.Min(extra, 5);
+                }
+
+                AddTownMoney(world, town, cut);
+                merchantSquad.Money += price - cut;
+                playerCutTotal += cut;
+                RecordPlayerCut(state.Key, cut);
+                if (FiefdomApi.HasTownEventListeners)
+                    EmitTownEvent(world, FiefdomTownEventKind.SaleMade, state.Key, town.Name, actorLastingId: merchantLid ?? 0,
+                        targetLastingId: BuyerLid(table, slot), detail: one.Name, amount: price);
+                Log($"{town.Name}: city shopper {buyerCold.Name} bought {one.Name} from merchant squad {merchantSquad.Id} for {price} (player cut {cut}, merchant purse {merchantSquad.Money})");
+
+                boughtTotal++;
+                spentTotal += price;
+            }
+        }
+
+        if (boughtTotal <= 0) return;
+
+        string vname = squad.TemplateId is { Length: > 0 } tid && _data.Db.Find(tid)?.Name is { Length: > 0 } tn
+            ? tn
+            : table.Cold(primarySlot)?.Name is { Length: > 0 } cn ? cn : "travellers";
+        if (playerCutTotal > 0)
+            state.Tell(world.GameHours, boughtTotal == 1,
+                $"visitors ({vname}) bought 1 item for {spentTotal} cats (your cut: {playerCutTotal} cats)",
+                $"visitors ({vname}) bought {boughtTotal} items for {spentTotal} cats (your cut: {playerCutTotal} cats)");
+        else
+            state.Tell(world.GameHours, boughtTotal == 1,
+                $"visitors ({vname}) bought 1 item for {spentTotal} cats",
+                $"visitors ({vname}) bought {boughtTotal} items for {spentTotal} cats");
+    }
 }

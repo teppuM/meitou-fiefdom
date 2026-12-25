@@ -166,7 +166,7 @@ public sealed partial class FiefdomSystem
             {
                 towns = [];
                 foreach (var (town, state) in LiveTowns(world))
-                    if (!IsCityProperty(town) && ActiveMerchantShops(world, town).Any()) towns.Add((town, state));
+                    if (ActiveMerchantShops(world, town).Any()) towns.Add((town, state));
             }
             if (towns.Count == 0) return;
 
@@ -178,7 +178,6 @@ public sealed partial class FiefdomSystem
                 if (_aggro.Relations.IsHostile(squad.Faction, town.Owner) || _aggro.Relations.AtWar(squad.Faction, town.Owner)
                     || _aggro.Relations.Get(squad.Faction, town.Owner) < 0) continue;
                 CaravanTrade(world, town, state, squad, lid);
-                break;
             }
         }
     }

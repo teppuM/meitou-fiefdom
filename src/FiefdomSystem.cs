@@ -373,7 +373,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         if (!command.On && command.Rule == BuildingRule.TownStock)
         {
             int townNum = TownOf(world, site);
-            if (townNum > 0) PruneNeverSellBoxesOutsideTownStock(world, townNum);
+            if (townNum != 0) PruneNeverSellBoxesOutsideTownStock(world, townNum);
         }
         _dirty = true;
     }
@@ -605,6 +605,12 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         if (_visitorShopPlans.Count > 0)
             foreach (int serial in _visitorShopPlans.Keys.Where(s => !_groups.ContainsKey(s)).ToList())
                 _visitorShopPlans.Remove(serial);
+        if (_cityShopperPlans.Count > 0)
+        {
+            foreach (string ckey in _cityShopperPlans.Keys.ToList())
+                if (FindTown(world, ckey) is null)
+                    CancelCityPropertyShopper(world, ckey);
+        }
         if (_disposalBoxes.Count > 0)
             foreach (string id in _disposalBoxes.Where(id => world.Buildings.Find(id) is not { } dbs || IsArmory(dbs)).ToList())
                 _disposalBoxes.Remove(id);

@@ -31,6 +31,8 @@ public sealed partial class FiefdomSystem
         // Settler & visitor travel tracking
         _platoons.Clear();
         _walking.Clear();
+        _visitorShopPlans.Clear();
+        _cityShopperPlans.Clear();
         _seenStates.Clear();
         _lastDistance.Clear();
         _hurry.Clear();

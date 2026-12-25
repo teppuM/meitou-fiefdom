@@ -511,11 +511,18 @@ public sealed class FiefdomMod : IMod
     static string CounterNow(DebugCommandContext context)
     {
         var parts = (context.Field ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        float x = parts.Length > 0 && float.TryParse(parts[0], System.Globalization.CultureInfo.InvariantCulture, out float a) ? a : 0;
-        float z = parts.Length > 1 && float.TryParse(parts[1], System.Globalization.CultureInfo.InvariantCulture, out float b) ? b : 0;
+        string rec = "3469-otto.mod";
+        int numStart = 0;
+        if (parts.Length >= 1 && !float.TryParse(parts[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _))
+        {
+            rec = parts[0];
+            numStart = 1;
+        }
+        float x = parts.Length > numStart && float.TryParse(parts[numStart], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float a) ? a : 0;
+        float z = parts.Length > numStart + 1 && float.TryParse(parts[numStart + 1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float b) ? b : 0;
         foreach (int town in FiefdomSystem.View.Towns)
-            context.Enqueue(new PlanFurniture(town, "3469-otto.mod", new System.Numerics.Vector3(x, 0, z)) { Tick = context.Tick });
-        return $"Planned a shop counter in every home at {x} {z}; build it with your selection.";
+            context.Enqueue(new PlanFurniture(town, rec, new System.Numerics.Vector3(x, 0, z)) { Tick = context.Tick });
+        return $"Planned {rec} in every home at {x} {z}; build it with your selection.";
     }
 
     /// <summary>

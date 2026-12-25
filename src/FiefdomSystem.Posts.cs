@@ -430,7 +430,13 @@ public sealed partial class FiefdomSystem
             if (_towns.TryGetValue(key, out var tstate) && tstate.HiddenLines.Remove(oldLine)) tstate.HiddenLines.Add(newLine);
         }
 
-        foreach (var town in world.Buildings.Towns)
+        var migrateTowns = new List<PlayerTown>();
+        foreach (var town in world.Buildings.Towns) migrateTowns.Add(town);
+        if (_cityProperties.Count > 0)
+            foreach (var (cityTown, _) in EnsureCityPropertyRuntime(world).ActiveList)
+                migrateTowns.Add(cityTown);
+
+        foreach (var town in migrateTowns)
         {
             if (KeyOf(town) is not { } key) continue;
             foreach (var post in WorkPosts(world, town.Number))
@@ -474,7 +480,7 @@ public sealed partial class FiefdomSystem
     string? LineOf(World world, PostHolder holder) =>
         holder.Site.Length == 0 && holder.CustomKind is not null ? TownCustomLineKey(holder.CustomKind, holder.Town)
         : world.Buildings.Find(holder.Site) is { } site ? LineOf(site, holder.Offer, holder.CustomKind)
-        : ProductionSystem.IsNatural(holder.Site) && FindTown(world, holder.Town) is { } ntown && TryMakeNaturalSite(holder.Site, ntown, out var nsite)
+        : ProductionSystem.IsNatural(holder.Site) && FindTown(world, holder.Town) is { } ntown && !IsCityProperty(ntown) && TryMakeNaturalSite(holder.Site, ntown, out var nsite)
             ? LineOf(nsite, holder.Offer, holder.CustomKind)
         : null;
 
@@ -865,17 +871,24 @@ public sealed partial class FiefdomSystem
     /// </summary>
     bool HasRole(ulong id) => RoleOf(id) != TownRole.None;
 
+    internal static int? TryLineCommandTown(SettlerCommand command) => command switch
+    {
+        AddWorker a => a.Town,
+        RemoveWorker r => r.Town,
+        SetLineHours h => h.Town,
+        SetLinePlaces l => l.Town,
+        SetLineHidden hd => hd.Town,
+        PutIdleToWork p => p.Town,
+        _ => null,
+    };
+
     /// <summary>
     /// Applies a line command; false when it is not one.
     /// </summary>
     bool ApplyLine(World world, SettlerCommand command)
     {
-        int number = command switch
-        {
-            AddWorker a => a.Town, RemoveWorker r => r.Town, SetLineHours h => h.Town, SetLinePlaces l => l.Town, SetLineHidden hd => hd.Town, PutIdleToWork p => p.Town, _ => -1,
-        };
-        if (number < 0) return false;
-        if (FindTownByNumber(world, number) is not { } town || !IsFiefdom(world, town) || KeyOf(town) is not { } key) return true;
+        if (TryLineCommandTown(command) is not { } number) return false;
+        if (number == 0 || FindTownByNumber(world, number) is not { } town || !IsFiefdom(world, town) || KeyOf(town) is not { } key) return true;
 
         switch (command)
         {
@@ -1195,8 +1208,9 @@ public sealed partial class FiefdomSystem
         var result = new List<string>(3);
         string key = state.Key;
 
-        // 1. Baseline Jailor (1 slot when unclosed, cages exist, and town currently has a caged prisoner or tracked town slave).
-        if (EffectiveJailorPlaces(world, town.Number, key) >= 1
+        // 1. Baseline Jailor (1 slot when unclosed, cages exist, and town currently has a caged prisoner or tracked town slave; player outposts only).
+        if (!IsCityProperty(town)
+            && EffectiveJailorPlaces(world, town.Number, key) >= 1
             && !_jailors.Values.Contains(key)
             && !_customJobHolders.Any(p => _residents.TryGetValue(p.Key, out var jr) && jr.Town == key && HasCustomDuty(p.Key, CustomDutyKind.Jailor))
             && TownCageCount(world, town.Number) > 0)
@@ -1507,9 +1521,10 @@ public sealed partial class FiefdomSystem
     IEnumerable<WorkPost> WorkPosts(World world, int town)
     {
         var townObj = FindTownByNumber(world, town);
+        bool isCity = townObj is not null && IsCityProperty(townObj);
         var widx = GetWorldIndex(world);
         var bucket = widx.ForTown(town);
-        if (townObj is not null)
+        if (townObj is not null && !isCity)
         {
             foreach (var m in widx.UnboundOperableMachines)
                 if (IsAssignableWorkMachine(m.Data) && TryMakeNaturalSite(m.Site, townObj, out var natural))
@@ -1517,7 +1532,7 @@ public sealed partial class FiefdomSystem
         }
         foreach (var (m, site) in bucket.CompleteMachines)
         {
-            if (m.Data.Function == ObjectRanges.TurretFunction) yield return new WorkPost(site, PostKind.Turret, 1);
+            if (m.Data.Function == ObjectRanges.TurretFunction) { if (!isCity) yield return new WorkPost(site, PostKind.Turret, 1); }
             else if (m.Data.Function == ShopCounterFunction && m.Storage is not null) yield return new WorkPost(site, PostKind.Counter, 1);
             else if (m.Data.IsFurnace) yield return new WorkPost(site, PostKind.Furnace, 1);
             else if (IsAssignableWorkMachine(m.Data)) yield return new WorkPost(site, PostKind.Machine, Math.Max(1, m.Data.MaxOperators), Cover: CoverOf(m.Data));
@@ -1809,10 +1824,24 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void PlanInHomes(World world, PlayerTown town, PlanFurniture plan)
     {
-        if (_construction is null || _data.Db.Find(plan.Record) is null) return;
-        var plans = Homes(world, town).Select(h => Plans.Make(plan.Record, h.Site.Position + plan.Offset, Quaternion.Identity, 0, h.Site.Id)).ToList();
+        if (_construction is null) return;
+        string raw = (plan.Record ?? "").Trim();
+        if (raw.Length == 0) return;
+        var rec = _data.Db.Find(raw);
+        if (rec is null)
+        {
+            string want = raw.Replace('_', ' ').Trim();
+            if (want.Length > 0)
+            {
+                rec = _data.Db.OfType(FcsRecordType.Building).FirstOrDefault(r =>
+                    string.Equals(r.BaseName, want, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(r.Name, want, StringComparison.OrdinalIgnoreCase));
+            }
+        }
+        if (rec is null) return;
+        var plans = Homes(world, town).Select(h => Plans.Make(rec.StringId, h.Site.Position + plan.Offset, Quaternion.Identity, 0, h.Site.Id)).ToList();
         SendConstructionForTown(world, town, new PlaceBuildings(plans) { Tick = world.Tick });
-        Log($"{town.Name}: planned {plans.Count} {plan.Record} in its homes at offset {plan.Offset} (testing)");
+        Log($"{town.Name}: planned {plans.Count} {rec.StringId} in its homes at offset {plan.Offset} (testing)");
     }
 
     /// <summary>

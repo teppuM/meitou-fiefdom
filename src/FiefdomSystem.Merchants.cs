@@ -978,7 +978,9 @@ public sealed partial class FiefdomSystem : IChooserOwner
         float floorY = SafeFloorAt(walk, counter.Position);
         bool indoors = SiteReach.InBuilding(counter);
         float heightLimit = SiteReach.HeightLimit(door: false, inBuilding: indoors);
-        string? roomId = indoors && walk.InteriorNear(counter.Position, 20f) == counter.Parent ? counter.Parent : null;
+        string? canonParent = indoors ? ResolveCanonicalParentKey(world, counter) : null;
+        string? nearRoom = indoors ? walk.InteriorNear(counter.Position, 20f) : null;
+        string? roomId = nearRoom is not null && (nearRoom == counter.Parent || nearRoom == canonParent) ? nearRoom : null;
         Func<Vector3, bool>? inRoom = roomId is not null ? p => walk.InteriorNear(p, 4f) == roomId : null;
 
         if (_data.Db.Find(counter.Record) is { } rec)

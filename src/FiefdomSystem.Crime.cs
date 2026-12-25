@@ -302,7 +302,7 @@ public sealed partial class FiefdomSystem
     internal void ReportOrHideCrime(World world, PlayerTown town, TownState state, ulong culpritLid, string culpritName, Vector3 at,
         CrimeKind kind, long amount)
     {
-        if (!CrimeActive) return;
+        if (!CrimeActive || IsCityProperty(town)) return;
         if (TryWitnessCrime(world, town, state, culpritLid, at, kind, amount, out string witness, out ulong witnessLid))
         {
             OnCrimeCaught(world, town, state, culpritLid, culpritName, kind, amount, witness, witnessLid);

@@ -2991,7 +2991,7 @@ public sealed partial class FiefdomSystem
             if (tLid != 0)
             {
                 if (FiefdomApi.DecisionHooks.Length > 0) proceeds = DecideCaravanProceeds(world, state.Key, tLid, proceeds);
-                if (CrimeActive && proceeds >= 10 && CanLogCrime(tLid, CrimeKind.Skimming, world.GameHours)
+                if (CrimeActive && !IsCityProperty(town) && proceeds >= 10 && CanLogCrime(tLid, CrimeKind.Skimming, world.GameHours)
                     && world.Squads.Find(cold.SquadId) is { OwnPurse: true } tsq)
                 {
                     int risk = FiefdomApi.HasBehaviorProviders ? ExternalBehaviorOf(world, tLid, state.Key).CrimeRiskPercent : 100;
