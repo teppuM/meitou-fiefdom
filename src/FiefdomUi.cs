@@ -366,7 +366,7 @@ sealed partial class FiefdomUi : IUiExtension
             if (ownCity is null)
             {
                 if (!FiefdomSystem.LocalViewer.LeadsFaction) return [];
-                const string makeCityTip = "Manage your owned buildings in this settlement as a scoped Fiefdom property (residents, work posts, shops, storage, and porters; no guards, settlers, or town laws).";
+                const string makeCityTip = "Manage your owned buildings in this settlement as a scoped Fiefdom property (residents, guest inns, work posts, shops, storage, and porters; no guards, settlers, or town laws).";
                 return [new UiTownLine(FiefdomText.T("Fiefdom"), FiefdomText.T("Make city property"), FiefdomText.T(makeCityTip), () => context.Enqueue(new SetCityProperty(town, true) { Tick = context.Tick }))];
             }
             const string openCityTip = "Open the Fiefdom window for your owned buildings in this settlement.";
@@ -455,12 +455,20 @@ sealed partial class FiefdomUi : IUiExtension
             guests = (rules & BuildingRule.Guests) != 0, stock = (rules & BuildingRule.TownStock) != 0;
         var living = guests ? Living.Guests : guards ? Living.Guards : home ? Living.Residents : Living.Nobody;
         var next = isCity
-            ? (living == Living.Residents ? Living.Nobody : Living.Residents)
+            ? living switch
+            {
+                Living.Nobody => Living.Residents,
+                Living.Residents => Living.Guests,
+                _ => Living.Nobody,
+            }
             : (Living)(((int)living + 1) % 4);
         string tip = isCity
-            ? (living == Living.Residents
-                ? "Residents live here, one per bed (robots need no bed). Press to house nobody (guardhouses and guest inns are unavailable in city properties)."
-                : "Nobody lives here. Press to let residents move in, one per bed (guardhouses and guest inns are unavailable in city properties).")
+            ? living switch
+            {
+                Living.Residents => "Residents live here, one per bed (robots need no bed). Press to make it a guest inn (guardhouses are unavailable in city properties).",
+                Living.Guests => "City locals and travelers rent beds here at night when the building is open to the public. Press to house nobody (guardhouses are unavailable in city properties).",
+                _ => "Nobody lives here. Press to let residents move in, one per bed (guardhouses are unavailable in city properties).",
+            }
             : living switch
             {
                 Living.Residents => "Settlers live here, one per bed (robots need no bed). Press to switch to Guards (residents automatically move to other homes with room).",
@@ -2242,7 +2250,7 @@ sealed partial class FiefdomUi : IUiExtension
     static string GoodsName(Goods kind) => kind switch
     {
         Goods.Medicine => "Medicine",
-        Goods.Drugs => "Drugs",
+        Goods.Drugs => "Drinks & Drugs",
         Goods.Weapons => "Weapons",
         Goods.Armour => "Armor",
         Goods.Bags => "Bags",

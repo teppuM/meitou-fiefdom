@@ -125,7 +125,7 @@ public sealed partial class FiefdomSystem
         "Weapons" => "Weapons",
         "Armour" => "Armor",
         "Robotics" => "Robotics",
-        "Drugs" => "Drugs",
+        "Drugs" => "Drinks & Drugs",
         "Bags" => "Bags",
         "Other" => "Other",
         _ => key,
@@ -332,7 +332,7 @@ public sealed partial class FiefdomSystem
     {
         Goods.Food => "Food",
         Goods.Medicine => "Medicine",
-        Goods.Drugs => "Drugs",
+        Goods.Drugs => "Drinks & Drugs",
         Goods.Weapons => "Weapons",
         Goods.Armour => "Armor",
         Goods.Bags => "Bags",

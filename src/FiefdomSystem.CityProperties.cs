@@ -88,9 +88,9 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Whether <paramref name="living"/> is permitted on a bought building inside a scoped City Property (no guard barracks or guest inns).
+    /// Whether <paramref name="living"/> is permitted on a bought building inside a scoped City Property (residents, guest inns, or nobody; no guard barracks).
     /// </summary>
-    internal static bool IsAllowedCityLiving(Living living) => living is Living.Residents or Living.Nobody;
+    internal static bool IsAllowedCityLiving(Living living) => living is Living.Residents or Living.Guests or Living.Nobody;
 
     /// <summary>
     /// Whether <paramref name="kind"/> is permitted on a custom job inside a scoped City Property (indoor work, logistics, medicine, rest only).
@@ -196,7 +196,7 @@ public sealed partial class FiefdomSystem
 
                 if (world.Buildings.Find(b.Key) is null)
                 {
-                    bool pub = world.Fixtures.PublicOf(b.Key) ?? true;
+                    bool pub = world.Fixtures.PublicOf(b.Key) ?? false;
                     var shell = new BuildSite
                     {
                         Id = b.Key,
@@ -396,6 +396,7 @@ public sealed partial class FiefdomSystem
         if (keyOff is null || !_cityProperties.TryGetValue(keyOff, out var entryOff) || !entryOff.Active) return;
 
         CancelCityPropertyShopper(world, keyOff);
+        WakeCityInnGuestsIn(world, townKey: keyOff);
         ReturnLentForTown(world, keyOff, "city property turned off");
         var table = world.Characters;
         foreach (var (rid, res) in _residents)

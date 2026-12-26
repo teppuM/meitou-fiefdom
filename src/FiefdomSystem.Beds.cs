@@ -235,8 +235,12 @@ public sealed partial class FiefdomSystem : IBedFilter
         _dirty = true;
         Log($"bed {site.Name} ({cmd.Site}): {(cmd.Forbidden ? "forbidden" : "allowed")} for Fiefdom use");
 
-        if (cmd.Forbidden && !bed.Occupant.IsNone)
-            EvictTownSleeperFromBed(world, bed);
+        if (cmd.Forbidden)
+        {
+            WakeCityInnGuestsIn(world, bedSiteId: cmd.Site);
+            if (!bed.Occupant.IsNone)
+                EvictTownSleeperFromBed(world, bed);
+        }
     }
 
     void ApplyToggleBedOwner(World world, ToggleBedOwner cmd)
@@ -270,6 +274,17 @@ public sealed partial class FiefdomSystem : IBedFilter
         }
 
         RebuildBedFilter();
+        if (added)
+        {
+            WakeCityInnGuestsIn(world, bedSiteId: cmd.Site);
+            if (!bed.Occupant.IsNone && world.Characters.TryResolveNext(bed.Occupant, out int occSlot)
+                && world.Characters.Cold(occSlot) is { } occCold)
+            {
+                ulong occLid = occCold.LastingId.IsNone ? 0 : occCold.LastingId.Value;
+                if (occLid == 0 || !owners.Contains(occLid))
+                    EvictTownSleeperFromBed(world, bed);
+            }
+        }
         _dirty = true;
         Log($"bed {site.Name} ({cmd.Site}): {(added ? "assigned" : "unassigned")} {res.Name}");
     }
@@ -314,19 +329,21 @@ public sealed partial class FiefdomSystem : IBedFilter
     {
         var occ = bed.Occupant;
         if (occ.IsNone || !world.Characters.TryResolveNext(occ, out int slot) || !world.Characters.Next[slot].Alive) return;
-        if (world.Characters.Cold(slot) is not { } cold) return;
-        if (PlayerOrders.Holds(world, slot)) return;
-
+        if (world.Characters.Cold(slot) is not { } cold || cold.Medical is { Incapacitated: true }) return;
         ulong lid = cold.LastingId.IsNone ? 0 : cold.LastingId.Value;
         bool isResident = lid != 0 && _residents.ContainsKey(lid);
-        int bedOwner = world.Buildings.Find(bed.Building)?.Owner ?? -1;
+        int bedOwner = FindSiteOrShell(world, bed.Building)?.Owner ?? -1;
         bool isVisitor = !isResident && (bedOwner < 0 || cold.Faction != bedOwner);
         if (!isResident && !isVisitor) return;
+        bool orderMatchesBed = cold.OrderQueue.Front is { Row: TaskType.UseBed, Site: var os } && os == bed.Id;
+        bool holdingOtherOrder = PlayerOrders.Holds(world, slot) && !orderMatchesBed;
+        if (!isVisitor && holdingOtherOrder) return;
 
         if (lid != 0 && _bedHealing.TryGetValue(lid, out var healBed) && healBed == bed.Id)
             _bedHealing.Remove(lid);
+        _cityInnStays.Remove(occ);
 
-        cold.OrderQueue.Clear();
+        if (orderMatchesBed) cold.OrderQueue.Clear();
         if (cold.InSomething == HeldState.Bed) world.Fixtures.GetOutOfBed(world, occ);
         if (world.Characters.Next[slot].Task == (byte)CharacterTask.Sleep)
             TaskStart.End(world, slot, TaskEnd.Stopped);

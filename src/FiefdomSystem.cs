@@ -241,6 +241,12 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         bool refreshView = false;
         foreach (var command in commands)
         {
+            if (IsEngineViewRefreshCommand(command))
+            {
+                _dirty = true;
+                refreshView = true;
+                continue;
+            }
             if (MpBridge.CommandSeat(command) > 0 && !AllowCommand(world, command)) continue;
             switch (command)
             {
@@ -336,6 +342,13 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             PublishBuiltView(world);
         }
     }
+
+    static bool IsEngineViewRefreshCommand(SimCommand command) =>
+        command is Meitou.Simulation.Construction.SetTownPublic
+            or Meitou.Simulation.Construction.SetBuildingPublic
+            or Meitou.Simulation.Locks.ToggleDoorLocksOrder
+            or Meitou.Simulation.Locks.ToggleDoorsOrder
+        || command.GetType().Name is "SetSiteAccessTier" or "SetSitePublicUse";
 
     bool ApplyOtherCommand(World world, SimCommand command) =>
         ApplyCrimeCommand(world, command)
@@ -647,15 +660,35 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         foreach (string id in _sells.Keys.Where(id => world.Buildings.Find(id) is null).ToList()) _sells.Remove(id);
         foreach (string id in _cosmeticPosts.Where(id => world.Buildings.Find(id) is null).ToList()) _cosmeticPosts.Remove(id);
         PruneBeds(world);
+        PruneDemolishedGateGuards(world);
         PruneCustomJobs(world);
         if (_visitorShopPlans.Count > 0)
             foreach (int serial in _visitorShopPlans.Keys.Where(s => !_groups.ContainsKey(s)).ToList())
                 _visitorShopPlans.Remove(serial);
+        if (_visitorShopDoneAt.Count > 0)
+            foreach (int serial in _visitorShopDoneAt.Keys.Where(s => !_groups.ContainsKey(s)).ToList())
+                _visitorShopDoneAt.Remove(serial);
         if (_cityShopperPlans.Count > 0)
         {
             foreach (string ckey in _cityShopperPlans.Keys.ToList())
                 if (FindTown(world, ckey) is null)
                     CancelCityPropertyShopper(world, ckey);
+        }
+        if (_cityInnStays.Count > 0)
+        {
+            var goneTowns = _cityInnStays.Values
+                .Select(static s => s.TownKey)
+                .Distinct(StringComparer.Ordinal)
+                .Where(k => FindTown(world, k) is null)
+                .OrderBy(static k => k, StringComparer.Ordinal)
+                .ToList();
+            foreach (string goneKey in goneTowns)
+                WakeCityInnGuestsIn(world, townKey: goneKey);
+        }
+        if (_cityNextInnAt.Count > 0)
+        {
+            foreach (string ckey in _cityNextInnAt.Keys.Where(k => FindTown(world, k) is null).ToList())
+                _cityNextInnAt.Remove(ckey);
         }
         if (_disposalBoxes.Count > 0)
             foreach (string id in _disposalBoxes.Where(id => world.Buildings.Find(id) is not { } dbs || IsArmory(dbs)).ToList())
@@ -718,8 +751,10 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         {
             MigrateLocalizedLineKeys(world);
             CleanNonGateGuards(world);
+            PruneDemolishedGateGuards(world);
             ClearMusterRowsOnLoad(world);
             AdoptReloadedBedHealers(world, clearPending: false);
+            AdoptReloadedCityInnGuests(world, clearPending: false);
             RecoverOrphanedTownAnimals(world);
             MigrateHomelessRobots(world);
             ClearStrayRestOrders(world);

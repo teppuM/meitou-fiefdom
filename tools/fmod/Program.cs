@@ -42,8 +42,8 @@ visitors.Ints["unloaded func"] = 4;
 List<FcsReference> visit =
 [
     new("2825-gamedata.base", 0, 24, 0),
-    new("969-gamedata.base", 0, 24, 50),
-    new("96454-rebirth.mod", 0, 24, 60),
+    new("969-gamedata.base", 0, 24, 65),
+    new("96454-rebirth.mod", 0, 24, 50),
     new(wander.StringId, 0, 24, 30),
 ];
 visitors.References["Leader AI Goals"] = [.. visit];

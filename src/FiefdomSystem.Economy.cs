@@ -180,7 +180,7 @@ public sealed partial class FiefdomSystem
     void ApplySetTownEconomy(World world, SetTownEconomy cmd, SimCommand? source = null)
     {
         if (FindTownByNumber(world, cmd.Town) is not { } town || !IsFiefdom(world, town) || KeyOf(town) is not { } key) return;
-        if (IsCityProperty(town) && cmd.Field != TownEconomyField.WorkerWage) return;
+        if (IsCityProperty(town) && cmd.Field == TownEconomyField.GuardWage) return;
         var state = TownOf(key);
         string actor = source is not null ? ActorPrefix(world, source) : "";
 
@@ -306,13 +306,21 @@ public sealed partial class FiefdomSystem
     /// Whether visiting group <paramref name="group"/> is willing to pay <paramref name="price"/> cats per bed at <paramref name="town"/>.
     /// Always true at or below the town's fair ceiling; above it, frugal travelers balk first while wealthier groups tolerate higher rates.
     /// </summary>
-    bool VisitorsAcceptInnPrice(World world, PlayerTown town, SettlerGroup group, long squadMoney, int sleepersCount, int price)
+    bool VisitorsAcceptInnPrice(World world, PlayerTown town, SettlerGroup group, long squadMoney, int sleepersCount, int price) =>
+        GuestAcceptsInnPrice(world, town, (ulong)(uint)group.Serial, squadMoney, sleepersCount, price);
+
+    /// <summary>
+    /// Whether an inn guest (outpost visitor group or City Property local traveler) is willing to pay <paramref name="price"/> cats per bed at
+    /// <paramref name="town"/>. Always true at or below the town's fair ceiling; above it, frugal travelers balk first while wealthier guests
+    /// tolerate higher rates.
+    /// </summary>
+    bool GuestAcceptsInnPrice(World world, PlayerTown town, ulong rollSeed, long squadMoney, int sleepersCount, int price)
     {
         if (price <= 0) return true;
         int fair = FairInnPriceOf(world, town);
         if (price <= fair) return true;
 
-        ulong roll = Rng.Hash(world.Seed, (ulong)(uint)group.Serial, RollPurpose, 0x1AA9u);
+        ulong roll = Rng.Hash(world.Seed, rollSeed, RollPurpose, 0x1AA9u);
         double willingness = 0.85 + 0.60 * Rng.Float(roll); // 0.85 (frugal) .. 1.45 (generous)
         if (sleepersCount > 0 && squadMoney >= (long)sleepersCount * 1500L) willingness += 0.20;
         long maxPerBed = (long)Math.Round(fair * willingness);

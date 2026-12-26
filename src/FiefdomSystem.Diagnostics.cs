@@ -79,7 +79,10 @@ internal readonly record struct TownHealthMetrics(
     int MissingInputMachines,
     string MissingInputDetail,
     int ReachFailCount,
-    string ReachFailNames);
+    string ReachFailNames,
+    bool OutpostClosedToPublic = false,
+    int PrivatePublicBuildings = 0,
+    string PrivatePublicBuildingNames = "");
 
 public sealed partial class FiefdomSystem
 {
@@ -212,6 +215,25 @@ public sealed partial class FiefdomSystem
                 m.ReachFailCount, m.ReachFailCount);
             string detail = FiefdomText.T($"Repeated pathfinding failures for: {m.ReachFailNames}. Check locked doors, blocked stairs, or cramped furniture.");
             alerts.Add(new TownHealthAlert(HealthSeverity.Warning, summary, detail, FiefdomWindow.ResidentsTab, "jump-stalled"));
+        }
+
+        if (m.OutpostClosedToPublic)
+        {
+            alerts.Add(new TownHealthAlert(
+                HealthSeverity.Warning,
+                FiefdomText.T("Outpost is closed to the public"),
+                FiefdomText.T("This outpost has shops or a guest inn, but is set to Private. Switch the outpost panel to Public so travelers can visit, shop, and rent beds."),
+                FiefdomWindow.OverviewTab, ""));
+        }
+
+        if (m.PrivatePublicBuildings > 0)
+        {
+            string summary = FiefdomText.Plural(
+                "{1} shop or guest building is private or locked",
+                "{1} shop or guest buildings are private or locked",
+                m.PrivatePublicBuildings, m.PrivatePublicBuildings);
+            string detail = FiefdomText.T($"Travelers cannot enter: {m.PrivatePublicBuildingNames}. Select the building, set it to Public, and keep a door unlocked.");
+            alerts.Add(new TownHealthAlert(HealthSeverity.Warning, summary, detail, FiefdomWindow.OverviewTab, ""));
         }
 
         if (m.OpenRecruitment && m.Residents < m.Cap && (m.HomesCount == 0 || m.FreeBeds <= 0))
@@ -476,6 +498,35 @@ public sealed partial class FiefdomSystem
         foreach (var pr in PrisonerLines(world, town, state))
             if (pr.Sentence == Sentence.None) unsentenced++;
 
+        // Detect closed outpost / private or locked shop and guest buildings so players see why travelers stay away
+        bool hasAnyShopOrInn = false;
+        var privatePublicBuildingIds = new HashSet<string>(StringComparer.Ordinal);
+        var privatePublicBuildingNames = new List<string>();
+        void NotePrivatePublic(BuildSite host)
+        {
+            if (privatePublicBuildingIds.Add(host.Id))
+                privatePublicBuildingNames.Add(EngineHooks.SiteDisplayName(host));
+        }
+        foreach (var (id, rules) in _rules)
+        {
+            if ((rules & BuildingRule.Guests) == 0) continue;
+            if (FindSiteOrShell(world, id) is not { Complete: true, Destroyed: false, Ruined: false } gb || TownOf(world, gb) != town.Number) continue;
+            hasAnyShopOrInn = true;
+            if (!IsBuildingAccessibleToVisitors(world, gb)) NotePrivatePublic(gb);
+        }
+        foreach (var (m, site) in GetWorldIndex(world).ForTown(town.Number).CompleteMachines)
+        {
+            if (m.Data.Function != ShopCounterFunction) continue;
+            bool staffedOrStocked = (m.Storage is { Items.Count: > 0 }) || MerchantOf(world, site.Id).HasValue;
+            if (!staffedOrStocked) continue;
+            hasAnyShopOrInn = true;
+            if (site.Parent is not null
+                && FindParentSiteOrShell(world, site) is { Complete: true, Destroyed: false, Ruined: false } host
+                && !IsBuildingAccessibleToVisitors(world, host))
+                NotePrivatePublic(host);
+        }
+        privatePublicBuildingNames.Sort(StringComparer.OrdinalIgnoreCase);
+
         var metrics = new TownHealthMetrics(
             Residents: residents,
             OrganicResidents: organic,
@@ -505,7 +556,10 @@ public sealed partial class FiefdomSystem
             MissingInputMachines: missingInput,
             MissingInputDetail: JoinSample(missingInputDetails, missingInput),
             ReachFailCount: reachFailNames.Count,
-            ReachFailNames: JoinSample(reachFailNames, reachFailNames.Count));
+            ReachFailNames: JoinSample(reachFailNames, reachFailNames.Count),
+            OutpostClosedToPublic: !IsCityProperty(town) && hasAnyShopOrInn && !town.Public,
+            PrivatePublicBuildings: privatePublicBuildingIds.Count,
+            PrivatePublicBuildingNames: JoinSample(privatePublicBuildingNames, privatePublicBuildingIds.Count));
 
         return BuildHealthAlertList(in metrics);
     }

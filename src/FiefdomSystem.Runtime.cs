@@ -33,7 +33,11 @@ public sealed partial class FiefdomSystem
         _platoons.Clear();
         _walking.Clear();
         _visitorShopPlans.Clear();
+        _visitorShopDoneAt.Clear();
         _cityShopperPlans.Clear();
+        _cityInnStays.Clear();
+        _cityNextInnAt.Clear();
+        _cityInnReloadPending = true;
         _seenStates.Clear();
         _lastDistance.Clear();
         _hurry.Clear();

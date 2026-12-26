@@ -387,6 +387,20 @@ public sealed partial class FiefdomSystem
 
     void CleanupRemovedDuty(World world, CustomJobDef def, CustomDuty removed)
     {
+        if (removed.Kind == CustomDutyKind.GuardGate)
+        {
+            var table = world.Characters;
+            foreach (var (rid, jid) in _customJobHolders)
+            {
+                if (jid != def.Id) continue;
+                _gatePostActive.Remove(rid);
+                _gateRetry.Remove(rid);
+                var c = world.LastingIds.Find(new LastingId(rid));
+                if (!c.IsNone && table.TryResolveNext(c, out int slot)
+                    && table.Cold(slot) is { Running.Row: (TaskType)GateGuardRow })
+                    TaskStart.End(world, slot, TaskEnd.Stopped);
+            }
+        }
         if (def.Duties.Any(d => d.Kind == removed.Kind)) return;
         // Meals and Tidy share the porter's row: it goes only once neither is left.
         if (removed.Kind is CustomDutyKind.DeliverMeals or CustomDutyKind.TidyItems
@@ -439,6 +453,7 @@ public sealed partial class FiefdomSystem
                 break;
             case CustomDutyKind.GuardGate:
                 _gatePostActive.Remove(rid);
+                _gateRetry.Remove(rid);
                 if (cold is not null) DropGateGuardJob(world, slot, cold);
                 break;
             case CustomDutyKind.StewardDuties:
@@ -2354,7 +2369,9 @@ public sealed partial class FiefdomSystem
 
         if (!on && def.EffectiveGuardClass)
         {
-            if (_gatePostActive.Remove(id)) DropGateGuardJob(world, slot, cold);
+            _gatePostActive.Remove(id);
+            _gateRetry.Remove(id);
+            if (HasRow(cold, GateGuardRow)) DropGateGuardJob(world, slot, cold);
             if (!busy)
             {
                 if (!_customFightCache.TryGetValue(res.Town, out bool inFight))
@@ -2369,31 +2386,43 @@ public sealed partial class FiefdomSystem
 
         if (hasGate)
         {
-            if (!on || busy || world.Buildings.Find(gateSiteId) is not { Complete: true, Destroyed: false } gateSite
+            if (!on || busy)
+            {
+                _gatePostActive.Remove(id);
+                _gateRetry.Remove(id);
+                if (HasRow(cold, GateGuardRow)) DropGateGuardJob(world, slot, cold);
+                return;
+            }
+            if (world.Buildings.Find(gateSiteId) is not { Complete: true, Destroyed: false, Ruined: false, Dismantling: false } gateSite
                 || !GateRecords.Contains(gateSite.Record))
             {
-                if (_gatePostActive.Remove(id)) DropGateGuardJob(world, slot, cold);
-                return;
+                _gatePostActive.Remove(id);
+                _gateRetry.Remove(id);
+                if (HasRow(cold, GateGuardRow)) DropGateGuardJob(world, slot, cold);
             }
-
-            // Honor the 4-guard inside flanking cap per gate (counting dedicated gate guards + custom gate guards).
-            int rank = 0;
-            foreach (var (gid, gg) in _gateGuards)
-                if (gg.Gate == gateSiteId) rank++;
-            foreach (var (cid, _) in _customJobHolders)
+            else
             {
-                if (cid == id) break;
-                if (HasCustomDuty(cid, CustomDutyKind.GuardGate, gateSiteId)) rank++;
+                // Honor the 4-guard inside flanking cap per gate (counting dedicated gate guards + custom gate guards).
+                int rank = 0;
+                foreach (var (gid, gg) in _gateGuards)
+                    if (gg.Gate == gateSiteId) rank++;
+                foreach (var (cid, _) in _customJobHolders)
+                {
+                    if (cid == id) break;
+                    if (HasCustomDuty(cid, CustomDutyKind.GuardGate, gateSiteId)) rank++;
+                }
+                if (rank < EffectiveGatePlaces(res.Town, gateSiteId))
+                {
+                    var (spot, outYaw) = (world.Tick % 150 == 0 || !_gatePostActive.TryGetValue(id, out var existing))
+                        ? ComputeGateRankPost(world, town, gateSite, rank)
+                        : existing;
+                    StepUnifiedGateGuardPost(world, id, slot, cold, gateSiteId, spot, outYaw, insertAtTop: false, woke: false);
+                    return;
+                }
+                _gatePostActive.Remove(id);
+                _gateRetry.Remove(id);
+                if (HasRow(cold, GateGuardRow)) DropGateGuardJob(world, slot, cold);
             }
-            if (rank < EffectiveGatePlaces(res.Town, gateSiteId))
-            {
-                var (spot, outYaw) = (world.Tick % 150 == 0 || !_gatePostActive.TryGetValue(id, out var existing))
-                    ? ComputeGateRankPost(world, town, gateSite, rank)
-                    : existing;
-                StepUnifiedGateGuardPost(world, id, slot, cold, gateSiteId, spot, outYaw, insertAtTop: false, woke: false);
-                return;
-            }
-            if (_gatePostActive.Remove(id)) DropGateGuardJob(world, slot, cold);
         }
 
         if (hasPatrol && on && !busy && world.Tick % 120 == 0)
@@ -2485,7 +2514,8 @@ public sealed partial class FiefdomSystem
                     ? (world.Machines.Find(d.Site) is null && (_production is null || EngineHooks.ResolveNaturalSite(_production, d.Site) is null))
                       || (defTown is not null && !TryMakeNaturalSite(world, d.Site, defTown, out _))
                     : world.Buildings.Find(d.Site) is not { } bsite
-                      || (d.Kind == CustomDutyKind.GuardGate && !GateRecords.Contains(bsite.Record))
+                      || bsite.Dismantling
+                      || (d.Kind == CustomDutyKind.GuardGate && (bsite.Destroyed || bsite.Ruined || !GateRecords.Contains(bsite.Record)))
                       || (d.Kind == CustomDutyKind.OperateMachine && defTown is not null && !IsCityProperty(defTown)
                           && string.IsNullOrEmpty(bsite.Parent) && bsite.Town > 0 && bsite.Town != defTown.Number);
                 if (missing)

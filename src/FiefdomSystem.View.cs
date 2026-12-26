@@ -919,7 +919,7 @@ public sealed partial class FiefdomSystem
         var people = PeopleLines(world, town, state, stockRecords, stockBoxes);
         var healthAlerts = BuildTownHealthAlerts(world, town, state, residents, free, homes.Count, people, stockRecords, stockBoxCount, foodUnits, firstAidKits, robotKits, stockBoxes);
         string visitorNote = isCity
-            ? "City locals and passing travelers shop at indoor public counters."
+            ? CityPropertyVisitorSummary(world, town)
             : VisitorDrawSummary(world, town);
         List<DisposalBoxOption> disposalOptions = [];
         foreach (var (m, site) in GetWorldIndex(world).ForTown(town.Number).CompleteMachines)
@@ -1775,7 +1775,7 @@ public sealed partial class FiefdomSystem
         var parts = new List<string>();
         if ((sells & Goods.Food) != 0) parts.Add("Food");
         if ((sells & Goods.Medicine) != 0) parts.Add("Medicine");
-        if ((sells & Goods.Drugs) != 0) parts.Add("Drugs");
+        if ((sells & Goods.Drugs) != 0) parts.Add("Drinks & Drugs");
         if ((sells & Goods.Weapons) != 0) parts.Add("Weapons");
         if ((sells & Goods.Armour) != 0) parts.Add("Armor");
         if ((sells & Goods.Bags) != 0) parts.Add("Bags");

@@ -19,7 +19,7 @@ sealed partial class FiefdomUi
         var b = town.Budget;
         bool hasLastDay = town.LastPaid > 0 || town.LastUnpaid > 0;
         float budgetCardH = 28f + (hasLastDay ? 10 : 9) * 25f + 12f + 6f;
-        float econCardH = town.IsCityProperty ? 28f + 40f + 8f : 28f + 3 * 40f + 8f;
+        float econCardH = town.IsCityProperty ? 28f + 2 * 40f + 8f : 28f + 3 * 40f + 8f;
         bool leftNeedsScroll = h < budgetCardH + 8f + econCardH;
         float lCardW = leftNeedsScroll ? leftW - 14f : leftW;
         float lKvW = lCardW - 12f;
@@ -48,14 +48,15 @@ sealed partial class FiefdomUi
         bool canManage = FiefdomSystem.LocalViewer.CanManage(town);
         var econ = town.Economy;
         bool anyOverride = town.IsCityProperty
-            ? econ.WorkerWageOverride.HasValue
+            ? econ.WorkerWageOverride.HasValue || econ.InnPriceOverride.HasValue
             : econ.WorkerWageOverride.HasValue || econ.GuardWageOverride.HasValue || econ.InnPriceOverride.HasValue;
         var econCard = MakeCard(keys, "ec-econ",
-            town.IsCityProperty ? "WORKER WAGES" : "WAGES & INN PRICING",
-            anyOverride ? (town.IsCityProperty ? "Custom rate" : "Custom rates") : (town.IsCityProperty ? "Global default" : "Global defaults"),
+            "WAGES & INN PRICING",
+            anyOverride ? "Custom rates" : "Global defaults",
             0f, leftNeedsScroll ? 0f : budgetCardH + 8f, lCardW, econCardH);
         float ey = 28f;
-        ey = AddEconomyRow(econCard, keys, "ec-e-worker", ey, 0, lKvW, canManage,
+        int econRowIdx = 0;
+        ey = AddEconomyRow(econCard, keys, "ec-e-worker", ey, econRowIdx++, lKvW, canManage,
             "Worker wage", FiefdomText.T($"{econ.EffectiveWorkerWage}c/shift"), econ.WorkerWageOverride.HasValue,
             FiefdomText.T(econ.WorkerWageStatus), econ.WorkerWageTone, "worker",
             town.IsCityProperty
@@ -63,7 +64,7 @@ sealed partial class FiefdomUi
                 : "Per-town shift wage for workstations, town roles, and non-guard custom jobs. Higher pay attracts skilled workers and raises pull; stingy pay risks quitting.");
         if (!town.IsCityProperty)
         {
-            ey = AddEconomyRow(econCard, keys, "ec-e-guard", ey, 1, lKvW, canManage,
+            ey = AddEconomyRow(econCard, keys, "ec-e-guard", ey, econRowIdx++, lKvW, canManage,
                 "Guard wage",
                 econ.EffectivePatrolWage != econ.EffectiveGuardWage
                     ? FiefdomText.T($"{econ.EffectiveGuardWage}c/day (road: {econ.EffectivePatrolWage}c)")
@@ -71,11 +72,13 @@ sealed partial class FiefdomUi
                 econ.GuardWageOverride.HasValue,
                 FiefdomText.T(econ.GuardWageStatus), econ.GuardWageTone, "guard",
                 "Per-town daily wage for town guards, gate guards, guard custom jobs, and road patrols. Higher pay attracts tougher recruits and raises pull; low pay causes resignations.");
-            AddEconomyRow(econCard, keys, "ec-e-inn", ey, 2, lKvW, canManage,
-                "Inn bed price", econ.EffectiveInnPrice <= 0 ? "Free" : FiefdomText.T($"{econ.EffectiveInnPrice}c/night"), econ.InnPriceOverride.HasValue,
-                FiefdomText.T(econ.InnPriceStatus), econ.InnPriceTone, "inn",
-                "Nightly bed price for visiting guests. Fair ceiling rises as your town opens stocked shops; overpriced rooms turn frugal visitors away and hurt draw.");
         }
+        AddEconomyRow(econCard, keys, "ec-e-inn", ey, econRowIdx, lKvW, canManage,
+            "Inn bed price", econ.EffectiveInnPrice <= 0 ? "Free" : FiefdomText.T($"{econ.EffectiveInnPrice}c/night"), econ.InnPriceOverride.HasValue,
+            FiefdomText.T(econ.InnPriceStatus), econ.InnPriceTone, "inn",
+            town.IsCityProperty
+                ? "Nightly bed price for local guests staying in your public guest inn buildings. Fair ceiling rises as you open stocked shops."
+                : "Nightly bed price for visiting guests. Fair ceiling rises as your town opens stocked shops; overpriced rooms turn frugal visitors away and hurt draw.");
 
         if (leftNeedsScroll)
         {

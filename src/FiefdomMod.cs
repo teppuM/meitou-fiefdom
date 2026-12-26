@@ -257,6 +257,24 @@ public sealed class FiefdomMod : IMod
             context.Enqueue(new SetTownEconomy(town.Number, kind, val) { Tick = context.Tick });
             return $"{town.Name}: setting {kind} to {(val is { } v ? $"{v}c" : "default")}.";
         }, hasField: true);
+        AddRow(context, "Fiefdom: log town overview (testing)", _ =>
+        {
+            var parts = new List<string>();
+            foreach (var town in FiefdomSystem.View.Details.Values.OrderBy(t => t.Number))
+            {
+                string alerts = town.HealthAlerts.Count == 0
+                    ? "none"
+                    : string.Join(" | ", town.HealthAlerts.Select(a => $"[{a.Severity}] {FiefdomText.Plain(a.Summary)}: {FiefdomText.Plain(a.Detail)}"));
+                string vis = FiefdomText.Plain(town.VisitorDrawNote);
+                string shops = string.Join("; ", FiefdomSystem.View.Shops.Values.Where(s => s.Town == town.Number)
+                    .OrderBy(s => s.Site, StringComparer.Ordinal)
+                    .Select(s => $"{s.Site}={FiefdomSystem.GoodsSummary(s.Sells)}"));
+                string line = $"{town.Name} (#{town.Number}, city={town.IsCityProperty}, inn={town.Economy.EffectiveInnPrice}c): visitorDraw=[{vis}]; alerts=[{alerts}]; shops=[{shops}]";
+                FiefdomSystem.Log("overview: " + line);
+                parts.Add(line);
+            }
+            return parts.Count == 0 ? "No Fiefdom town." : string.Join("\n", parts);
+        });
         AddRow(context, "Fiefdom: log town crime: who switched it on, testing thieves, open cases (testing)", context =>
         {
             context.Enqueue(new DebugLogCrime { Tick = context.Tick });

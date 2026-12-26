@@ -823,6 +823,7 @@ public sealed partial class FiefdomSystem
         if (_population is null) return;
         if (_reattach) Reattach(world);
         if (_bedHealingReloadPending) AdoptReloadedBedHealers(world, clearPending: true);
+        if (_cityInnReloadPending) AdoptReloadedCityInnGuests(world, clearPending: true);
         ClearStrayRestOrders(world);
 
         foreach (var group in _groups.Values.ToList()) StepGroup(world, group);
@@ -831,6 +832,7 @@ public sealed partial class FiefdomSystem
             if (IsCityProperty(town))
             {
                 StepCityPropertyShoppers(world, town, state);
+                StepCityPropertyInnGuests(world, town, state);
                 continue;
             }
             Arrivals(world, town, state);
@@ -988,6 +990,8 @@ public sealed partial class FiefdomSystem
                 continue;
             }
             _platoons[group.Serial] = p.Id;
+            if (group.Visiting && group.Shopped && !group.Trading && !double.IsNaN(group.ArrivedAt))
+                _visitorShopDoneAt.TryAdd(group.Serial, group.ArrivedAt);
             PopulationSystem.HoldPlatoon(world, p.Id, true);
             if (FindTown(world, group.Town) is { } town) PopulationSystem.SendPlatoon(world, p.Id, Centre(town));
         }
@@ -2576,30 +2580,19 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// How strongly the town draws settlers, 0 to 100, with the reasons: guarded by the player's own people, a bar and a shop raise it; no one of
-    /// the player's in town and residents killed lately lower it.
+    /// How strongly the town draws settlers, 0 to 100, with the reasons: defenders protecting the town (your squad members in town plus
+    /// town guards, gate guards, turret gunners, custom-job guards, lent guards, guard captain, and in-town road patrols), shops, inns, and
+    /// wages raise it; no defenders and recent resident killings or unhappy departures lower it.
     /// </summary>
     (int Score, List<string> Reasons) Pull(World world, PlayerTown town, TownState state)
     {
         var reasons = new List<string> { "50 to start" };
         int score = 50;
         int residents = ResidentsOf(state.Key);
-        int defenders = Defenders(world, town);
-        if (defenders == 0)
-        {
-            score -= 20;
-            reasons.Add("-20 none of your people in town to guard it");
-        }
-        else if (residents == 0 || defenders * 5 >= residents)
-        {
-            score += 15;
-            reasons.Add(FiefdomText.T($"+15 guarded ({defenders} of your people in town)"));
-        }
-        else
-        {
-            score += 5;
-            reasons.Add(FiefdomText.T($"+5 thinly guarded ({defenders} of your people for {residents} residents)"));
-        }
+        int defenders = Defenders(world, town, state);
+        var (secDelta, secReason) = SecurityPullContribution(defenders, residents);
+        score += secDelta;
+        reasons.Add(secReason);
 
         // Shops are active stocked merchant shops and unstaffed player shop counters standing complete in town and holding goods.
         bool goods = false, food = false;
@@ -2684,20 +2677,101 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// The player's own characters (not residents, not independent squads) alive, awake and inside the town.
+    /// Security pull delta and breakdown reason from <paramref name="defenders"/> protecting <paramref name="residents"/>.
     /// </summary>
-    static int Defenders(World world, PlayerTown town)
+    internal static (int Delta, string Reason) SecurityPullContribution(int defenders, int residents)
+    {
+        if (defenders <= 0)
+            return (-20, "-20 no defenders in town to guard it");
+        if (residents <= 0 || defenders * 5 >= residents)
+            return (15, FiefdomText.Plural("+15 guarded (1 defender in town)", "+15 guarded ({1} defenders in town)", defenders, defenders));
+        return (5, FiefdomText.Plural("+5 thinly guarded (1 defender for {2} residents)", "+5 thinly guarded ({1} defenders for {2} residents)", defenders, defenders, residents));
+    }
+
+    /// <summary>
+    /// Extra distance beyond <see cref="PlayerTown.Radius"/> within which assigned town guards, gate guards, turret gunners, and lent
+    /// guard squads still count as defending the town (wall gates and perimeter turrets frequently stand at or just past the town ring).
+    /// </summary>
+    internal const float DefenderPerimeterMargin = 250f;
+
+    /// <summary>
+    /// Pure classification rule used by <see cref="Defenders"/> so every defender category and exclusion stays testable.
+    /// </summary>
+    internal static bool CountsAsTownDefender(
+        bool playerLed, bool lentGuard, bool inTown, bool inPerimeter,
+        bool isTownResident, bool stoppedUnpaid, bool unavailableAway, bool inRoadSquad,
+        bool isGuardOrCustomGuard, bool isTurretGunner, bool isCaptain, bool isRoadPatrol)
+    {
+        if (!inPerimeter) return false;
+        if (playerLed) return inTown;
+        if (stoppedUnpaid || unavailableAway) return false;
+        if (lentGuard) return true;
+        if (!isTownResident) return false;
+        if (isGuardOrCustomGuard || isTurretGunner || isCaptain) return !inRoadSquad || (inTown && isRoadPatrol);
+        return inTown && isRoadPatrol;
+    }
+
+    /// <summary>
+    /// Living, non-incapacitated defenders protecting <paramref name="town"/>: player-led squad members in town plus Fiefdom's own
+    /// patrol guards, gate guards, turret gunners, guard-class custom job holders, guard captain, lent guard squads, and road patrol
+    /// members currently in town. Excludes unpaid-stopped, imprisoned, carried, outsider-enslaved, relocating, and away/convoy characters.
+    /// </summary>
+    internal int Defenders(World world, PlayerTown town, TownState state)
     {
         var table = world.Characters;
         var centre = Centre(town);
         float r2 = town.Radius * town.Radius;
+        float perimeterR = town.Radius + DefenderPerimeterMargin;
+        float perimeterR2 = perimeterR * perimeterR;
         int n = 0;
         for (int i = 0; i < table.HighWater; i++)
         {
-            if (!table.Next[i].Alive || table.Cold(i) is not { DiedTick: < 0, Medical.Incapacitated: false } cold || cold.Faction != town.Owner) continue;
-            if (world.Squads.Find(cold.SquadId) is not { Independent: false }) continue;
+            if (!table.Next[i].Alive
+                || table.Cold(i) is not { DiedTick: < 0, Medical.Incapacitated: false, IsImprisoned: false, CarriedBy.IsNone: true } cold
+                || cold.Faction != town.Owner) continue;
             var at = table.Next[i].Position;
-            if (Vector2.DistanceSquared(new Vector2(at.X, at.Z), centre) <= r2) n++;
+            float d2 = Vector2.DistanceSquared(new Vector2(at.X, at.Z), centre);
+            if (d2 > perimeterR2) continue;
+
+            bool inTown = d2 <= r2;
+            bool playerLed = world.Squads.Find(cold.SquadId) is { Independent: false };
+            bool lentGuard = !playerLed && !SquadRegistry.IsAnimal(cold) && cold.SlaveState != 1
+                && _lent.TryGetValue(cold.SquadId, out var lent) && lent.TownKey == state.Key && lent.Role == LendRole.Guards;
+
+            bool isTownResident = false, stoppedUnpaid = false, unavailableAway = false, inRoadSquad = false;
+            bool isGuardOrCustom = false, isTurret = false, isCaptain = false, isRoadPatrol = false;
+            if (!playerLed && !cold.LastingId.IsNone)
+            {
+                ulong lid = cold.LastingId.Value;
+                if (lentGuard)
+                {
+                    stoppedUnpaid = _pay.TryGetValue(lid, out var lpay) && StoppedUnpaid(lid, lpay.Unpaid);
+                    unavailableAway = !stoppedUnpaid && (IsResidentAwayCaptured(world, lid, state.Key) || _relocations.ContainsKey(lid) || IsInPrisonerConvoy(lid));
+                }
+                else if (_residents.TryGetValue(lid, out var res) && res.Town == state.Key)
+                {
+                    isTownResident = true;
+                    stoppedUnpaid = _pay.TryGetValue(lid, out var pay) && StoppedUnpaid(lid, pay.Unpaid);
+                    if (!stoppedUnpaid)
+                    {
+                        unavailableAway = IsResidentAwayCaptured(world, lid, state.Key) || _relocations.ContainsKey(lid) || IsInPrisonerConvoy(lid);
+                        if (!unavailableAway)
+                        {
+                            isRoadPatrol = _patrolLeaders.ContainsKey(lid) || _roadGuards.ContainsKey(lid);
+                            isGuardOrCustom = IsGuardOrCustomGuard(lid);
+                            isTurret = !isGuardOrCustom && IsTurretGunner(world, lid, cold);
+                            isCaptain = !isGuardOrCustom && !isTurret && state.Captain == lid;
+                            if (isGuardOrCustom || isTurret || isCaptain)
+                                inRoadSquad = InRoadSquad(world, cold.SquadId);
+                        }
+                    }
+                }
+            }
+
+            if (CountsAsTownDefender(playerLed, lentGuard, inTown, inPerimeter: true,
+                    isTownResident, stoppedUnpaid, unavailableAway, inRoadSquad,
+                    isGuardOrCustom, isTurret, isCaptain, isRoadPatrol))
+                n++;
         }
         return n;
     }

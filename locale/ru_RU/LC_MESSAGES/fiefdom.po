@@ -613,6 +613,9 @@ msgstr "{1} становится капитаном стражи"
 msgid "{1} left the gate guards: the gate is gone"
 msgstr "{1} уходит из охраны ворот: ворот больше нет"
 
+msgid "{1} moved to town guards: the gate is gone"
+msgstr "{1} переходит в городскую стражу: ворот больше нет"
+
 msgid "You need {1} cats to hire {2}."
 msgstr "Чтобы нанять {2}, нужно {1} катов."
 
@@ -1060,14 +1063,20 @@ msgstr "гости ({1}): {2}"
 msgid "a group ({1}) {2}"
 msgstr "группа ({1}): {2}"
 
-msgid "-20 none of your people in town to guard it"
-msgstr "-20 в городе нет ваших людей для охраны"
+msgid "-20 no defenders in town to guard it"
+msgstr "-20 в городе нет защитников для охраны"
 
-msgid "+15 guarded ({1} of your people in town)"
-msgstr "+15 под охраной (ваших людей в городе: {1})"
+msgid "+15 guarded (1 defender in town)"
+msgid_plural "+15 guarded ({1} defenders in town)"
+msgstr[0] "+15 под охраной ({1} защитник в городе)"
+msgstr[1] "+15 под охраной ({1} защитника в городе)"
+msgstr[2] "+15 под охраной ({1} защитников в городе)"
 
-msgid "+5 thinly guarded ({1} of your people for {2} residents)"
-msgstr "+5 слабая охрана (ваших людей: {1}, жителей: {2})"
+msgid "+5 thinly guarded (1 defender for {2} residents)"
+msgid_plural "+5 thinly guarded ({1} defenders for {2} residents)"
+msgstr[0] "+5 слабая охрана ({1} защитник на {2} жителей)"
+msgstr[1] "+5 слабая охрана ({1} защитника на {2} жителей)"
+msgstr[2] "+5 слабая охрана ({1} защитников на {2} жителей)"
 
 msgid "+10 goods for sale"
 msgstr "+10 товары на продажу"
@@ -5661,3 +5670,75 @@ msgstr "скрыто"
 
 msgid "runs automatically"
 msgstr "работает автоматически"
+
+msgid "Drinks & Drugs"
+msgstr "Напитки и наркотики"
+
+msgid "1 open shop"
+msgstr "1 открытая лавка"
+
+msgid "{1} open shops"
+msgstr "{1} открытых лавок"
+
+msgid "City locals visit your open shop."
+msgstr "Местные жители заходят в вашу открытую лавку."
+
+msgid "City locals visit your {1} open shops."
+msgstr "Местные жители заходят в ваши открытые лавки ({1})."
+
+msgid "City locals visit your {1} and {2}."
+msgstr "Местные жители посещают ваши {1} и {2}."
+
+msgid "City locals can use your open public counter and {1}."
+msgstr "Местные жители могут пользоваться открытым прилавком и {1}."
+
+msgid "City locals can shop at your open public counter (turn on Sell to townsfolk on the counter)."
+msgstr "Местные жители могут покупать у открытого прилавка (включите «Продавать горожанам» на прилавке)."
+
+msgid "City locals can rent beds at your {1} at night."
+msgstr "Местные жители могут снимать койки в вашей {1} ночью."
+
+msgid "none (outpost is closed to the public; switch the outpost panel to Public to welcome visitors)."
+msgstr "нет (аванпост закрыт для гостей; переключите панель аванпоста на «Открыт», чтобы принимать посетителей)."
+
+msgid "none yet (your shop or guest building is Private or locked; set it to Public and unlock its doors)."
+msgstr "пока нет (здание лавки или гостиницы частное или заперто; сделайте его общим и отоприте двери)."
+
+msgid "none yet (open a public stocked shop counter or mark a public building for Guests)."
+msgstr "пока нет (откройте общий прилавок с товарами или отметьте общее здание для гостей)."
+
+msgid "Outpost is closed to the public"
+msgstr "Аванпост закрыт для посетителей"
+
+msgid "This outpost has shops or a guest inn, but is set to Private. Switch the outpost panel to Public so travelers can visit, shop, and rent beds."
+msgstr "В аванпосте есть лавки или гостиница, но он отмечен как частный. Переключите панель аванпоста на «Открыт», чтобы путники приходили за покупками и ночлегом."
+
+msgid "{1} shop or guest building is private or locked"
+msgid_plural "{1} shop or guest buildings are private or locked"
+msgstr[0] "{1} здание лавки или гостиницы частное или заперто"
+msgstr[1] "{1} здания лавок или гостиниц частные или заперты"
+msgstr[2] "{1} зданий лавок или гостиниц частные или заперты"
+
+msgid "Travelers cannot enter: {1}. Select the building, set it to Public, and keep a door unlocked."
+msgstr "Путники не могут войти в: {1}. Выберите здание, сделайте его общим и оставьте дверь открытой."
+
+msgid "Manage your owned buildings in this settlement as a scoped Fiefdom property (residents, guest inns, work posts, shops, storage, and porters; no guards, settlers, or town laws)."
+msgstr "Управлять купленными зданиями в этом поселении как городской собственностью Fiefdom (жители, гостиницы, рабочие места, лавки, склады и носильщики; без стражи, поселенцев и законов)."
+
+msgid "Residents live here, one per bed (robots need no bed). Press to make it a guest inn (guardhouses are unavailable in city properties)."
+msgstr "Здесь живут жители, по одному на койку (роботам койка не нужна). Нажмите, чтобы сделать здание гостиницей (казармы недоступны в городской собственности)."
+
+msgid "City locals and travelers rent beds here at night when the building is open to the public. Press to house nobody (guardhouses are unavailable in city properties)."
+msgstr "Местные жители и путники снимают здесь койки ночью, когда здание открыто для всех. Нажмите, чтобы освободить здание (казармы недоступны в городской собственности)."
+
+msgid "Nobody lives here. Press to let residents move in, one per bed (guardhouses are unavailable in city properties)."
+msgstr "Здесь никто не живёт. Нажмите, чтобы поселить жителей, по одному на койку (казармы недоступны в городской собственности)."
+
+msgid "Nightly bed price for local guests staying in your public guest inn buildings. Fair ceiling rises as you open stocked shops."
+msgstr "Цена койки за ночь для местных гостей в ваших открытых гостиницах. Разумный предел растёт с числом открытых лавок с товарами."
+
+msgid "local guest ({1}) stayed the night at {2} ({3})"
+msgstr "местный гость ({1}) переночевал в {2} ({3})"
+
+msgid "local traveler ({1}) passed on {2} ({3} cats/bed was too steep)"
+msgstr "местный путник ({1}) отказался от ночлега в {2} ({3} кат./койка слишком дорого)"

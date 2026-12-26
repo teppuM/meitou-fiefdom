@@ -97,8 +97,10 @@ public sealed partial class FiefdomSystem
 
     bool IsTurretGunner(World world, ulong id, CharacterCold cold)
     {
-        if (_holders.TryGetValue(id, out var h) && FindTown(world, h.Town) is { } t
-            && PostAt(world, t.Number, h.Site, h.Offer, h.CustomKind) is { Kind: PostKind.Turret })
+        if (_holders.TryGetValue(id, out var h)
+            && h.Offer == 0 && h.CustomKind is null && h.Site.Length > 0
+            && world.Machines.Find(h.Site) is { Data.Function: Meitou.Data.World.ObjectRanges.TurretFunction }
+            && world.Buildings.Find(h.Site) is { Complete: true, Destroyed: false })
             return true;
         if (HasCustomDuty(id, CustomDutyKind.ManTurret)) return true;
         for (int i = 0; i < cold.Jobs.Count; i++)

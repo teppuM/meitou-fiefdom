@@ -98,10 +98,28 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Whether a counter of the town sells to its visitors: its building is complete, public and in the town, or it stands outdoors in the town.
+    /// Whether <paramref name="building"/> is currently marked open to the public, reading live fixture state first so bought city houses stay
+    /// accurate even while paused.
+    /// </summary>
+    static bool IsBuildingPublic(World world, BuildSite building) =>
+        world.Fixtures.PublicOf(building.Id) ?? building.Public;
+
+    /// <summary>
+    /// Whether non-faction visitors can enter <paramref name="building"/> (complete, intact, public, and not shut or locked on all doors).
+    /// </summary>
+    static bool IsBuildingAccessibleToVisitors(World world, BuildSite building) =>
+        building is { Complete: true, Destroyed: false, Ruined: false }
+        && IsBuildingPublic(world, building)
+        && !world.Fixtures.IsShut(building.Id)
+        && !world.Fixtures.AllDoorsLocked(building.Id);
+
+    /// <summary>
+    /// Whether a counter of the town sells to its visitors: its building is complete, public, unlocked, and in the town, or it stands outdoors in an outpost.
     /// </summary>
     bool SellsToVisitors(World world, PlayerTown town, BuildSite counter) => counter.Parent is not null
-        ? FindParentSiteOrShell(world, counter) is { Complete: true, Public: true } building && TownOf(world, building) == town.Number
+        ? FindParentSiteOrShell(world, counter) is { } building
+          && IsBuildingAccessibleToVisitors(world, building)
+          && TownOf(world, building) == town.Number
         : !IsCityProperty(town) && TownOf(world, counter) == town.Number;
 
     /// <summary>
@@ -144,6 +162,8 @@ public sealed partial class FiefdomSystem
     /// </summary>
     string VisitorDrawSummary(World world, PlayerTown town)
     {
+        if (!town.Public)
+            return "none (outpost is closed to the public; switch the outpost panel to Public to welcome visitors).";
         var (every, maxConcurrent, stocked) = VisitorCadenceOf(world, town);
         bool inn = HasOpenInn(world, town);
         bool playerCounter = PublicCounters(world, town).Any(c => c.Stock.Items.Count > 0);
@@ -161,6 +181,62 @@ public sealed partial class FiefdomSystem
             : FiefdomText.Sub($"about every {hours} hours, {groupsText} ({parts[0]}). Specialty shops add more draw.");
     }
 
+    /// <summary>
+    /// Plain summary of local foot traffic and inn availability for a City Property inside an existing NPC settlement.
+    /// </summary>
+    string CityPropertyVisitorSummary(World world, PlayerTown town)
+    {
+        int openMerchants = 0;
+        foreach (var (site, _, stock) in ActiveMerchantShops(world, town))
+            if (stock.Items.Count > 0 && IsCityCounterBuildingOpen(world, site)) openMerchants++;
+        bool openPlayerCounter = PublicCounters(world, town).Any(c => c.Stock.Items.Count > 0 && IsCityCounterBuildingOpen(world, c.Site));
+        bool openInn = HasOpenInn(world, town);
+        string innTag = openInn && KeyOf(town) is { } key ? InnDrawTag(world, town, TownOf(key)) : "open inn";
+
+        if (openMerchants > 0 && openInn)
+        {
+            string shopPart = openMerchants == 1 ? "1 open shop" : FiefdomText.Sub($"{openMerchants} open shops");
+            return FiefdomText.Sub($"City locals visit your {shopPart} and {innTag}.");
+        }
+        if (openMerchants == 1)
+            return "City locals visit your open shop.";
+        if (openMerchants > 1)
+            return FiefdomText.Sub($"City locals visit your {openMerchants} open shops.");
+        if (openPlayerCounter && openInn)
+            return FiefdomText.Sub($"City locals can use your open public counter and {innTag}.");
+        if (openPlayerCounter)
+            return "City locals can shop at your open public counter (turn on Sell to townsfolk on the counter).";
+        if (openInn)
+            return FiefdomText.Sub($"City locals can rent beds at your {innTag} at night.");
+
+        bool hasPrivateShopOrInn = HasPrivateOrLockedShopOrInn(world, town);
+        if (hasPrivateShopOrInn)
+            return "none yet (your shop or guest building is Private or locked; set it to Public and unlock its doors).";
+        return "none yet (open a public stocked shop counter or mark a public building for Guests).";
+    }
+
+    bool HasPrivateOrLockedShopOrInn(World world, PlayerTown town)
+    {
+        foreach (var (id, rules) in _rules)
+        {
+            if ((rules & BuildingRule.Guests) == 0) continue;
+            if (FindSiteOrShell(world, id) is { Complete: true, Destroyed: false, Ruined: false } gb
+                && TownOf(world, gb) == town.Number
+                && !IsBuildingAccessibleToVisitors(world, gb))
+                return true;
+        }
+        foreach (var (m, site) in GetWorldIndex(world).ForTown(town.Number).CompleteMachines)
+        {
+            if (m.Data.Function != ShopCounterFunction || site.Parent is null) continue;
+            bool staffedOrStocked = (m.Storage is { Items.Count: > 0 }) || MerchantOf(world, site.Id).HasValue;
+            if (!staffedOrStocked) continue;
+            if (FindParentSiteOrShell(world, site) is { Complete: true, Destroyed: false, Ruined: false } host
+                && !IsBuildingAccessibleToVisitors(world, host))
+                return true;
+        }
+        return false;
+    }
+
     sealed class VisitorShopPlan
     {
         public readonly List<string> CounterIds = [];
@@ -175,6 +251,7 @@ public sealed partial class FiefdomSystem
     }
 
     readonly SortedDictionary<int, VisitorShopPlan> _visitorShopPlans = [];
+    readonly Dictionary<int, double> _visitorShopDoneAt = [];
     readonly Dictionary<string, (Vector3 Spot, float Yaw, long Tick)> _customerCounterSpots = new(StringComparer.Ordinal);
 
     /// <summary>
@@ -416,6 +493,7 @@ public sealed partial class FiefdomSystem
     void FinishVisitorShopping(World world, SettlerGroup group, Squad squad, bool hasVisitorPackage)
     {
         group.Shopped = true;
+        _visitorShopDoneAt[group.Serial] = world.GameHours;
         _dirty = true;
         if (_ai is not null && hasVisitorPackage)
             _ai.Inputs(world, [new ChangeAi(squad.Id, VisitorPackage) { Tick = world.Tick }]);
@@ -562,8 +640,35 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Complete, public buildings in <paramref name="town"/> marked <see cref="BuildingRule.Guests"/> that hold at least one complete bed,
-    /// with their free bed fixtures (ordered deterministically by building id then bed id).
+    /// Whether <paramref name="gameHours"/> falls inside inn check-in hours (<see cref="InnFrom"/> evening through <see cref="InnUntil"/> before dawn).
+    /// </summary>
+    internal static bool IsInnNightHour(double gameHours)
+    {
+        double hour = gameHours - Math.Floor(gameHours / 24.0) * 24.0;
+        return hour >= InnFrom || hour < InnUntil;
+    }
+
+    /// <summary>
+    /// The next 08:00 morning game hour after <paramref name="gameHours"/>.
+    /// </summary>
+    internal static double NextInnMorningHour(double gameHours)
+    {
+        double morning = Math.Floor(gameHours / 24.0) * 24.0 + 8.0;
+        return gameHours >= morning ? morning + 24.0 : morning;
+    }
+
+    bool IsInnBuildingOpen(World world, PlayerTown town, string buildingId, out BuildSite building)
+    {
+        building = null!;
+        if (FindSiteOrShell(world, buildingId) is not { } b) return false;
+        if (!IsBuildingAccessibleToVisitors(world, b) || TownOf(world, b) != town.Number) return false;
+        building = b;
+        return true;
+    }
+
+    /// <summary>
+    /// Complete, public, unlocked buildings in <paramref name="town"/> marked <see cref="BuildingRule.Guests"/> that hold at least one complete
+    /// regular bed (excluding skeleton repair beds), with their free bed fixtures (ordered deterministically by building id then bed id).
     /// </summary>
     List<(BuildSite Building, List<Fixture> FreeBeds)> OpenInns(World world, PlayerTown town)
     {
@@ -571,13 +676,14 @@ public sealed partial class FiefdomSystem
         foreach (var (id, rules) in _rules)
         {
             if ((rules & BuildingRule.Guests) == 0) continue;
-            if (world.Buildings.Find(id) is not { Complete: true, Destroyed: false, Ruined: false, Public: true } building) continue;
-            if (TownOf(world, building) != town.Number) continue;
+            if (!IsInnBuildingOpen(world, town, id, out var building)) continue;
             var freeBeds = new List<Fixture>();
             foreach (var site in GetWorldIndex(world).ChildrenOf(id))
             {
-                if (!IsBedAllowedForVisitor(site.Id)) continue;
-                if (world.Fixtures.Find(site.Id + "@bed0") is { Kind: FixtureKind.Bed, Occupant.IsNone: true } bed) freeBeds.Add(bed);
+                if (site.Ruined || !IsBedAllowedForVisitor(site.Id)) continue;
+                if (world.Fixtures.Find(site.Id + "@bed0") is { Kind: FixtureKind.Bed, Occupant.IsNone: true } bed
+                    && bed.Bed.Function != TownBuildings.SkeletonBedFunction)
+                    freeBeds.Add(bed);
             }
             if (freeBeds.Count > 0)
             {
@@ -589,20 +695,19 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Whether <paramref name="town"/> has at least one complete, public guest building with a complete bed.
+    /// Whether <paramref name="town"/> has at least one complete, public, unlocked guest building with a complete regular bed.
     /// </summary>
     bool HasOpenInn(World world, PlayerTown town)
     {
-        if (IsCityProperty(town)) return false;
         foreach (var (id, rules) in _rules)
         {
             if ((rules & BuildingRule.Guests) == 0) continue;
-            if (world.Buildings.Find(id) is not { Complete: true, Destroyed: false, Ruined: false, Public: true } building) continue;
-            if (TownOf(world, building) != town.Number) continue;
+            if (!IsInnBuildingOpen(world, town, id, out _)) continue;
             foreach (var site in GetWorldIndex(world).ChildrenOf(id))
             {
-                if (IsBedAllowedForVisitor(site.Id)
-                    && world.Fixtures.Find(site.Id + "@bed0") is { Kind: FixtureKind.Bed })
+                if (!site.Ruined && IsBedAllowedForVisitor(site.Id)
+                    && world.Fixtures.Find(site.Id + "@bed0") is { Kind: FixtureKind.Bed } bed
+                    && bed.Bed.Function != TownBuildings.SkeletonBedFunction)
                     return true;
             }
         }
@@ -683,6 +788,7 @@ public sealed partial class FiefdomSystem
         if (PlatoonOf(world, group) is not { Dead: false } p)
         {
             _visitorShopPlans.Remove(group.Serial);
+            _visitorShopDoneAt.Remove(group.Serial);
             _groups.Remove(group.Serial);
             _platoons.Remove(group.Serial);
             state.NextVisit = double.NaN;
@@ -777,7 +883,7 @@ public sealed partial class FiefdomSystem
             if (!SeatRecords.Contains(site.Record) || _cosmeticPosts.Contains(site.Id)) continue;
             if (site.Parent is not null)
             {
-                if (FindParentSiteOrShell(world, site) is not { Complete: true, Destroyed: false, Ruined: false, Public: true }) continue;
+                if (FindParentSiteOrShell(world, site) is not { } host || !IsBuildingAccessibleToVisitors(world, host)) continue;
                 list.Add((site, true));
             }
             else if (site.Public && !IsCityProperty(town))
@@ -796,6 +902,12 @@ public sealed partial class FiefdomSystem
     void SeatVisitors(World world, PlayerTown town, SettlerGroup group, Squad squad)
     {
         if (_production is null) return;
+        // When the town has a stocked unstaffed player shop counter, hold off seating visitors briefly after handoff to VisitorPackage so
+        // native Shopping (118) can run first without being preempted by chair seating.
+        if (_visitorShopDoneAt.TryGetValue(group.Serial, out double shopDoneAt)
+            && world.GameHours - shopDoneAt < 0.75
+            && PublicCounters(world, town).Any(c => c.Stock.Items.Count > 0))
+            return;
         var table = world.Characters;
         List<(BuildSite Site, bool Indoors)>? seats = null;
 
@@ -854,6 +966,7 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void EndVisit(World world, SettlerGroup group, TownState state, string reason)
     {
+        _visitorShopDoneAt.Remove(group.Serial);
         if (_visitorShopPlans.Remove(group.Serial, out var aborted) && aborted.BoughtTotal > 0)
         {
             if (aborted.TouchedCounters) world.Machines.Touch();
@@ -1001,14 +1114,8 @@ public sealed partial class FiefdomSystem
         }
     }
 
-    bool IsCityCounterBuildingOpen(World world, BuildSite counter)
-    {
-        if (FindParentSiteOrShell(world, counter) is not { Complete: true, Destroyed: false, Ruined: false, Public: true })
-            return false;
-        string? hostKey = ResolveCanonicalParentKey(world, counter);
-        if (string.IsNullOrEmpty(hostKey)) return false;
-        return !world.Fixtures.IsShut(hostKey) && !world.Fixtures.AllDoorsLocked(hostKey);
-    }
+    bool IsCityCounterBuildingOpen(World world, BuildSite counter) =>
+        FindParentSiteOrShell(world, counter) is { } host && IsBuildingAccessibleToVisitors(world, host);
 
     /// <summary>
     /// Draws existing non-hostile local shoppers and passersby already inside a non-player city to stocked, staffed public Fiefdom shop counters
@@ -1194,6 +1301,10 @@ public sealed partial class FiefdomSystem
             if (!cold.CarriedBy.IsNone || !cold.Carrying.IsNone || cold.InSomething != HeldState.None) continue;
             if (cold.OrderQueue.Count > 0 || cold.Jobs.Count > 0) continue;
             if (cold.Ai?.Behaviour is not (AiBehaviour.Shop or AiBehaviour.TownNode or AiBehaviour.Relax or AiBehaviour.ToTown)) continue;
+            if (cold.NpcClass is Meitou.Data.Gameplay.FundamentalType.LawEnforcement or Meitou.Data.Gameplay.FundamentalType.Military) continue;
+            if (!string.IsNullOrEmpty(cold.RecordId) && _data.Db.Find(cold.RecordId) is { } charRec
+                && (charRec.GetBool("unique") || charRec.GetBool("is trader")))
+                continue;
             if (IsLiveEnemy(cold.Faction, town.Owner)) continue;
             if (_aggro is not null && (_aggro.Relations.IsHostile(cold.Faction, town.Owner) || _aggro.Relations.AtWar(cold.Faction, town.Owner))) continue;
 
@@ -1317,5 +1428,461 @@ public sealed partial class FiefdomSystem
             state.Tell(world.GameHours, boughtTotal == 1,
                 $"visitors ({vname}) bought 1 item for {spentTotal} cats",
                 $"visitors ({vname}) bought {boughtTotal} items for {spentTotal} cats");
+    }
+
+    sealed class CityInnStay
+    {
+        public CharacterId Guest;
+        public int SquadId;
+        public string TownKey = "";
+        public string BuildingId = "";
+        public string BedSiteId = "";
+        public string BedFixtureId = "";
+        public double WakeAt;
+        public long StartedTick;
+        public bool Paid;
+    }
+
+    readonly Dictionary<CharacterId, CityInnStay> _cityInnStays = [];
+    readonly Dictionary<string, double> _cityNextInnAt = new(StringComparer.Ordinal);
+    bool _cityInnReloadPending = true;
+
+    /// <summary>
+    /// Clears a guest's matching <see cref="TaskType.UseBed"/> order and gets them out of <paramref name="stay"/>'s bed without interrupting
+    /// an already-running combat or fleeing task outside the bed.
+    /// </summary>
+    static void ReleaseCityInnOrder(World world, CityInnStay stay, bool stopTaskIfInBed)
+    {
+        if (stay.Guest.IsNone) return;
+        var table = world.Characters;
+        if (!table.TryResolveNext(stay.Guest, out int slot) || !table.Next[slot].Alive) return;
+        if (table.Cold(slot) is not { } cold) return;
+
+        bool orderMatches = cold.OrderQueue.Front is { Row: TaskType.UseBed, Site: var os } && os == stay.BedFixtureId;
+        if (orderMatches) cold.OrderQueue.Clear();
+        if (cold.Medical is { Incapacitated: true }) return;
+
+        bool inOurBed = cold.InSomething == HeldState.Bed && cold.InWhat == stay.BedFixtureId;
+        if (inOurBed) world.Fixtures.GetOutOfBed(world, stay.Guest);
+        bool runningOurBed = cold.Running is { Row: TaskType.UseBed, Site: var rs } && rs == stay.BedFixtureId;
+        bool stopWalk = !cold.InCombat && !cold.Fleeing && runningOurBed && table.Next[slot].Task == (byte)CharacterTask.Sleep;
+        if ((stopTaskIfInBed && inOurBed && table.Next[slot].Task == (byte)CharacterTask.Sleep) || stopWalk)
+        {
+            TaskStart.End(world, slot, TaskEnd.Stopped);
+            DecisionSystem.Request(world, slot);
+        }
+    }
+
+    void TryAdoptOrWakeCityInnGuest(World world, PlayerTown town, string townKey, string buildingId, string bedSiteId,
+        string bedFixId, CharacterId cid, CharacterCold cold, double now, bool inBed)
+    {
+        if (cid.IsNone || _cityInnStays.ContainsKey(cid)) return;
+        if (cold.Medical is not { Dead: false, Incapacitated: false }) return;
+        if (cold.Faction < 0 || IsHumanFaction(world, cold.Faction)) return;
+        if (world.Squads.Find(cold.SquadId) is { Ai.Contract: not null }) return;
+
+        double hour = now - Math.Floor(now / 24.0) * 24.0;
+        bool overnight = hour >= InnFrom || hour < 8.0;
+
+        var stay = new CityInnStay
+        {
+            Guest = cid,
+            SquadId = cold.SquadId,
+            TownKey = townKey,
+            BuildingId = buildingId,
+            BedSiteId = bedSiteId,
+            BedFixtureId = bedFixId,
+            WakeAt = NextInnMorningHour(now),
+            StartedTick = world.Tick,
+            Paid = inBed,
+        };
+
+        bool unsafeToInterrupt = cold.InCombat || cold.Fleeing || cold.IsImprisoned || cold.SlaveState != 0 || !cold.CarriedBy.IsNone;
+        bool keepSleeping = overnight
+            && !unsafeToInterrupt
+            && !IsLiveEnemy(cold.Faction, town.Owner)
+            && (_aggro is null || (!_aggro.Relations.IsHostile(cold.Faction, town.Owner) && !_aggro.Relations.AtWar(cold.Faction, town.Owner)))
+            && IsInnBuildingOpen(world, town, buildingId, out _)
+            && IsBedAllowedForVisitor(bedSiteId);
+
+        if (keepSleeping)
+        {
+            _cityInnStays[cid] = stay;
+            Log($"{town.Name}: re-adopted reloaded local inn guest {cold.Name} at {bedFixId} (wake at {stay.WakeAt:0.0}h)");
+        }
+        else if (unsafeToInterrupt)
+        {
+            ReleaseCityInnOrder(world, stay, stopTaskIfInBed: true);
+            Log($"{town.Name}: released reloaded local inn guest order for {cold.Name} from {bedFixId}");
+        }
+        else
+        {
+            WakeCityInnGuest(world, stay);
+            Log($"{town.Name}: woke reloaded local inn guest {cold.Name} from {bedFixId}");
+        }
+    }
+
+    /// <summary>
+    /// Two-stage post-load recovery (mirroring <see cref="AdoptReloadedBedHealers"/>): re-adopts or wakes any conscious non-human-faction NPC
+    /// left sleeping in or holding <see cref="TaskType.UseBed"/> for a bed inside a City Property guest inn after reload so no inn guest is ever
+    /// orphaned in bed. Never touches incapacitated characters or hired mercenary squads.
+    /// </summary>
+    void AdoptReloadedCityInnGuests(World world, bool clearPending)
+    {
+        if (!_cityInnReloadPending) return;
+        if (clearPending) _cityInnReloadPending = false;
+        if (_cityProperties.Count == 0) return;
+
+        var rt = EnsureCityPropertyRuntime(world);
+        if (rt.ActiveList.Count == 0) return;
+
+        var cityBeds = new Dictionary<string, (PlayerTown Town, string TownKey, string BuildingId, string BedSiteId)>(StringComparer.Ordinal);
+        foreach (var (town, entry) in rt.ActiveList)
+        {
+            foreach (var site in GetWorldIndex(world).ForTown(town.Number).CompleteSites)
+            {
+                if (site.Ruined || string.IsNullOrEmpty(site.Parent)) continue;
+                string? bldId = ResolveCanonicalParentKey(world, site);
+                if (string.IsNullOrEmpty(bldId) || (_rules.GetValueOrDefault(bldId) & BuildingRule.Guests) == 0) continue;
+                string fixtureId = site.Id + "@bed0";
+                if (world.Fixtures.Find(fixtureId) is not { Kind: FixtureKind.Bed } bed || bed.Bed.Function == TownBuildings.SkeletonBedFunction) continue;
+                cityBeds[fixtureId] = (town, entry.Key, bldId, site.Id);
+            }
+        }
+        if (cityBeds.Count == 0) return;
+
+        double now = world.GameHours;
+        var table = world.Characters;
+
+        for (int s = 0; s < table.HighWater; s++)
+        {
+            if (!table.Next[s].Alive || table.Cold(s) is not { Medical: { Dead: false, Incapacitated: false } } cold) continue;
+            if (cold.Faction < 0 || IsHumanFaction(world, cold.Faction)) continue;
+            if (world.Squads.Find(cold.SquadId) is { Ai.Contract: not null }) continue;
+            var cid = table.IdOf(s);
+            if (cid.IsNone || _cityInnStays.ContainsKey(cid)) continue;
+
+            string? bedFixId = null;
+            bool inBed = false;
+            if (cold.InSomething == HeldState.Bed && !string.IsNullOrEmpty(cold.InWhat) && cityBeds.ContainsKey(cold.InWhat))
+            {
+                bedFixId = cold.InWhat;
+                inBed = true;
+            }
+            else if (cold.OrderQueue.Front is { Row: TaskType.UseBed, Site: var os } && !string.IsNullOrEmpty(os) && cityBeds.ContainsKey(os))
+                bedFixId = os;
+            else if (cold.Running is { Row: TaskType.UseBed, Site: var rs } && !string.IsNullOrEmpty(rs) && cityBeds.ContainsKey(rs))
+                bedFixId = rs;
+
+            if (bedFixId is null || !cityBeds.TryGetValue(bedFixId, out var info)) continue;
+            TryAdoptOrWakeCityInnGuest(world, info.Town, info.TownKey, info.BuildingId, info.BedSiteId, bedFixId, cid, cold, now, inBed);
+        }
+    }
+
+    void AdoptUntrackedCityInnOccupants(World world, PlayerTown town, TownState state, double now)
+    {
+        var table = world.Characters;
+        foreach (var site in GetWorldIndex(world).ForTown(town.Number).CompleteSites)
+        {
+            if (site.Ruined || string.IsNullOrEmpty(site.Parent) || !IsBedAllowedForVisitor(site.Id)) continue;
+            string? bldId = ResolveCanonicalParentKey(world, site);
+            if (string.IsNullOrEmpty(bldId) || (_rules.GetValueOrDefault(bldId) & BuildingRule.Guests) == 0) continue;
+            string fixtureId = site.Id + "@bed0";
+            if (world.Fixtures.Find(fixtureId) is not { Kind: FixtureKind.Bed } bed
+                || bed.Bed.Function == TownBuildings.SkeletonBedFunction
+                || bed.Occupant.IsNone
+                || _cityInnStays.ContainsKey(bed.Occupant))
+                continue;
+            if (!table.TryResolveNext(bed.Occupant, out int slot) || !table.Next[slot].Alive) continue;
+            if (table.Cold(slot) is not { } cold) continue;
+            TryAdoptOrWakeCityInnGuest(world, town, state.Key, bldId, site.Id, fixtureId, bed.Occupant, cold, now, inBed: true);
+        }
+    }
+
+    void WakeCityInnGuest(World world, CityInnStay stay)
+    {
+        if (stay.Guest.IsNone) return;
+        var table = world.Characters;
+        if (!table.TryResolveNext(stay.Guest, out int slot) || !table.Next[slot].Alive) return;
+        if (table.Cold(slot) is not { } cold) return;
+
+        bool orderMatches = cold.OrderQueue.Front is { Row: TaskType.UseBed, Site: var os } && os == stay.BedFixtureId;
+        if (orderMatches) cold.OrderQueue.Clear();
+        if (cold.Medical is { Incapacitated: true }) return;
+        bool inOurBed = cold.InSomething == HeldState.Bed && cold.InWhat == stay.BedFixtureId;
+        if (inOurBed) world.Fixtures.GetOutOfBed(world, stay.Guest);
+        bool runningOurBed = cold.Running is { Row: TaskType.UseBed, Site: var rs } && rs == stay.BedFixtureId;
+        if (inOurBed || orderMatches || runningOurBed)
+        {
+            if (table.Next[slot].Task == (byte)CharacterTask.Sleep || runningOurBed || PlayerOrders.Holds(world, slot))
+                TaskStart.End(world, slot, TaskEnd.Stopped);
+            DecisionSystem.Request(world, slot);
+        }
+    }
+
+    void WakeCityInnGuestsIn(World world, string? townKey = null, string? buildingId = null, string? bedSiteId = null)
+    {
+        if (_cityInnStays.Count == 0) return;
+        var matched = _cityInnStays.Values
+            .Where(s => (townKey is null || s.TownKey == townKey)
+                && (buildingId is null || s.BuildingId == buildingId)
+                && (bedSiteId is null || s.BedSiteId == bedSiteId))
+            .OrderBy(static s => s.StartedTick)
+            .ThenBy(static s => s.BedSiteId, StringComparer.Ordinal)
+            .ThenBy(static s => s.Guest.Slot)
+            .ToList();
+        foreach (var stay in matched)
+        {
+            _cityInnStays.Remove(stay.Guest);
+            WakeCityInnGuest(world, stay);
+        }
+    }
+
+    /// <summary>
+    /// Runs overnight guest inn check-ins and morning wake-ups for a City Property inside an existing NPC settlement, using local non-hostile
+    /// wanderers and travelers already in town without spawning outside visitor platoons.
+    /// </summary>
+    void StepCityPropertyInnGuests(World world, PlayerTown town, TownState state)
+    {
+        double now = world.GameHours;
+        var table = world.Characters;
+
+        // Re-adopt or wake any reloaded / late-streamed conscious non-player occupant found in a Guest bed of this City Property.
+        AdoptUntrackedCityInnOccupants(world, town, state, now);
+
+        // Manage active stays for this City Property in deterministic order.
+        if (_cityInnStays.Count > 0)
+        {
+            var ours = _cityInnStays.Values
+                .Where(s => s.TownKey == state.Key)
+                .OrderBy(static s => s.StartedTick)
+                .ThenBy(static s => s.BedSiteId, StringComparer.Ordinal)
+                .ThenBy(static s => s.Guest.Slot)
+                .ToList();
+            foreach (var stay in ours)
+            {
+                if (stay.Guest.IsNone
+                    || !table.TryResolveNext(stay.Guest, out int slot)
+                    || !table.Next[slot].Alive
+                    || table.Cold(slot) is not { Medical: { Dead: false, Incapacitated: false } } cold
+                    || cold.InCombat || cold.Fleeing || cold.IsImprisoned || cold.SlaveState != 0
+                    || !cold.CarriedBy.IsNone
+                    || IsHumanFaction(world, cold.Faction) || IsLiveEnemy(cold.Faction, town.Owner)
+                    || (_aggro is not null && (_aggro.Relations.IsHostile(cold.Faction, town.Owner) || _aggro.Relations.AtWar(cold.Faction, town.Owner))))
+                {
+                    _cityInnStays.Remove(stay.Guest);
+                    ReleaseCityInnOrder(world, stay, stopTaskIfInBed: true);
+                    continue;
+                }
+
+                BuildSite? innBld = null;
+                bool buildingStillInn = (_rules.GetValueOrDefault(stay.BuildingId) & BuildingRule.Guests) != 0
+                    && IsInnBuildingOpen(world, town, stay.BuildingId, out innBld);
+                bool bedStillValid = IsBedAllowedForVisitor(stay.BedSiteId)
+                    && world.Fixtures.Find(stay.BedFixtureId) is { Kind: FixtureKind.Bed } bedFix
+                    && bedFix.Bed.Function != TownBuildings.SkeletonBedFunction;
+                if (now >= stay.WakeAt || !buildingStillInn || !bedStillValid || innBld is null)
+                {
+                    _cityInnStays.Remove(stay.Guest);
+                    WakeCityInnGuest(world, stay);
+                    continue;
+                }
+
+                bool inBed = cold.InSomething == HeldState.Bed && cold.InWhat == stay.BedFixtureId;
+                if (inBed)
+                {
+                    if (!stay.Paid)
+                    {
+                        var sq = world.Squads.Find(cold.SquadId);
+                        int price = InnNightPriceOf(state);
+                        if (price > 0 && (sq is null || sq.Money < price))
+                        {
+                            _cityInnStays.Remove(stay.Guest);
+                            WakeCityInnGuest(world, stay);
+                            continue;
+                        }
+                        if (price > 0 && sq is not null)
+                        {
+                            sq.Money -= price;
+                            AddTownMoney(world, town, price);
+                            RecordDirectTaking(state.Key, price);
+                        }
+                        stay.Paid = true;
+                        string innName = EngineHooks.SiteDisplayName(innBld);
+                        string cost = price > 0 ? $"{price} cats" : "free";
+                        state.Tell(now, $"local guest ({cold.Name}) stayed the night at {innName} ({cost})");
+                        Log($"{town.Name}: local guest {cold.Name} rented bed {stay.BedFixtureId} at {innName} for {price} cats; waking at {stay.WakeAt:0.0}h");
+                    }
+                    continue;
+                }
+
+                bool headingToBed = (cold.OrderQueue.Front is { Row: TaskType.UseBed, Site: var os } && os == stay.BedFixtureId)
+                    || (cold.Running is { Row: TaskType.UseBed, Site: var rs } && rs == stay.BedFixtureId);
+                if (!headingToBed || world.Tick - stay.StartedTick > 1800)
+                {
+                    _cityInnStays.Remove(stay.Guest);
+                    WakeCityInnGuest(world, stay);
+                }
+            }
+        }
+
+        // Only check in new overnight guests during nightfall..before dawn.
+        if (!IsInnNightHour(now)) return;
+        if (_cityNextInnAt.TryGetValue(state.Key, out double nextAt) && now < nextAt) return;
+
+        var inns = OpenInns(world, town);
+        if (inns.Count == 0) return;
+
+        BuildSite? chosenInn = null;
+        Fixture? chosenBed = null;
+        foreach (var (bld, freeBeds) in inns)
+        {
+            foreach (var bed in freeBeds)
+            {
+                bool reserved = false;
+                foreach (var st in _cityInnStays.Values)
+                    if (st.BedFixtureId == bed.Id) { reserved = true; break; }
+                if (reserved) continue;
+                chosenInn = bld;
+                chosenBed = bed;
+                break;
+            }
+            if (chosenBed is not null) break;
+        }
+        if (chosenInn is null || chosenBed is null) return;
+
+        if (PickCityPropertyInnGuest(world, town, chosenInn) is not { } guest)
+        {
+            _cityNextInnAt[state.Key] = now + 0.5;
+            return;
+        }
+
+        int priceNow = InnNightPriceOf(state);
+        long purseFloor = Math.Max(300L, (long)FairInnPriceOf(world, town) * 2L);
+        long effectivePurse = priceNow > 0 ? Math.Max(guest.Squad.Money, purseFloor) : guest.Squad.Money;
+
+        ulong priceSeed = Rng.StableHash(state.Key) ^ (ulong)(uint)Math.Max(1, world.Tick) ^ guest.Tie;
+        if (!GuestAcceptsInnPrice(world, town, priceSeed, effectivePurse, 1, priceNow))
+        {
+            string innName = EngineHooks.SiteDisplayName(chosenInn);
+            state.Tell(now, $"local traveler ({guest.Name}) passed on {innName} ({priceNow} cats/bed was too steep)");
+            Log($"{town.Name}: local traveler {guest.Name} passed on {innName} ({priceNow} cats/bed exceeded willingness; fair ceiling {FairInnPriceOf(world, town)})");
+            _cityNextInnAt[state.Key] = now + 1.5;
+            return;
+        }
+
+        if (priceNow > 0 && effectivePurse < priceNow)
+        {
+            _cityNextInnAt[state.Key] = now + 1.0;
+            return;
+        }
+
+        if (world.GiveOrder(guest.Id, TaskType.UseBed, site: chosenBed.Id).Verdict != OrderVerdict.Run)
+        {
+            if (table.TryResolveNext(guest.Id, out int gSlot) && table.Cold(gSlot) is { } gCold
+                && gCold.OrderQueue.Front is { Row: TaskType.UseBed, Site: var gos } && gos == chosenBed.Id)
+                gCold.OrderQueue.Clear();
+            _cityNextInnAt[state.Key] = now + 0.5;
+            return;
+        }
+
+        if (priceNow > 0 && guest.Squad.Money < purseFloor) guest.Squad.Money = purseFloor;
+
+        string bedSiteId = chosenBed.Id.EndsWith("@bed0", StringComparison.Ordinal)
+            ? chosenBed.Id[..^5]
+            : chosenBed.Id;
+        double wakeAt = NextInnMorningHour(now);
+        _cityInnStays[guest.Id] = new CityInnStay
+        {
+            Guest = guest.Id,
+            SquadId = guest.Squad.Id,
+            TownKey = state.Key,
+            BuildingId = chosenInn.Id,
+            BedSiteId = bedSiteId,
+            BedFixtureId = chosenBed.Id,
+            WakeAt = wakeAt,
+            StartedTick = world.Tick,
+            Paid = false,
+        };
+        ulong nextRoll = Rng.Hash(world.Seed, priceSeed, RollPurpose, 0x7161);
+        _cityNextInnAt[state.Key] = now + 0.35 + 0.35 * Rng.Float(nextRoll);
+        Log($"{town.Name}: local guest {guest.Name} heading to bed {chosenBed.Id} in {EngineHooks.SiteDisplayName(chosenInn)} (price {priceNow} cats)");
+    }
+
+    (CharacterId Id, Squad Squad, string Name, ulong Tie)? PickCityPropertyInnGuest(World world, PlayerTown town, BuildSite innBuilding)
+    {
+        HashSet<int>? busySquads = null;
+        if (_groups.Count > 0)
+        {
+            foreach (var g in _groups.Values)
+                if (PlatoonOf(world, g) is { State: PlatoonState.Loaded } p)
+                    (busySquads ??= []).Add(p.SquadId);
+        }
+        if (_cityShopperPlans.Count > 0)
+        {
+            foreach (var p in _cityShopperPlans.Values)
+                if (p.SquadId >= 0)
+                    (busySquads ??= []).Add(p.SquadId);
+        }
+
+        var table = world.Characters;
+        var innPos2 = new Vector2(innBuilding.Position.X, innBuilding.Position.Z);
+        const float maxSearchDistSq = 2200f * 2200f;
+
+        CharacterId bestId = CharacterId.None;
+        Squad? bestSquad = null;
+        string bestName = "";
+        bool bestNoHome = false;
+        float bestD2 = float.MaxValue;
+        ulong bestTie = ulong.MaxValue;
+
+        for (int s = 0; s < table.HighWater; s++)
+        {
+            if (!table.Next[s].Alive || table.Next[s].Task == (byte)CharacterTask.Sleep) continue;
+            if (table.Cold(s) is not { Medical: { Dead: false, Incapacitated: false, Crawling: false } } cold) continue;
+            if (cold.Faction < 0 || IsHumanFaction(world, cold.Faction) || SquadRegistry.IsAnimal(cold) || IsRobot(cold)) continue;
+            if (cold.InCombat || cold.Fleeing || cold.IsImprisoned || cold.SlaveState != 0) continue;
+            if (!cold.CarriedBy.IsNone || !cold.Carrying.IsNone || cold.InSomething != HeldState.None) continue;
+            if (cold.OrderQueue.Count > 0 || cold.Jobs.Count > 0) continue;
+            if (cold.Ai?.Behaviour is not (AiBehaviour.Shop or AiBehaviour.TownNode or AiBehaviour.Relax or AiBehaviour.ToTown)) continue;
+            if (cold.NpcClass is Meitou.Data.Gameplay.FundamentalType.LawEnforcement or Meitou.Data.Gameplay.FundamentalType.Military) continue;
+            if (!string.IsNullOrEmpty(cold.RecordId) && _data.Db.Find(cold.RecordId) is { } charRec
+                && (charRec.GetBool("unique") || charRec.GetBool("is trader")))
+                continue;
+            if (IsLiveEnemy(cold.Faction, town.Owner)) continue;
+            if (_aggro is not null && (_aggro.Relations.IsHostile(cold.Faction, town.Owner) || _aggro.Relations.AtWar(cold.Faction, town.Owner))) continue;
+
+            var cid = table.IdOf(s);
+            if (cid.IsNone || _walking.Contains(cid) || _cityInnStays.ContainsKey(cid)) continue;
+
+            if (world.Squads.Find(cold.SquadId) is not { Dead: false, Shop: null } sq) continue;
+            if (sq.Ai?.Contract is not null || sq.ModTags.ContainsKey(ModId)) continue;
+            if (busySquads is not null && busySquads.Contains(sq.Id)) continue;
+            if (sq.TemplateId is { Length: > 0 } stid && _data.Db.Find(stid) is { } tmplRec
+                && (tmplRec.GetBool("is trader") || tmplRec.GetReferences("vendors").Count > 0))
+                continue;
+
+            var pos = table.Next[s].Position;
+            if (!InTown(pos, town)) continue;
+            float d2 = Vector2.DistanceSquared(new(pos.X, pos.Z), innPos2);
+            if (d2 > maxSearchDistSq) continue;
+
+            bool noHome = sq.HomeBuilding is null;
+            ulong tie = !cold.LastingId.IsNone ? cold.LastingId.Value : (ulong)(uint)s;
+            bool better = bestSquad is null
+                || (noHome && !bestNoHome)
+                || (noHome == bestNoHome && (d2 < bestD2 - 1f || (MathF.Abs(d2 - bestD2) <= 1f && tie < bestTie)));
+            if (better)
+            {
+                bestId = cid;
+                bestSquad = sq;
+                bestName = cold.Name;
+                bestNoHome = noHome;
+                bestD2 = d2;
+                bestTie = tie;
+            }
+        }
+
+        return bestSquad is not null ? (bestId, bestSquad, bestName, bestTie) : null;
     }
 }

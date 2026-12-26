@@ -8,6 +8,7 @@ using Meitou.Data.Fcs;
 //   fdata [--mods] types                   the record type names
 //   fdata [--mods] refs <id> [TYPE]        the records (of a type) whose reference lists name the record, with the list
 //   fdata [--mods] where <TYPE> <field> <n> the records of a type whose whole-number field equals n
+//   fdata [--mods] true <TYPE> <field>     the records of a type whose yes/no field is set
 //   fdata [--mods] regions [text]            each region's wandering groups with their faction's start relation to the player, safest first
 //   fdata [--mods] region-at <x> <z> [...]    the region (weather area) at each world point
 //   fdata [--mods] region-cells [text]         every map cell (one zone) of the matching regions, with its centre
@@ -29,6 +30,11 @@ else if (cmd == "find")
     foreach (var r in db.OfType(type).Where(r => r.Name.Contains(text, StringComparison.OrdinalIgnoreCase)
                  || r.StringId.Contains(text, StringComparison.OrdinalIgnoreCase)).OrderBy(r => r.Name, StringComparer.Ordinal))
         Console.WriteLine($"{r.StringId,-40} {r.Name}");
+}
+else if (cmd == "true")
+{
+    foreach (var r in db.OfType(Enum.Parse<FcsRecordType>(argv[1], ignoreCase: true)).Where(r => r.GetBool(argv[2])).OrderBy(r => r.Name, StringComparer.Ordinal))
+        Console.WriteLine($"{r.StringId,-40} {r.Name}{(r.GetBool("unique") ? "  (unique)" : "")}");
 }
 else if (cmd == "show")
 {

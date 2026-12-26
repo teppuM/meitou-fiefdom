@@ -569,6 +569,9 @@ public sealed partial class FiefdomSystem
             }
         }
 
+        if (wasGuests && command.Living != Living.Guests)
+            WakeCityInnGuestsIn(world, buildingId: site.Id);
+
         rules &= ~(BuildingRule.Residents | BuildingRule.Guards | BuildingRule.Guests);
         if (command.Living == Living.Residents) rules |= BuildingRule.Residents;
         if (command.Living == Living.Guards) rules |= BuildingRule.Guards;
@@ -1043,6 +1046,7 @@ public sealed partial class FiefdomSystem
         _patrolGuards.Remove(id);
         _gateGuards.Remove(id);
         _gatePostActive.Remove(id);
+        _gateRetry.Remove(id);
         _patrolWalks.Remove(id);
         ReleaseFromMuster(world, c);
         if (world.Characters.TryResolveNext(c, out int rslot) && world.Characters.Cold(rslot) is { } rcold)
@@ -1600,8 +1604,10 @@ public sealed partial class FiefdomSystem
             }
 
             // 2. Gate guards: hold GateGuardRow in a 2-left / 2-right flanking formation on the inside of their assigned gate, facing out.
+            var activeGateIds = new HashSet<string>(StringComparer.Ordinal);
             foreach (var gate in FinishedGates(world, town))
             {
+                activeGateIds.Add(gate.Id);
                 var assigned = new List<ulong>(GuardsPerGate);
                 foreach (var (id, info) in _gateGuards)
                     if (info.Town == state.Key && info.Gate == gate.Id) assigned.Add(id);
@@ -1656,6 +1662,17 @@ public sealed partial class FiefdomSystem
                     var target = spots[onShiftSlot++ % GuardsPerGate];
                     StepUnifiedGateGuardPost(world, id, slot, cold, gate.Id, target, outYaw, insertAtTop: true, woke: woke);
                 }
+            }
+
+            // Pause gate-post jobs for gate guards whose gate is currently not complete (for example while upgrading).
+            foreach (var (id, info) in _gateGuards)
+            {
+                if (info.Town != state.Key || activeGateIds.Contains(info.Gate)) continue;
+                _gatePostActive.Remove(id);
+                _gateRetry.Remove(id);
+                var m = world.LastingIds.Find(new LastingId(id));
+                if (!m.IsNone && table.TryResolveNext(m, out int slot) && table.Cold(slot) is { } cold && HasRow(cold, GateGuardRow))
+                    DropGateGuardJob(world, slot, cold);
             }
         }
     }
@@ -1739,6 +1756,70 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
+    /// Whether <paramref name="site"/> is still a valid wall gate for keeping gate-guard assignments: standing complete gates and gates
+    /// temporarily incomplete only while upgrading stay valid, whereas dismantled, dismantling, destroyed, ruined, or non-gate sites do not.
+    /// </summary>
+    internal static bool IsGateValidForAssignment(BuildSite? site, IReadOnlySet<string> gateRecords) =>
+        site is { Destroyed: false, Ruined: false, Dismantling: false }
+        && (site.Complete || site.Upgrading)
+        && gateRecords.Contains(site.Record);
+
+    /// <summary>
+    /// Releases gate guards whose gate was dismantled, destroyed, or ruined (leaving gates temporarily incomplete only while upgrading).
+    /// If a gate guard lives in a Guards barracks with no free Residents bed (or belongs to a lent guard squad), converts them to a regular
+    /// town patrol guard and drops <see cref="GateGuardRow"/> rather than leaving them stuck on a vanished gate.
+    /// </summary>
+    void PruneDemolishedGateGuards(World world)
+    {
+        if (_gateGuards.Count == 0) return;
+        var table = world.Characters;
+        foreach (var (id, info) in _gateGuards.ToList())
+        {
+            if (IsGateValidForAssignment(world.Buildings.Find(info.Gate), GateRecords)) continue;
+
+            if (FindTown(world, info.Town) is { } gtown && _residents.TryGetValue(id, out var gr))
+            {
+                if (Release(world, gtown, id, tell: false))
+                {
+                    TownOf(info.Town).Tell(world.GameHours, $"{gr.Name} left the gate guards: the gate is gone");
+                    Log($"{gtown.Name}: {gr.Name} left the gate guards (gate {info.Gate} is gone)");
+                }
+                else
+                {
+                    _gateGuards.Remove(id);
+                    _gatePostActive.Remove(id);
+                    _gateRetry.Remove(id);
+                    _patrolWalks.Remove(id);
+                    _patrolGuards[id] = info.Town;
+                    var c = world.LastingIds.Find(new LastingId(id));
+                    if (!c.IsNone && table.TryResolveNext(c, out int slot) && table.Cold(slot) is { } cold)
+                    {
+                        var gstate = TownOf(info.Town);
+                        if (!IsResidentAwayCaptured(world, id, info.Town)
+                            && gstate.JobUniforms.TryGetValue(GateGuardUniformKey, out var gateUni) && gateUni.Count > 0)
+                        {
+                            List<string> gateOnly = gstate.Uniform.Count == 0
+                                ? gateUni
+                                : gateUni.Where(e => !gstate.Uniform.Contains(e, StringComparer.Ordinal)).ToList();
+                            if (gateOnly.Count > 0)
+                                HandInUniform(world, gtown, gstate, cold, FindSiteOrShell(world, gr.Home), gateOnly);
+                        }
+                        DropGateGuardJob(world, slot, cold);
+                    }
+                    TownOf(info.Town).Tell(world.GameHours, $"{gr.Name} moved to town guards: the gate is gone");
+                    Log($"{gtown.Name}: {gr.Name} moved from vanished gate {info.Gate} to town guards (no free resident bed)");
+                    _dirty = true;
+                }
+            }
+            else
+            {
+                ClearGuardTracking(world, id);
+                _dirty = true;
+            }
+        }
+    }
+
+    /// <summary>
     /// Once a game day: checks lent squads, releases gate guards whose gate is gone, relocates guards whose home building is gone,
     /// and gently moves resident-housed guards into free <c>Lives here: Guards</c> barracks beds when available.
     /// </summary>
@@ -1753,22 +1834,7 @@ public sealed partial class FiefdomSystem
             if (!ok) ReturnLentForBuilding(world, lent.HomeSite, "building gone");
         }
 
-        // Release gate guards whose gate was dismantled or destroyed.
-        foreach (var (id, info) in _gateGuards.ToList())
-        {
-            if (world.Buildings.Find(info.Gate) is { Complete: true, Destroyed: false, Ruined: false } gsite
-                && GateRecords.Contains(gsite.Record)) continue;
-            if (FindTown(world, info.Town) is { } gtown && _residents.TryGetValue(id, out var gr))
-            {
-                TownOf(info.Town).Tell(world.GameHours, $"{gr.Name} left the gate guards: the gate is gone");
-                Release(world, gtown, id);
-            }
-            else
-            {
-                _gateGuards.Remove(id);
-                _dirty = true;
-            }
-        }
+        PruneDemolishedGateGuards(world);
 
         var table = world.Characters;
         foreach (var (id, r) in _residents.ToList())
