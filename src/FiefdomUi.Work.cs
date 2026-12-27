@@ -472,16 +472,17 @@ sealed partial class FiefdomUi
         into.Children.Add(nameRow);
 
         string capText = cj.Capacity == 0 ? "Limit: None" : FiefdomText.T($"Limit: {cj.Capacity}");
+        string stewardText = cj.StewardFills ? "Steward: Yes" : "Steward: No";
         if (town.IsCityProperty)
         {
             into.Children.Add(MakeButtonRow(keys, "cj-opt-row", 22f, inspW,
-                ("cj-cap-btn", capText, "cj-cap", false)));
+                ("cj-cap-btn", capText, "cj-cap", false),
+                ("cj-steward-btn", stewardText, "cj-steward", cj.StewardFills)));
         }
         else
         {
             string guardText = cj.EffectiveGuardClass && !cj.GuardClass ? "Guard: Duty"
                 : cj.GuardClass ? "Guard: Yes" : "Guard: No";
-            string stewardText = cj.StewardFills ? "Steward: Yes" : "Steward: No";
             into.Children.Add(MakeButtonRow(keys, "cj-opt-row", 22f, inspW,
                 ("cj-cap-btn", capText, "cj-cap", false),
                 ("cj-guard-btn", guardText, "cj-guard", cj.EffectiveGuardClass),

@@ -555,7 +555,7 @@ public sealed partial class FiefdomSystem
     {
         if (!string.IsNullOrEmpty(h.CustomKind)) return CustomTitleKey(h.CustomKind);
         if (h.Site.Length == 0) return null;
-        if (world.Buildings.Find(h.Site) is { } site)
+        if (FindSiteOrShell(world, h.Site) is { } site)
             return h.Offer == 0 && CounterRecords.Contains(site.Record) ? CounterTitleKey
                 : h.Offer == 0 && FurnaceRecords.Contains(site.Record) ? FurnaceTitleKey
                 : RecordTitleKey(site.Record, h.Offer);

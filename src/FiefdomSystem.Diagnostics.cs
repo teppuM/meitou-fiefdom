@@ -82,7 +82,8 @@ internal readonly record struct TownHealthMetrics(
     string ReachFailNames,
     bool OutpostClosedToPublic = false,
     int PrivatePublicBuildings = 0,
-    string PrivatePublicBuildingNames = "");
+    string PrivatePublicBuildingNames = "",
+    bool CanBuyFoodInHostCity = false);
 
 public sealed partial class FiefdomSystem
 {
@@ -119,7 +120,7 @@ public sealed partial class FiefdomSystem
                 FiefdomWindow.OverviewTab, ""));
         }
 
-        if (m.OrganicResidents > 0 && m.TownStockBoxes > 0)
+        if (m.OrganicResidents > 0 && m.TownStockBoxes > 0 && !m.CanBuyFoodInHostCity)
         {
             int targetFood = m.OrganicResidents * Math.Max(1, m.FoodKeptPerResident);
             if (m.FoodUnits <= 0)
@@ -543,7 +544,7 @@ public sealed partial class FiefdomSystem
             Jailors: jailors,
             UnsentencedPrisoners: unsentenced,
             HasSteward: StewardHere(world, town, state) is not null,
-            OpenRecruitment: !IsCityProperty(town) && state.Open,
+            OpenRecruitment: state.Open,
             Cap: state.Cap,
             HomesCount: homesCount,
             FreeBeds: freeBeds,
@@ -559,7 +560,8 @@ public sealed partial class FiefdomSystem
             ReachFailNames: JoinSample(reachFailNames, reachFailNames.Count),
             OutpostClosedToPublic: !IsCityProperty(town) && hasAnyShopOrInn && !town.Public,
             PrivatePublicBuildings: privatePublicBuildingIds.Count,
-            PrivatePublicBuildingNames: JoinSample(privatePublicBuildingNames, privatePublicBuildingIds.Count));
+            PrivatePublicBuildingNames: JoinSample(privatePublicBuildingNames, privatePublicBuildingIds.Count),
+            CanBuyFoodInHostCity: IsCityProperty(town) && state.LocalResidentLife && OpenNpcCityFoodShops(world, town).Count > 0);
 
         return BuildHealthAlertList(in metrics);
     }
@@ -634,7 +636,9 @@ public sealed partial class FiefdomSystem
         if (pay is not null && StoppedUnpaid(id, pay.Unpaid))
             return (ResidentActivityKind.Stalled, FiefdomText.T("Stopped (unpaid)"));
 
-        // Eating / hungry break
+        // Eating / hungry break (including City Property residents walking to an NPC shop to buy a meal)
+        if (_npcMealWalks.TryGetValue(id, out var mealWalk))
+            return (ResidentActivityKind.Eating, FiefdomText.T($"Buying food at {mealWalk.ShopName}"));
         var task = cold.Running?.Row ?? default;
         if ((pay?.Eating ?? false) || task is TaskType.AquireFoodAtHomebase or TaskType.GrabOneFood)
             return (ResidentActivityKind.Eating, FiefdomText.T("Getting food"));

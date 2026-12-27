@@ -68,7 +68,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     /// The save data's format number. Each format adds to the one before and older ones still load; FEATURES.md "How it is built" lists what
     /// each adds.
     /// </summary>
-    internal const int SaveVersion = 46;
+    internal const int SaveVersion = 47;
 
     /// <summary>
     /// How often, in ticks, simulation pruning runs and the view is rebuilt while the Town window is open (or in multiplayer).
@@ -256,6 +256,10 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
                     break;
                 case SetCityProperty cp:
                     ApplySetCityProperty(world, cp);
+                    refreshView = true;
+                    break;
+                case SetPublicTownJobs ptj:
+                    ApplySetPublicTownJobs(world, ptj);
                     refreshView = true;
                     break;
                 case SetAllowMembersManage am:
@@ -590,6 +594,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         {
             KeyOldTowns(world);
             EnsureTownNaturalResourceMachines(world);
+            EnsureCityPropertyPublicMachines(world);
             StepSettlers(world);
             StepCosmeticPosts(world);
             StepJailors(world);
@@ -1249,7 +1254,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         if (version >= 42)
             ReadPrisonerConvoys(r, version);
         if (version >= 43)
-            ReadLocalLife(r);
+            ReadLocalLife(r, version);
         if (version >= 44)
             ReadCityProperties(r);
         if (version >= 45)

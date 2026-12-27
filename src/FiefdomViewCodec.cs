@@ -12,7 +12,7 @@ public sealed class FiefdomViewCodec
 {
     public const string ExtraName = "view";
     public const string ExtraKey = FiefdomSystem.ModId + ":" + ExtraName;
-    const byte WireVersion = 12;
+    const byte WireVersion = 13;
 
     readonly object _encodeLock = new();
     FiefdomView? _lastEncodedView;
@@ -439,7 +439,7 @@ public sealed class FiefdomViewCodec
         }
         w.Write(t.OverflowPrisonerTown); w.Write(t.OverflowPrisonerTownName); w.Write(t.ActivePrisonerConvoys);
         w.Write(t.LocalResidentLife); w.Write(t.SettlementTier);
-        w.Write(t.IsCityProperty); w.Write(t.CitySiteIndex);
+        w.Write(t.IsCityProperty); w.Write(t.CitySiteIndex); w.Write(t.PublicTownJobs);
         w.Write(t.StewardUniform); w.Write(t.RecruitPrisoners);
         w.Write(t.StewardRawName); w.Write(t.CaptainRawName);
         w.Write(t.TraderSales.Count);
@@ -510,7 +510,8 @@ public sealed class FiefdomViewCodec
         n = r.ReadInt32(); var baselines = new List<CustomJobBaseline>(n);
         for (int i = 0; i < n; i++) baselines.Add(new CustomJobBaseline(r.ReadString(), r.ReadString()));
         string key = r.ReadString(); int ownerFaction = r.ReadInt32(); bool allowMembers = r.ReadBoolean(); bool autoCage = r.ReadBoolean(); bool civFights = r.ReadBoolean();
-        var noSteward = (Sentence)r.ReadByte(); var runaways = (RunawayRule)r.ReadByte(); int freeAfter = r.ReadInt32(); var loot = (LootRule)r.ReadByte();
+        var noSteward = (Sentence)r.ReadByte(); var runaways = (RunawayRule)r.ReadByte(); int freeAfter = r.ReadInt32();
+        var rawLoot = (LootRule)r.ReadByte(); var loot = Enum.IsDefined(rawLoot) ? rawLoot : LootRule.Off;
         var economy = ReadTownEconomy(r);
         n = r.ReadInt32(); var healthAlerts = new List<TownHealthAlert>(n);
         for (int i = 0; i < n; i++)
@@ -531,7 +532,7 @@ public sealed class FiefdomViewCodec
             relocateTowns.Add(new RelocateTownOption(r.ReadString(), r.ReadString(), r.ReadBoolean(), r.ReadInt32(), r.ReadInt32(), r.ReadInt32(), r.ReadInt32()));
         string overflowTown = r.ReadString(); string overflowTownName = r.ReadString(); int activeConvoys = r.ReadInt32();
         bool localResidentLife = r.ReadBoolean(); string settlementTier = r.ReadString();
-        bool isCityProperty = r.ReadBoolean(); int citySiteIndex = r.ReadInt32();
+        bool isCityProperty = r.ReadBoolean(); int citySiteIndex = r.ReadInt32(); bool publicTownJobs = r.ReadBoolean();
         string stewardUniform = r.ReadString(); bool recruitPrisoners = r.ReadBoolean();
         string stewardRawName = r.ReadString(); string captainRawName = r.ReadString();
         n = r.ReadInt32(); var traderSales = new List<TownState.TraderSaleEntry>(n);
@@ -578,6 +579,7 @@ public sealed class FiefdomViewCodec
             SettlementTier = settlementTier,
             IsCityProperty = isCityProperty,
             CitySiteIndex = citySiteIndex,
+            PublicTownJobs = publicTownJobs,
             StewardUniform = stewardUniform,
             RecruitPrisoners = recruitPrisoners,
             StewardRawName = stewardRawName,

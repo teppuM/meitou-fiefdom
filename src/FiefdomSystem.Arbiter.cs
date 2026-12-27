@@ -141,7 +141,10 @@ public sealed partial class FiefdomSystem
             && _jailorRounds.TryGetValue(id, out var activeJr)
             && activeJr.Task == JailorTask.CageHostile
             && cold.OrderQueue.Front is { Row: TaskType.LiftPersonPlayerOrder or TaskType.PutInCage };
-        bool blockingOrder = isOwnJailorCageOrder
+        bool isOwnMealWalkOrder = ignoreBand == ResidentPriorityBand.SurvivalAndRecovery
+            && _npcMealWalks.ContainsKey(id)
+            && cold.OrderQueue.Front is { Row: TaskType.MoveCusOrdered };
+        bool blockingOrder = isOwnJailorCageOrder || isOwnMealWalkOrder
             ? false
             : allowWakeFromBedOrder
                 ? HoldsOtherOrder(world, slot, id) && !isBedOrder
@@ -176,9 +179,11 @@ public sealed partial class FiefdomSystem
 
         bool eatingBreak = _pay.TryGetValue(id, out var pay) && pay.Eating;
         bool runningFoodGoal = cold.Running is { Row: TaskType.AquireFoodAtHomebase or TaskType.GrabOneFood };
-        bool survivalOrRecovery = _bedHealing.ContainsKey(id)
-            || eatingBreak
-            || runningFoodGoal;
+        bool survivalOrRecovery = ignoreBand != ResidentPriorityBand.SurvivalAndRecovery
+            && (_bedHealing.ContainsKey(id)
+                || _npcMealWalks.ContainsKey(id)
+                || eatingBreak
+                || runningFoodGoal);
 
         bool activeDuty = ignoreBand != ResidentPriorityBand.AssignedDuty
             && HasActiveAssignedDuty(id, cold, task, allowYieldRoutineForCleanup, exclusiveDutyRoundsOnly, requestingCustomDuty);

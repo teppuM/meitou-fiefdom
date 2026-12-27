@@ -5742,3 +5742,78 @@ msgstr "местный гость ({1}) переночевал в {2} ({3})"
 
 msgid "local traveler ({1}) passed on {2} ({3} cats/bed was too steep)"
 msgstr "местный путник ({1}) отказался от ночлега в {2} ({3} кат./койка слишком дорого)"
+
+msgid "+15 protected by {1}"
+msgstr "+15 под защитой {1}"
+
+msgid "-30 host city ({1}) is hostile"
+msgstr "-30 город ({1}) враждебен"
+
+msgid "A worker at {1} asks to stay. Answer them in the Town window."
+msgstr "Работник в {1} просится остаться. Ответьте в окне города."
+
+msgid "An applicant is on the way: no other comes until they settle or move on."
+msgstr "Соискатель уже в пути: другой не придёт, пока этот не поселится или не уйдёт."
+
+msgid "Buying food at {1}"
+msgstr "Покупает еду в {1}"
+
+msgid "CITY RECRUITMENT AND STEWARD"
+msgstr "НАБОР В ГОРОДЕ И УПРАВЛЯЮЩИЙ"
+
+msgid "Closed: no solo applicants come."
+msgstr "Закрыто: одиночные работники не приходят."
+
+msgid "Include standing outdoor public machines in the host city (such as public farms and wells) on the Work tab and in Town Farming."
+msgstr "Показывать уличные общественные станки принимающего города (например, фермы и колодцы) во вкладке «Работа» и в городском фермерстве."
+
+msgid "Lets hungry residents buy meals from your food counters or open NPC shops in town with their earned wages and gather at public seating during evening off-shift hours (18:00 to 23:00). Yields immediately to companion mod errands, shifts, and musters."
+msgstr "Позволяет голодным жителям покупать еду за заработанную плату у ваших прилавков или в открытых лавках города и отдыхать на общих местах вечером вне смены (18:00-23:00). Немедленно уступает поручениям других модов, сменам и сборам."
+
+msgid "Open to solo workers: an occasional applicant should stop by soon."
+msgstr "Открыто для одиночек: скоро заглянет желающий поработать."
+
+msgid "Owned buildings + public town jobs"
+msgstr "Ваши здания + общественные работы города"
+
+msgid "Public town jobs: Off"
+msgstr "Общественные работы: Выкл"
+
+msgid "Public town jobs: On"
+msgstr "Общественные работы: Вкл"
+
+msgid "Recruit workers"
+msgstr "Набор работников"
+
+msgid "Solo applicants"
+msgstr "Одиночные работники"
+
+msgid "Solo workers roll periodically (about every {1} days on average)."
+msgstr "Одиночные работники проверяются периодически (в среднем раз в {1} дн.)."
+
+msgid "Solo workers roll periodically (about every {1} hours on average)."
+msgstr "Одиночные работники проверяются периодически (в среднем раз в {1} ч.)."
+
+msgid "This city property is at its resident cap."
+msgstr "В этой городской собственности достигнут лимит жителей."
+
+msgid "public in town"
+msgstr "обществ. в городе"
+
+msgid "turned back: city property turned off"
+msgstr "повернули назад: городская собственность отключена"
+
+msgid "{1} (public)"
+msgstr "{1} (обществ.)"
+
+msgid "{1}public town jobs {2}"
+msgstr "{1}общественные работы города: {2}"
+
+msgid "Items only"
+msgstr "Только предметы"
+
+msgid "Strip items like bandages and food; leave weapons and armor"
+msgstr "Забирать предметы вроде бинтов и еды, оставляя оружие и броню"
+
+msgid "take non-gear items from fallen attackers"
+msgstr "забирать обычные предметы у павших нападавших"

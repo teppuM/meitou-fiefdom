@@ -19,14 +19,15 @@ sealed partial class FiefdomUi
         float rightInnerW = Math.Max(160f, rightW - 30f);
 
         // Left card: single-line settler rules and steward
-        var left = MakeCard(keys, "set-left", "SETTLER RULES AND STEWARD", "", 0f, 0f, leftW, h);
+        string leftTitle = town.IsCityProperty ? "CITY RECRUITMENT AND STEWARD" : "SETTLER RULES AND STEWARD";
+        var left = MakeCard(keys, "set-left", leftTitle, town.IsCityProperty ? "Solo applicants" : "", 0f, 0f, leftW, h);
         var lscroll = new UiNode(keys.Node("set-left-scroll"), UiNodeKind.ScrollView)
         {
             Placement = P(leftW - 10f, h - 34f, 5f, 28f), Flow = UiFlow.Column, Gap = Px(4f), Padding = Px(3f), ScrollBar = true, ScrollStep = Px(26f),
         };
 
         // Settlers Open/Closed
-        var rOpen = MakeSettingRow(keys, "set-r-open", 0, "Settlers", leftInnerW - 100f);
+        var rOpen = MakeSettingRow(keys, "set-r-open", 0, town.IsCityProperty ? "Recruit workers" : "Settlers", leftInnerW - 100f);
         rOpen.Children.Add(new UiNode(keys.Node("set-open"), UiNodeKind.Button)
         {
             Placement = P(78f, 22f, Right: 4f, Top: 3f), Style = town.Open ? keys.SmallChosen : keys.Small,
@@ -37,10 +38,11 @@ sealed partial class FiefdomUi
         AddWrappedLines(lscroll, keys, "set-next", town.NextGroup, leftInnerW - 8f, keys.Note, 0.85f, 17f, "  ");
 
         // Resident cap
+        int capStep = town.IsCityProperty ? 2 : 5;
         var rCap = MakeSettingRow(keys, "set-r-cap", 1, "Resident cap", leftInnerW - 144f);
         rCap.Children.Add(new UiNode(keys.Node("set-cap-down"), UiNodeKind.Button)
         {
-            Placement = P(32f, 22f, Right: 96f, Top: 3f), Style = keys.Small, Text = "-5", Action = keys.Do, Argument = "cap:-5",
+            Placement = P(32f, 22f, Right: 96f, Top: 3f), Style = keys.Small, Text = $"-{capStep}", Action = keys.Do, Argument = $"cap:-{capStep}",
         });
         rCap.Children.Add(new UiNode(keys.Node("set-cap"), UiNodeKind.Label)
         {
@@ -48,25 +50,28 @@ sealed partial class FiefdomUi
         });
         rCap.Children.Add(new UiNode(keys.Node("set-cap-up"), UiNodeKind.Button)
         {
-            Placement = P(32f, 22f, Right: 4f, Top: 3f), Style = keys.Small, Text = "+5", Action = keys.Do, Argument = "cap:5",
+            Placement = P(32f, 22f, Right: 4f, Top: 3f), Style = keys.Small, Text = $"+{capStep}", Action = keys.Do, Argument = $"cap:{capStep}",
         });
         lscroll.Children.Add(rCap);
 
-        // Animal cap
-        var rACap = MakeSettingRow(keys, "set-r-acap", 2, "Animal cap", leftInnerW - 144f);
-        rACap.Children.Add(new UiNode(keys.Node("set-acap-down"), UiNodeKind.Button)
+        // Animal cap (player outposts only)
+        if (!town.IsCityProperty)
         {
-            Placement = P(32f, 22f, Right: 96f, Top: 3f), Style = keys.Small, Text = "-2", Action = keys.Do, Argument = "animal-cap:-2",
-        });
-        rACap.Children.Add(new UiNode(keys.Node("set-acap"), UiNodeKind.Label)
-        {
-            Placement = P(56f, 22f, Right: 38f, Top: 3f), Style = keys.CenterText, Text = $"{town.Animals.Count} / {town.AnimalCap}",
-        });
-        rACap.Children.Add(new UiNode(keys.Node("set-acap-up"), UiNodeKind.Button)
-        {
-            Placement = P(32f, 22f, Right: 4f, Top: 3f), Style = keys.Small, Text = "+2", Action = keys.Do, Argument = "animal-cap:2",
-        });
-        lscroll.Children.Add(rACap);
+            var rACap = MakeSettingRow(keys, "set-r-acap", 2, "Animal cap", leftInnerW - 144f);
+            rACap.Children.Add(new UiNode(keys.Node("set-acap-down"), UiNodeKind.Button)
+            {
+                Placement = P(32f, 22f, Right: 96f, Top: 3f), Style = keys.Small, Text = "-2", Action = keys.Do, Argument = "animal-cap:-2",
+            });
+            rACap.Children.Add(new UiNode(keys.Node("set-acap"), UiNodeKind.Label)
+            {
+                Placement = P(56f, 22f, Right: 38f, Top: 3f), Style = keys.CenterText, Text = $"{town.Animals.Count} / {town.AnimalCap}",
+            });
+            rACap.Children.Add(new UiNode(keys.Node("set-acap-up"), UiNodeKind.Button)
+            {
+                Placement = P(32f, 22f, Right: 4f, Top: 3f), Style = keys.Small, Text = "+2", Action = keys.Do, Argument = "animal-cap:2",
+            });
+            lscroll.Children.Add(rACap);
+        }
 
         // Arrival pace
         var rPace = MakeSettingRow(keys, "set-r-pace", 3, "Arrival pace", leftInnerW - 112f);

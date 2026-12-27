@@ -5690,3 +5690,78 @@ msgstr "本地住客（{1}）在 {2} 住了一晚（{3}）"
 
 msgid "local traveler ({1}) passed on {2} ({3} cats/bed was too steep)"
 msgstr "本地旅人（{1}）嫌贵未入住 {2}（每床 {3} 开币太高）"
+
+msgid "+15 protected by {1}"
+msgstr "+15 受 {1} 保护"
+
+msgid "-30 host city ({1}) is hostile"
+msgstr "-30 所在城镇（{1}）处于敌对状态"
+
+msgid "A worker at {1} asks to stay. Answer them in the Town window."
+msgstr "{1} 有一名工人请求留下。请在城镇窗口中回复。"
+
+msgid "An applicant is on the way: no other comes until they settle or move on."
+msgstr "已有应聘者在路上：在其定居或离开前不会有其他人前来。"
+
+msgid "Buying food at {1}"
+msgstr "正在 {1} 购买食物"
+
+msgid "CITY RECRUITMENT AND STEWARD"
+msgstr "城镇招募与管家"
+
+msgid "Closed: no solo applicants come."
+msgstr "已关闭：不会有独行工人前来。"
+
+msgid "Include standing outdoor public machines in the host city (such as public farms and wells) on the Work tab and in Town Farming."
+msgstr "将所在城镇中完好的户外公共设施（如公共农场和水井）纳入工作选项卡和城镇农耕任务。"
+
+msgid "Lets hungry residents buy meals from your food counters or open NPC shops in town with their earned wages and gather at public seating during evening off-shift hours (18:00 to 23:00). Yields immediately to companion mod errands, shifts, and musters."
+msgstr "允许饥饿的居民用自己挣得的薪水在你的食品柜台或城镇中营业的商店购买食物，并在晚间休班时段（18:00 至 23:00）前往公共座位歇息。遇其他模组事务、当班或集结会立即让步。"
+
+msgid "Open to solo workers: an occasional applicant should stop by soon."
+msgstr "已开放招募独行工人：不久后会有应聘者前来。"
+
+msgid "Owned buildings + public town jobs"
+msgstr "自有建筑 + 城镇公共工作"
+
+msgid "Public town jobs: Off"
+msgstr "城镇公共工作：关"
+
+msgid "Public town jobs: On"
+msgstr "城镇公共工作：开"
+
+msgid "Recruit workers"
+msgstr "招募工人"
+
+msgid "Solo applicants"
+msgstr "独行应聘者"
+
+msgid "Solo workers roll periodically (about every {1} days on average)."
+msgstr "独行工人会定期判定（平均约每 {1} 天一次）。"
+
+msgid "Solo workers roll periodically (about every {1} hours on average)."
+msgstr "独行工人会定期判定（平均约每 {1} 小时一次）。"
+
+msgid "This city property is at its resident cap."
+msgstr "该城镇房产已达到居民人数上限。"
+
+msgid "public in town"
+msgstr "城镇公共设施"
+
+msgid "turned back: city property turned off"
+msgstr "已折返：城镇房产管理已关闭"
+
+msgid "{1} (public)"
+msgstr "{1}（公共）"
+
+msgid "{1}public town jobs {2}"
+msgstr "{1}城镇公共工作：{2}"
+
+msgid "Items only"
+msgstr "仅限物品"
+
+msgid "Strip items like bandages and food; leave weapons and armor"
+msgstr "只拿走绷带和食物等物品，留下武器与护甲"
+
+msgid "take non-gear items from fallen attackers"
+msgstr "拿走倒下袭击者身上的非装备物品"

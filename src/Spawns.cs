@@ -15,11 +15,11 @@ static class Spawns
 {
     delegate int OptionsPlatoonInvoker(
         PopulationSystem population, World world, int faction, string templateId, int homeSite,
-        Vector2 around, float minRadius, float maxRadius, long money, IReadOnlySet<string>? allowedRaces, bool? female);
+        Vector2 around, float minRadius, float maxRadius, long money, int maxMembers, IReadOnlySet<string>? allowedRaces, bool? female);
 
     delegate int LegacyPlatoonInvoker(
         PopulationSystem population, World world, int faction, string templateId, int homeSite,
-        Vector2 around, float minRadius, float maxRadius, long money);
+        Vector2 around, float minRadius, float maxRadius, long money, int maxMembers);
 
     /// <summary>
     /// Compiled invoker for <c>PopulationSystem.SpawnPlatoon(..., SpawnOptions)</c> when the running MeitouClient provides
@@ -46,16 +46,16 @@ static class Spawns
     /// Returns its platoon id, or -1 when no place was found.
     /// </summary>
     public static int Platoon(PopulationSystem population, World world, int faction, string templateId, int homeSite, Vector2 around,
-        float minRadius, float maxRadius, long money, IReadOnlySet<string>? allowedRaces = null, bool? female = null)
+        float minRadius, float maxRadius, long money, IReadOnlySet<string>? allowedRaces = null, bool? female = null, int maxMembers = 0)
     {
         if (OptionsInvoker is { } invoke)
         {
             var filter = allowedRaces is { Count: > 0 } ? allowedRaces : null;
-            return invoke(population, world, faction, templateId, homeSite, around, minRadius, maxRadius, money, filter, female);
+            return invoke(population, world, faction, templateId, homeSite, around, minRadius, maxRadius, money, maxMembers, filter, female);
         }
 
         if (LegacyInvoker is { } legacy)
-            return legacy(population, world, faction, templateId, homeSite, around, minRadius, maxRadius, money);
+            return legacy(population, world, faction, templateId, homeSite, around, minRadius, maxRadius, money, maxMembers);
 
         if (Interlocked.Exchange(ref s_missingSpawnLogged, 1) == 0)
             FiefdomSystem.Log("warning: no compatible PopulationSystem.SpawnPlatoon overload found on this MeitouClient build");
@@ -70,9 +70,11 @@ static class Spawns
             if (optionsType is null) return null;
 
             var moneyProp = optionsType.GetProperty("Money", BindingFlags.Public | BindingFlags.Instance);
+            var maxMembersProp = optionsType.GetProperty("MaxMembers", BindingFlags.Public | BindingFlags.Instance);
             var racesProp = optionsType.GetProperty("AllowedRaces", BindingFlags.Public | BindingFlags.Instance);
             var femaleProp = optionsType.GetProperty("Female", BindingFlags.Public | BindingFlags.Instance);
             if (moneyProp is null || moneyProp.PropertyType != typeof(long) || !moneyProp.CanWrite) return null;
+            if (maxMembersProp is not null && (maxMembersProp.PropertyType != typeof(int) || !maxMembersProp.CanWrite)) maxMembersProp = null;
             if (racesProp is null || racesProp.PropertyType != typeof(IReadOnlySet<string>) || !racesProp.CanWrite) return null;
             if (femaleProp is not null && (femaleProp.PropertyType != typeof(bool?) || !femaleProp.CanWrite)) femaleProp = null;
 
@@ -94,14 +96,16 @@ static class Spawns
             var minParam = Expression.Parameter(typeof(float), "minRadius");
             var maxParam = Expression.Parameter(typeof(float), "maxRadius");
             var moneyParam = Expression.Parameter(typeof(long), "money");
+            var maxMembersParam = Expression.Parameter(typeof(int), "maxMembers");
             var racesParam = Expression.Parameter(typeof(IReadOnlySet<string>), "allowedRaces");
             var femaleParam = Expression.Parameter(typeof(bool?), "female");
 
-            var bindings = new List<MemberBinding>(3)
+            var bindings = new List<MemberBinding>(4)
             {
                 Expression.Bind(moneyProp, moneyParam),
                 Expression.Bind(racesProp, racesParam),
             };
+            if (maxMembersProp is not null) bindings.Add(Expression.Bind(maxMembersProp, maxMembersParam));
             if (femaleProp is not null) bindings.Add(Expression.Bind(femaleProp, femaleParam));
 
             var newOptions = Expression.MemberInit(
@@ -110,7 +114,7 @@ static class Spawns
 
             var call = Expression.Call(popParam, method, worldParam, factionParam, templateParam, homeParam, aroundParam, minParam, maxParam, newOptions);
             return Expression.Lambda<OptionsPlatoonInvoker>(
-                call, popParam, worldParam, factionParam, templateParam, homeParam, aroundParam, minParam, maxParam, moneyParam, racesParam, femaleParam).Compile();
+                call, popParam, worldParam, factionParam, templateParam, homeParam, aroundParam, minParam, maxParam, moneyParam, maxMembersParam, racesParam, femaleParam).Compile();
         }
         catch
         {
@@ -138,6 +142,7 @@ static class Spawns
             var minParam = Expression.Parameter(typeof(float), "minRadius");
             var maxParam = Expression.Parameter(typeof(float), "maxRadius");
             var moneyParam = Expression.Parameter(typeof(long), "money");
+            var maxMembersParam = Expression.Parameter(typeof(int), "maxMembers");
 
             var parameters = method.GetParameters();
             var args = new Expression[parameters.Length];
@@ -154,6 +159,7 @@ static class Spawns
                     "minRadius" when p.ParameterType == typeof(float) => minParam,
                     "maxRadius" when p.ParameterType == typeof(float) => maxParam,
                     "money" when p.ParameterType == typeof(long) => moneyParam,
+                    "maxMembers" when p.ParameterType == typeof(int) => maxMembersParam,
                     _ => p.HasDefaultValue && p.DefaultValue is { } val && val is not DBNull
                         ? Expression.Convert(Expression.Constant(val), p.ParameterType)
                         : Expression.Default(p.ParameterType),
@@ -162,7 +168,7 @@ static class Spawns
 
             return Expression.Lambda<LegacyPlatoonInvoker>(
                 Expression.Call(popParam, method, args),
-                popParam, worldParam, factionParam, templateParam, homeParam, aroundParam, minParam, maxParam, moneyParam).Compile();
+                popParam, worldParam, factionParam, templateParam, homeParam, aroundParam, minParam, maxParam, moneyParam, maxMembersParam).Compile();
         }
         catch
         {

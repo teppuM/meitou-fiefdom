@@ -5716,3 +5716,78 @@ msgstr "un client local ({1}) a passé la nuit à {2} ({3})"
 
 msgid "local traveler ({1}) passed on {2} ({3} cats/bed was too steep)"
 msgstr "un voyageur local ({1}) a décliné {2} ({3} cats/lit, trop cher)"
+
+msgid "+15 protected by {1}"
+msgstr "+15 protégé par {1}"
+
+msgid "-30 host city ({1}) is hostile"
+msgstr "-30 la ville hôte ({1}) est hostile"
+
+msgid "A worker at {1} asks to stay. Answer them in the Town window."
+msgstr "Un travailleur à {1} demande à rester. Répondez-lui dans la fenêtre de la ville."
+
+msgid "An applicant is on the way: no other comes until they settle or move on."
+msgstr "Un candidat est en chemin : aucun autre ne viendra avant qu'il ne s'installe ou ne reparte."
+
+msgid "Buying food at {1}"
+msgstr "Achète de la nourriture à {1}"
+
+msgid "CITY RECRUITMENT AND STEWARD"
+msgstr "RECRUTEMENT EN VILLE ET INTENDANT"
+
+msgid "Closed: no solo applicants come."
+msgstr "Fermé : aucun candidat isolé ne vient."
+
+msgid "Include standing outdoor public machines in the host city (such as public farms and wells) on the Work tab and in Town Farming."
+msgstr "Inclut les machines publiques extérieures de la ville hôte (fermes et puits publics) dans l'onglet Travail et dans l'agriculture de la ville."
+
+msgid "Lets hungry residents buy meals from your food counters or open NPC shops in town with their earned wages and gather at public seating during evening off-shift hours (18:00 to 23:00). Yields immediately to companion mod errands, shifts, and musters."
+msgstr "Permet aux résidents affamés d'acheter des repas à vos comptoirs ou dans les boutiques ouvertes de la ville avec leur salaire et de se rassembler sur les sièges publics le soir hors service (18h00 à 23h00). Cède immédiatement aux courses d'autres mods, quarts et rassemblements."
+
+msgid "Open to solo workers: an occasional applicant should stop by soon."
+msgstr "Ouvert aux travailleurs isolés : un candidat devrait passer bientôt."
+
+msgid "Owned buildings + public town jobs"
+msgstr "Bâtiments possédés + travaux publics de la ville"
+
+msgid "Public town jobs: Off"
+msgstr "Travaux publics : Non"
+
+msgid "Public town jobs: On"
+msgstr "Travaux publics : Oui"
+
+msgid "Recruit workers"
+msgstr "Recruter des travailleurs"
+
+msgid "Solo applicants"
+msgstr "Candidats isolés"
+
+msgid "Solo workers roll periodically (about every {1} days on average)."
+msgstr "Les travailleurs isolés sont tirés périodiquement (environ tous les {1} jours en moyenne)."
+
+msgid "Solo workers roll periodically (about every {1} hours on average)."
+msgstr "Les travailleurs isolés sont tirés périodiquement (environ toutes les {1} heures en moyenne)."
+
+msgid "This city property is at its resident cap."
+msgstr "Cette propriété urbaine a atteint sa limite de résidents."
+
+msgid "public in town"
+msgstr "public en ville"
+
+msgid "turned back: city property turned off"
+msgstr "a fait demi-tour : propriété urbaine désactivée"
+
+msgid "{1} (public)"
+msgstr "{1} (public)"
+
+msgid "{1}public town jobs {2}"
+msgstr "{1}travaux publics de la ville : {2}"
+
+msgid "Items only"
+msgstr "Objets uniquement"
+
+msgid "Strip items like bandages and food; leave weapons and armor"
+msgstr "Récupérer les objets comme les bandages et la nourriture, sans toucher aux armes ni aux armures"
+
+msgid "take non-gear items from fallen attackers"
+msgstr "prendre les objets hors équipement sur les assaillants tombés"

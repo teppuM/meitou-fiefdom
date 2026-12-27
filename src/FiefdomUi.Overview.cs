@@ -200,7 +200,8 @@ sealed partial class FiefdomUi
         AddSumKv("ov-s-boxes", "Storage boxes", FiefdomText.T($"{counts.TownStock} town stock, {Math.Max(0, counts.Boxes - counts.TownStock)} private"));
         if (town.IsCityProperty)
         {
-            AddSumKv("ov-s-scope", "Scope", "Owned buildings only");
+            AddSumKv("ov-s-scope", "Scope", town.PublicTownJobs ? "Owned buildings + public town jobs" : "Owned buildings only");
+            AddSumKv("ov-s-steward", "Steward", Esc(FitText(town.Steward, 174f, 0.90f)));
         }
         else
         {

@@ -461,10 +461,11 @@ sealed partial class FiefdomUi
                 break;
 
             case "loot":
-                OpenDropdown("loot", "Loot the Fallen", 300f, tv =>
+                OpenDropdown("loot", "Loot the Fallen", 340f, tv =>
                 [
                     new(((int)LootRule.Off).ToString(), "Off", "Leave fallen hostiles untouched", Selected: tv.Loot == LootRule.Off),
                     new(((int)LootRule.Gear).ToString(), "Weapons & armor", "Strip weapons and armor into town stock", Selected: tv.Loot == LootRule.Gear),
+                    new(((int)LootRule.ItemsOnly).ToString(), "Items only", "Strip items like bandages and food; leave weapons and armor", Selected: tv.Loot == LootRule.ItemsOnly),
                     new(((int)LootRule.Everything).ToString(), "Everything", "Strip all items into town stock", Selected: tv.Loot == LootRule.Everything),
                 ], (tv, picked) => Send(new SetTownPolicy(tv.Number, PolicyKind.Loot, "", (byte)Number(picked)) { Tick = 0 }), showSearch: false, requiresManage: true);
                 break;

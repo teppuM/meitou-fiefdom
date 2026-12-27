@@ -305,7 +305,7 @@ public sealed partial class FiefdomSystem
             return;
         }
 
-        bool woke = WakeForDuty(world, c, slot, cold, id);
+        bool woke = !_npcMealWalks.ContainsKey(id) && WakeForDuty(world, c, slot, cold, id);
         if (!cold.Jobs.Any(j => j.Type == (TaskType)StewardRow))
         {
             cold.Jobs.Insert(0, new PermaJob((TaskType)StewardRow, ""));
@@ -343,7 +343,7 @@ public sealed partial class FiefdomSystem
             if (LeaderSlot(world, squad) is null) continue;
             if (++count >= 2) return count;
         }
-        if (StewardSentencingAllowed)
+        if (StewardSentencingAllowed && !IsCityProperty(town))
             foreach (var (s, townNumber, cageId) in _caged)
             {
                 if (townNumber != town.Number || table.Cold(s) is not { } pc) continue;
@@ -380,7 +380,7 @@ public sealed partial class FiefdomSystem
         }
 
         // 2. A prisoner in one of the town's cages with no sentence.
-        if (StewardSentencingAllowed)
+        if (StewardSentencingAllowed && !IsCityProperty(town))
         foreach (var (s, townNumber, cageId) in _caged)
         {
             if (townNumber != town.Number || table.Cold(s) is not { } pc) continue;

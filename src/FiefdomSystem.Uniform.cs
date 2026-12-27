@@ -166,7 +166,7 @@ public sealed partial class FiefdomSystem
     {
         if (string.IsNullOrEmpty(jobKey)) return;
         if (IsCityProperty(town) && jobKey is GuardUniformKey or GateGuardUniformKey or SlaveUniformKey
-            or JailorTitleKey or HandlerTitleKey or PatrolLeaderTitleKey or RoadGuardTitleKey or StewardTitleKey)
+            or JailorTitleKey or HandlerTitleKey or PatrolLeaderTitleKey or RoadGuardTitleKey)
             return;
         if (jobKey == GuardUniformKey)
         {

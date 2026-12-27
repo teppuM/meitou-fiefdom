@@ -203,6 +203,7 @@ sealed partial class FiefdomUi
             (town.Loot switch
             {
                 LootRule.Gear => "Weapons, armor",
+                LootRule.ItemsOnly => "Items only",
                 LootRule.Everything => "Everything",
                 _ => "Off",
             }) + " v", town.Loot != LootRule.Off, "dd:loot", 128f);

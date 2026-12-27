@@ -337,7 +337,9 @@ public sealed partial class FiefdomSystem
             _ => TownStores.NoTown,
         };
         if (FindTownByNumber(world, number) is not { } town || !IsFiefdom(world, town) || KeyOf(town) is not { } key) return null;
-        if (IsCityProperty(town) && command is not (SettleMember or SetJobUniform or LogMinds or TakePosts or FillTownStock or FillTownShops or RestockTownShops or PlanBeds or PlanFurniture or BringVisitors))
+        if (IsCityProperty(town) && command is not (
+            SetOpen or SetCap or SetPace or SetAllowHarmed or SetRaceBlocked or AppointSteward or BringSettlers
+            or SettleMember or SetJobUniform or LogMinds or TakePosts or FillTownStock or FillTownShops or RestockTownShops or PlanBeds or PlanFurniture or BringVisitors))
             return null;
         return (town, TownOf(key));
     }
@@ -608,6 +610,7 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void PurgeDepartedResident(World world, ulong id, string townKey, CharacterId charId = default, bool keepFactionCaptain = false)
     {
+        CancelNpcMealWalk(world, id);
         ClearOtherRoles(world, id);
         ClearGuardTracking(world, id);
         _residents.Remove(id);
@@ -831,6 +834,7 @@ public sealed partial class FiefdomSystem
         {
             if (IsCityProperty(town))
             {
+                Arrivals(world, town, state);
                 StepCityPropertyShoppers(world, town, state);
                 StepCityPropertyInnGuests(world, town, state);
                 continue;
@@ -993,8 +997,29 @@ public sealed partial class FiefdomSystem
             if (group.Visiting && group.Shopped && !group.Trading && !double.IsNaN(group.ArrivedAt))
                 _visitorShopDoneAt.TryAdd(group.Serial, group.ArrivedAt);
             PopulationSystem.HoldPlatoon(world, p.Id, true);
-            if (FindTown(world, group.Town) is { } town) PopulationSystem.SendPlatoon(world, p.Id, Centre(town));
+            if (FindTown(world, group.Town) is { } town)
+                PopulationSystem.SendPlatoon(world, p.Id, group.Visiting ? Centre(town) : ArrivalPoint(world, town));
         }
+    }
+
+    /// <summary>
+    /// Where a settler applicant group walks to apply: for an outpost its centre; for a City Property the first owned Residents home with free
+    /// beds (or first owned building), so solo applicants walk right up to the player's property instead of the far side of an NPC city.
+    /// </summary>
+    Vector2 ArrivalPoint(World world, PlayerTown town)
+    {
+        if (!IsCityProperty(town)) return Centre(town);
+        var homes = Homes(world, town);
+        var freeHome = homes.FirstOrDefault(h => h.Free > 0) ?? homes.FirstOrDefault();
+        if (freeHome is not null)
+            return new Vector2(freeHome.Site.Position.X, freeHome.Site.Position.Z);
+        var rt = EnsureCityPropertyRuntime(world);
+        for (int i = 0; i < rt.OwnedHosts.Count; i++)
+        {
+            if (rt.OwnedHosts[i].TownNumber == town.Number)
+                return new Vector2(rt.OwnedHosts[i].Pos.X, rt.OwnedHosts[i].Pos.Z);
+        }
+        return Centre(town);
     }
 
     /// <summary>
@@ -1051,12 +1076,16 @@ public sealed partial class FiefdomSystem
                 Release(world, group, state, "gave up on the way");
                 return;
             }
-            if (squad is null || !Arrived(world, town, group, squad)) return;
+            if (squad is null || !Arrived(world, town, group, squad,
+                    to: IsCityProperty(town) ? ArrivalPoint(world, town) : null,
+                    reach: IsCityProperty(town) ? 220f : -1)) return;
 
             group.Stage = GroupStage.Waiting;
             group.ArrivedAt = now;
             if (StewardHere(world, town, state) is null && !group.Accepted && HasAllowedApplicant(world, state, p, squad))
-                PostFactionMessage(world, town.Owner, $"Settlers at {town.Name} ask to stay. Answer them in the Town window.");
+                PostFactionMessage(world, town.Owner, IsCityProperty(town),
+                    $"A worker at {town.Name} asks to stay. Answer them in the Town window.",
+                    $"Settlers at {town.Name} ask to stay. Answer them in the Town window.");
         }
 
         if (squad is null)
@@ -1877,6 +1906,7 @@ public sealed partial class FiefdomSystem
             return;
         }
 
+        bool isCity = IsCityProperty(town);
         double rollStep = residents == 0 ? EmptyTownRollHours : SettlerRollHours;
         if (double.IsNaN(state.NextArrival) || state.NextArrival > now + rollStep)
         {
@@ -1890,12 +1920,12 @@ public sealed partial class FiefdomSystem
         if (!hurry)
         {
             double waitFactor = FiefdomApi.DecisionHooks.Length > 0 ? DecideSettlerWait(world, state.Key) / 100.0 : 1.0;
-            double expected = ExpectedSettlerHours(pull, state.Pace, residents) * waitFactor;
+            double expected = ExpectedSettlerHours(pull, state.Pace, residents, isCity) * waitFactor;
             int misses = _settlerMisses.GetValueOrDefault(state.Key);
             double baseChance = Math.Clamp(rollStep / Math.Max(expected, rollStep), 0.05, 0.90);
             double chance = residents == 0
-                ? (misses >= 1 ? 1.0 : Math.Max(baseChance, 0.60))
-                : Math.Min(1.0, baseChance + misses * 0.12);
+                ? (misses >= 1 ? 1.0 : Math.Max(baseChance, isCity ? 0.45 : 0.60))
+                : Math.Min(1.0, baseChance + misses * (isCity ? 0.08 : 0.12));
 
             ulong roll = Rng.Hash(world.Seed, ((ulong)(uint)town.Number << 32) | (ulong)(uint)(_serial + 1), RollPurpose,
                 0x5E71UL ^ (ulong)(long)Math.Floor(now / rollStep) ^ ((ulong)(uint)misses << 48));
@@ -1920,14 +1950,17 @@ public sealed partial class FiefdomSystem
 
     /// <summary>
     /// Average game hours between settler groups at a given pull, pace, and current resident count. Uses a gentle pull curve so low-pull starter
-    /// towns are not punished with multi-week waits, plus a strong starter boost for towns with 0 to 2 residents.
+    /// towns are not punished with multi-week waits, plus a strong starter boost for towns with 0 to 2 residents. City Properties pace solo
+    /// applicants gentler so they draw occasional lone walk-ins rather than steady waves.
     /// </summary>
-    internal static double ExpectedSettlerHours(int pull, ArrivalPace pace, int residents)
+    internal static double ExpectedSettlerHours(int pull, ArrivalPace pace, int residents, bool isCity = false)
     {
         double baseHours = Math.Max(6, FiefdomSettings.Current.SettlerHours);
         double pullFactor = 0.5 + 0.5 * Math.Clamp(pull, NoArrivalsBelow, 100) / 100.0;
         double paceMult = pace switch { ArrivalPace.Slow => 2.0, ArrivalPace.Fast => 0.5, _ => 1.0 };
-        double popFactor = residents == 0 ? 0.12 : residents < 3 ? 0.45 : 1.0;
+        double popFactor = isCity
+            ? (residents == 0 ? 0.25 : residents < 3 ? 0.65 : 1.6)
+            : (residents == 0 ? 0.12 : residents < 3 ? 0.45 : 1.0);
         return baseHours / pullFactor * paceMult * popFactor;
     }
 
@@ -2129,6 +2162,7 @@ public sealed partial class FiefdomSystem
         int beds, int room, bool visiting, List<(SettlerTemplate Template, int Faction)> output, List<string>? dropped)
     {
         int player = town.Owner;
+        bool soloOnly = !visiting && IsCityProperty(town);
         foreach (var t in source)
         {
             if (_data.Db.Find(t.TemplateId) is not { } record || !SquadFactory.IsTemplate(record))
@@ -2178,9 +2212,10 @@ public sealed partial class FiefdomSystem
                 dropped?.Add($"{t.Name}: weather");
                 continue;
             }
-            if (t.MaxSize > room) continue;
+            int needed = soloOnly ? 1 : t.MaxSize;
+            if (needed > room) continue;
             bool allRobots = t.Races.Count > 0 && t.Races.All(IsRobotRace);
-            if (!visiting && !allRobots && t.MaxSize > beds) continue;
+            if (!visiting && !allRobots && needed > beds) continue;
             output.Add((t, faction));
         }
     }
@@ -2309,12 +2344,17 @@ public sealed partial class FiefdomSystem
             else if (anyFemale && !anyMale) forcedFemale = true;
         }
 
+        bool soloCityApplicant = IsCityProperty(town) && !visiting && !trading;
         var centre = Centre(town);
-        long money = (100 + Rng.Int(Rng.Hash(world.Seed, (ulong)serial, RollPurpose, 0x3011), 300)) * (long)chosen.Template.MinSize;
+        var destination = soloCityApplicant ? ArrivalPoint(world, town) : centre;
+        long money = soloCityApplicant
+            ? 120 + Rng.Int(Rng.Hash(world.Seed, (ulong)serial, RollPurpose, 0x3011), 280)
+            : (100 + Rng.Int(Rng.Hash(world.Seed, (ulong)serial, RollPurpose, 0x3011), 300)) * (long)chosen.Template.MinSize;
         bool hurry = _hurry.Remove(trading ? state.Key + CaravanHurry : state.Key);
-        float near = hurry ? HurryNear : SpawnNear, far = hurry ? HurryFar : SpawnFar;
+        float near = soloCityApplicant ? (hurry ? MathF.Min(HurryNear, 140f) : 150f) : (hurry ? HurryNear : SpawnNear);
+        float far = soloCityApplicant ? (hurry ? MathF.Min(HurryFar, 350f) : 450f) : (hurry ? HurryFar : SpawnFar);
         int id = Spawns.Platoon(_population!, world, chosen.Faction, chosen.Template.TemplateId, NearestSite(centre), centre, town.Radius + near,
-            town.Radius + far, money, allowedRaces, forcedFemale);
+            town.Radius + far, money, allowedRaces, forcedFemale, maxMembers: soloCityApplicant ? 1 : 0);
         if (id < 0 || world.Platoons.Find(id) is not { } p)
         {
             Log($"{town.Name}: no place found for {chosen.Template.Name}");
@@ -2327,14 +2367,15 @@ public sealed partial class FiefdomSystem
         };
         p.ModTags[ModId] = group.Tag;
         PopulationSystem.HoldPlatoon(world, id, true);
-        PopulationSystem.SendPlatoon(world, id, centre);
+        PopulationSystem.SendPlatoon(world, id, destination);
         _groups[serial] = group;
         _platoons[serial] = id;
         string fromTier = chosenTier switch { 1 => ", from bordering region", 2 => ", from nearby region", 3 => ", from afar", _ => "" };
         string raceFiltered = allowedRaces is not null
             ? forcedFemale switch { true => ", race/women-filtered", false => ", race/men-filtered", _ => ", race-filtered" }
             : "";
-        Log($"{town.Name}: {chosen.Template.Name} on its way (group {serial}, platoon {id}){(trading ? ", trading" : visiting ? ", visiting" : "")}{fromTier}{raceFiltered}");
+        string kindTag = trading ? ", trading" : visiting ? ", visiting" : soloCityApplicant ? ", solo applicant" : "";
+        Log($"{town.Name}: {chosen.Template.Name} on its way (group {serial}, platoon {id}){kindTag}{fromTier}{raceFiltered}");
         return true;
     }
 
@@ -2589,10 +2630,20 @@ public sealed partial class FiefdomSystem
         var reasons = new List<string> { "50 to start" };
         int score = 50;
         int residents = ResidentsOf(state.Key);
-        int defenders = Defenders(world, town, state);
-        var (secDelta, secReason) = SecurityPullContribution(defenders, residents);
-        score += secDelta;
-        reasons.Add(secReason);
+        bool isCity = IsCityProperty(town);
+        if (isCity)
+        {
+            var (hostDelta, hostReason) = HostCityPullContribution(world, town);
+            score += hostDelta;
+            reasons.Add(hostReason);
+        }
+        else
+        {
+            int defenders = Defenders(world, town, state);
+            var (secDelta, secReason) = SecurityPullContribution(defenders, residents);
+            score += secDelta;
+            reasons.Add(secReason);
+        }
 
         // Shops are active stocked merchant shops and unstaffed player shop counters standing complete in town and holding goods.
         bool goods = false, food = false;
@@ -2638,11 +2689,14 @@ public sealed partial class FiefdomSystem
             score += wPull;
             reasons.Add(wReason);
         }
-        var (gPull, gReason) = GuardWagePullEffect(state);
-        if (gPull != 0 && gReason is not null)
+        if (!isCity)
         {
-            score += gPull;
-            reasons.Add(gReason);
+            var (gPull, gReason) = GuardWagePullEffect(state);
+            if (gPull != 0 && gReason is not null)
+            {
+                score += gPull;
+                reasons.Add(gReason);
+            }
         }
 
         int killed = state.Killings.Count(at => world.GameHours - at <= KillingMemory);
@@ -2675,6 +2729,21 @@ public sealed partial class FiefdomSystem
 
         return (Math.Clamp(score, 0, 100), reasons);
     }
+
+    internal bool HostCityIsHostile(World world, PlayerTown town)
+    {
+        int siteIndex = CitySiteIndexOf(world, town.Number);
+        if (siteIndex < 0 || siteIndex >= _data.Sites.Count) return false;
+        int hostFaction = _data.FactionOfSite(siteIndex);
+        if (hostFaction < 0 || hostFaction == town.Owner) return false;
+        if (IsLiveEnemy(hostFaction, town.Owner)) return true;
+        return _aggro is not null && (_aggro.Relations.IsHostile(hostFaction, town.Owner) || _aggro.Relations.AtWar(hostFaction, town.Owner));
+    }
+
+    internal (int Delta, string Reason) HostCityPullContribution(World world, PlayerTown town) =>
+        HostCityIsHostile(world, town)
+            ? (-30, FiefdomText.T($"-30 host city ({town.Name}) is hostile"))
+            : (15, FiefdomText.T($"+15 protected by {town.Name}"));
 
     /// <summary>
     /// Security pull delta and breakdown reason from <paramref name="defenders"/> protecting <paramref name="residents"/>.

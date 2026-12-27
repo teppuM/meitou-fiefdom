@@ -398,9 +398,10 @@ public sealed partial class FiefdomSystem
         if (customKind is null && offer == 0 && CounterRecords.Contains(site.Record))
             return ShopLine + site.Id;
         string name = InvariantSiteName(site);
-        return customKind is not null ? $"{site.Parent ?? ""}|custom:{customKind}|{name}"
-            : offer != 0 ? $"{site.Parent ?? ""}|offer:{offer}|{name}"
-            : $"{site.Parent ?? ""}|{name}";
+        string prefix = ProductionSystem.IsTownWork(site.Id) ? "pub:" : (site.Parent ?? "");
+        return customKind is not null ? $"{prefix}|custom:{customKind}|{name}"
+            : offer != 0 ? $"{prefix}|offer:{offer}|{name}"
+            : $"{prefix}|{name}";
     }
 
     static string LegacyLocalizedLineOf(BuildSite site, int offer = 0, string? customKind = null) =>
@@ -479,7 +480,7 @@ public sealed partial class FiefdomSystem
     /// </summary>
     string? LineOf(World world, PostHolder holder) =>
         holder.Site.Length == 0 && holder.CustomKind is not null ? TownCustomLineKey(holder.CustomKind, holder.Town)
-        : world.Buildings.Find(holder.Site) is { } site ? LineOf(site, holder.Offer, holder.CustomKind)
+        : FindSiteOrShell(world, holder.Site) is { } site ? LineOf(site, holder.Offer, holder.CustomKind)
         : ProductionSystem.IsNatural(holder.Site) && FindTown(world, holder.Town) is { } ntown && !IsCityProperty(ntown) && TryMakeNaturalSite(world, holder.Site, ntown, out var nsite)
             ? LineOf(nsite, holder.Offer, holder.CustomKind)
         : null;
@@ -1573,6 +1574,13 @@ public sealed partial class FiefdomSystem
             else if (IsAssignableWorkMachine(m.Data)) yield return new WorkPost(site, PostKind.Machine, Math.Max(1, m.Data.MaxOperators), Cover: CoverOf(m.Data));
         }
 
+        if (isCity && EnsureCityPropertyRuntime(world).PublicMachinesByTown.TryGetValue(town, out var pubSites))
+        {
+            foreach (var pubSite in pubSites)
+                if (world.Machines.Find(pubSite.Id) is { } pm && IsAssignableWorkMachine(pm.Data))
+                    yield return new WorkPost(pubSite, PostKind.Machine, Math.Max(1, pm.Data.MaxOperators), Cover: CoverOf(pm.Data));
+        }
+
         if (_cosmeticPosts.Count > 0)
         {
             foreach (string siteId in _cosmeticPosts)
@@ -1641,7 +1649,8 @@ public sealed partial class FiefdomSystem
     /// </summary>
     static string NameOf(WorkPost post)
     {
-        string siteName = EngineHooks.SiteDisplayName(post.Site);
+        string rawName = EngineHooks.SiteDisplayName(post.Site);
+        string siteName = ProductionSystem.IsTownWork(post.Site.Id) ? FiefdomText.T($"{rawName} (public)") : rawName;
         return post.CustomKind is not null && FiefdomApi.FindJobKind(post.CustomKind) is { } kind ? $"{siteName} ({kind.DisplayName})"
             : post.Offer != 0 ? $"{siteName} ({CaptionOf(post.Offer)})" : siteName;
     }
@@ -2026,13 +2035,17 @@ public sealed partial class FiefdomSystem
             if (con) _wanted.Add((cjob, kind.Task));
             KeepJobs(world, id, c, cold!);
             bool chas = Has(cold!, cjob);
-            if (con && ((!chad && chas) || (!InCivilianBedHours(world) && cold!.OrderQueue.Front is { Row: TaskType.UseBed })))
+            if (con && !_npcMealWalks.ContainsKey(id) && ((!chad && chas) || (!InCivilianBedHours(world) && cold!.OrderQueue.Front is { Row: TaskType.UseBed })))
                 WakeForDuty(world, c, slot, cold!, id);
             return;
         }
 
         if (PostAt(world, town.Number, holder.Site, holder.Offer, holder.CustomKind) is not { } post)
         {
+            // Keep public town-machine assignments intact while the host NPC city is unloaded or still registering.
+            if (IsCityProperty(town) && ProductionSystem.IsTownWork(holder.Site) && TownOf(holder.Town).PublicTownJobs
+                && IsCityPropertyHostUnregistered(world, holder.Town))
+                return;
             LosePost(world, id, holder, resident ? r : null, town);
             return;
         }
@@ -2049,7 +2062,7 @@ public sealed partial class FiefdomSystem
         OrderMachineFillsBeforeStorage(world);
         KeepJobs(world, id, c, cold!);
         bool has = Has(cold!, own);
-        if (on && ((!had && has) || (!InCivilianBedHours(world) && cold!.OrderQueue.Front is { Row: TaskType.UseBed })))
+        if (on && !_npcMealWalks.ContainsKey(id) && ((!had && has) || (!InCivilianBedHours(world) && cold!.OrderQueue.Front is { Row: TaskType.UseBed })))
             WakeForDuty(world, c, slot, cold!, id);
         if (on && !had && has) Log($"{r.Name}: on shift at the {NameOf(post)} ({Names.Of(holder.Shift)}), jobs {cold!.Jobs.Count}");
         else if (!on && had) Log($"{r.Name}: off shift ({Names.Of(holder.Shift)}), jobs {cold!.Jobs.Count}");
@@ -2716,7 +2729,11 @@ public sealed partial class FiefdomSystem
 
     string NameOfSite(World world, string site)
     {
-        if (world.Buildings.Find(site) is { } s) return EngineHooks.SiteDisplayName(s);
+        if (FindSiteOrShell(world, site) is { } s)
+        {
+            string label = EngineHooks.SiteDisplayName(s);
+            return ProductionSystem.IsTownWork(site) ? FiefdomText.T($"{label} (public)") : label;
+        }
         if (ProductionSystem.IsNatural(site) && ProductionSystem.NaturalRecord(site) is { } rec)
             return _data.Db.Find(rec)?.Name ?? "Resource";
         return "building";

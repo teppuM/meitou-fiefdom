@@ -722,6 +722,11 @@ sealed partial class FiefdomUi : IUiExtension
             {
                 if (!target.Animal && view.Settleable.Contains(id))
                     rows.Add(new UiMenuVerb("Settle in town", () => Send(new SettleMember(town, id) { Tick = 0 })));
+                bool steward = detail.StewardId == id;
+                if (steward)
+                    rows.Add(new UiMenuVerb("Stop being steward", () => Send(new AppointSteward(town, CharacterId.None) { Tick = 0 })));
+                else if (!target.Animal && view.Residents.TryGetValue(id, out int livesIn) && livesIn == town)
+                    rows.Add(new UiMenuVerb("Make town steward", () => Send(new AppointSteward(town, id) { Tick = 0 })));
             }
             else
             {
@@ -1439,6 +1444,9 @@ sealed partial class FiefdomUi : IUiExtension
             case "toggle-local-life" when town is not null:
                 Send(new SetLocalResidentLife(town.Number, !town.LocalResidentLife) { Tick = 0 });
                 break;
+            case "toggle-public-jobs" when town is not null && town.IsCityProperty:
+                Send(new SetPublicTownJobs(town.Number, !town.PublicTownJobs) { Tick = 0 });
+                break;
             case "toggle-map-hide":
                 FiefdomSettings.SetHideSettlersOnMap(!FiefdomSettings.Current.HideSettlersOnMap);
                 break;
@@ -1956,12 +1964,12 @@ sealed partial class FiefdomUi : IUiExtension
         // built again without it.
         if (FiefdomWindow.HasHooks) return BuildShapedWindow(frame, keys, fiefdom, window, town, panel, body, winW, bodyW, bodyH) ?? BuildWindow(frame, keys);
 
-        // Seven top-level tabs (five on a scoped City Property: Settlers and Law & Defense are omitted)
+        // Seven top-level tabs (six on a scoped City Property: Law & Defense is omitted)
         var shownTabIds = new List<string>(TabIds.Length);
         var shownTabNames = new List<string>(Tabs.Length);
         for (int i = 0; i < TabIds.Length; i++)
         {
-            if (town.IsCityProperty && TabIds[i] is FiefdomWindow.SettlersTab or FiefdomWindow.PoliciesTab) continue;
+            if (town.IsCityProperty && TabIds[i] == FiefdomWindow.PoliciesTab) continue;
             shownTabIds.Add(TabIds[i]);
             shownTabNames.Add(Tabs[i]);
         }
@@ -2063,13 +2071,13 @@ sealed partial class FiefdomUi : IUiExtension
     {
         var hooks = FiefdomWindow.Hooks;
         int shapeFrame = FiefdomWindow.NextFrame();
-        if (town.IsCityProperty && s_tabId is FiefdomWindow.SettlersTab or FiefdomWindow.PoliciesTab)
+        if (town.IsCityProperty && s_tabId == FiefdomWindow.PoliciesTab)
             s_tabId = FiefdomWindow.OverviewTab;
         var context = new FiefdomWindowContext(frame, town, body, bodyW, bodyH, s_tabId);
         var tabs = new List<FiefdomWindowTab>(Tabs.Length + 2);
         for (int i = 0; i < Tabs.Length; i++)
         {
-            if (town.IsCityProperty && TabIds[i] is FiefdomWindow.SettlersTab or FiefdomWindow.PoliciesTab) continue;
+            if (town.IsCityProperty && TabIds[i] == FiefdomWindow.PoliciesTab) continue;
             tabs.Add(new FiefdomWindowTab(TabIds[i], Tabs[i]));
         }
 

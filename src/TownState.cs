@@ -313,10 +313,16 @@ public sealed class TownState
     public string OverflowPrisonerTown { get; set; } = "";
 
     /// <summary>
-    /// Whether built-in local resident life (circular meal purchases at staffed food counters and off-shift evening public seating) runs in this
-    /// town (default true; saved in format 43).
+    /// Whether built-in local resident life (circular meal purchases at staffed food counters or open NPC town shops and off-shift evening public
+    /// seating) runs in this town (default true; saved in format 43).
     /// </summary>
     public bool LocalResidentLife { get; set; } = true;
+
+    /// <summary>
+    /// For scoped City Properties: whether standing outdoor public operable town machines in the host NPC settlement (such as public farms and
+    /// wells) are listed as assignable work posts and included in town farming (default true; saved in format 47).
+    /// </summary>
+    public bool PublicTownJobs { get; set; } = true;
 
     /// <summary>
     /// One itemized sale completed by a town caravan trader at a friendly NPC shop (saved in format 46).
@@ -572,6 +578,7 @@ public sealed class TownState
             w.Write(PrisonerConvoyMinBatch);
             w.Write(ForwardAllPrisoners);
         }
+        if (version >= 47) w.Write(PublicTownJobs);
     }
 
     /// <summary>
@@ -640,7 +647,8 @@ public sealed class TownState
             town.NoStewardSentence = (Sentence)r.ReadByte();
             town.Runaways = (RunawayRule)r.ReadByte();
             town.FreeAfterDays = r.ReadInt32();
-            town.Loot = (LootRule)r.ReadByte();
+            var rawLoot = (LootRule)r.ReadByte();
+            town.Loot = Enum.IsDefined(rawLoot) ? rawLoot : LootRule.Off;
         }
         if (version >= 38)
         {
@@ -701,6 +709,7 @@ public sealed class TownState
             town.PrisonerConvoyMinBatch = Math.Clamp(r.ReadInt32(), 1, 16);
             town.ForwardAllPrisoners = r.ReadBoolean();
         }
+        if (version >= 47) town.PublicTownJobs = r.ReadBoolean();
         return town;
     }
 
@@ -783,6 +792,7 @@ public sealed class TownState
         h.Add((int)TraderMaxArmourGrade + 157);
         h.Add(PrisonerConvoyMinBatch + 163);
         h.Add(ForwardAllPrisoners ? 167 : 169);
+        h.Add(PublicTownJobs ? 173 : 179);
     }
 }
 

@@ -169,8 +169,8 @@ public sealed partial class FiefdomSystem
     string DutyLabel(World world, CustomDuty d)
     {
         if (!d.NeedsSite) return CustomDuty.TownWideLabel(d.Kind);
-        string siteName = world.Buildings.Find(d.Site) is { } s
-            ? EngineHooks.SiteDisplayName(s)
+        string siteName = FindSiteOrShell(world, d.Site) is { } s
+            ? (ProductionSystem.IsTownWork(d.Site) ? FiefdomText.T($"{EngineHooks.SiteDisplayName(s)} (public)") : EngineHooks.SiteDisplayName(s))
             : ProductionSystem.IsNatural(d.Site) && ProductionSystem.NaturalRecord(d.Site) is { } rec
                 ? (_data.Db.Find(rec)?.Name ?? "Resource")
                 : "missing building";
@@ -248,7 +248,6 @@ public sealed partial class FiefdomSystem
         if (IsCityProperty(town))
         {
             def.GuardClass = false;
-            def.StewardFills = false;
             def.Duties.RemoveAll(d => !IsAllowedCityCustomDuty(d.Kind));
         }
 
@@ -350,7 +349,6 @@ public sealed partial class FiefdomSystem
     void ApplySetCustomJobStewardFills(World world, SetCustomJobStewardFills cmd)
     {
         if (!_customJobs.TryGetValue(cmd.JobId, out var def)) return;
-        if (FindTown(world, def.Town) is { } dt && IsCityProperty(dt) && cmd.StewardFills) return;
         def.StewardFills = cmd.StewardFills;
         _dirty = true;
     }
@@ -844,7 +842,7 @@ public sealed partial class FiefdomSystem
                 _customOnShift.Remove(id);
             }
             KeepJobs(world, id, c, cold, keepOrder: false);
-            if (on && !musteredSelf
+            if (on && !musteredSelf && !_npcMealWalks.ContainsKey(id)
                 && (becameOnShift || ((def.EffectiveGuardClass || !InCivilianBedHours(world)) && cold.OrderQueue.Front is { Row: TaskType.UseBed })))
             {
                 WakeForDuty(world, c, slot, cold, id, clearPatrolWalk: !hasPatrolDuty);
@@ -2513,6 +2511,12 @@ public sealed partial class FiefdomSystem
                 bool missing = d.Kind == CustomDutyKind.OperateMachine && ProductionSystem.IsNatural(d.Site)
                     ? (world.Machines.Find(d.Site) is null && (_production is null || EngineHooks.ResolveNaturalSite(_production, d.Site) is null))
                       || (defTown is not null && !TryMakeNaturalSite(world, d.Site, defTown, out _))
+                    : d.Kind == CustomDutyKind.OperateMachine && ProductionSystem.IsTownWork(d.Site)
+                        ? (_cityProperties.TryGetValue(def.Town, out var cpEntry)
+                            ? (cpEntry.Active && (!TownOf(def.Town).PublicTownJobs
+                                || (!IsCityPropertyHostUnregistered(world, def.Town)
+                                    && (defTown is null || PostAt(world, defTown.Number, d.Site) is null))))
+                            : true)
                     : world.Buildings.Find(d.Site) is not { } bsite
                       || bsite.Dismantling
                       || (d.Kind == CustomDutyKind.GuardGate && (bsite.Destroyed || bsite.Ruined || !GateRecords.Contains(bsite.Record)))

@@ -44,6 +44,178 @@ public sealed partial class FiefdomSystem
     /// </summary>
     public const int IncinerateRow = 7331;
     internal const string IncinerateBackTag = "incinerate_back";
+    const float IncinerateChainRadius = 250f;
+    const int MaxIncinerateGroundStops = 10;
+
+    /// <summary>
+    /// Lightweight 2D occupancy tracker mirroring <see cref="Inventory.FindCell"/> for an Item Furnace grid so workers scoop multi-item batches
+    /// from disposal boxes and loose ground loot without over-filling the furnace.
+    /// </summary>
+    internal sealed class FurnaceGridTracker
+    {
+        readonly int _w;
+        readonly int _h;
+        readonly bool[] _occ;
+
+        public FurnaceGridTracker(Inventory furnaceGrid)
+        {
+            _w = Math.Max(0, furnaceGrid.Width);
+            _h = Math.Max(0, furnaceGrid.Height);
+            _occ = new bool[_w * _h];
+            foreach (var it in furnaceGrid.Items)
+            {
+                if (it.Section != Carried) continue;
+                Mark(it.X, it.Y, it.Width, it.Height);
+            }
+        }
+
+        internal FurnaceGridTracker(int width, int height, IEnumerable<(int X, int Y, int W, int H)> occupied)
+        {
+            _w = Math.Max(0, width);
+            _h = Math.Max(0, height);
+            _occ = new bool[_w * _h];
+            foreach (var (x, y, w, h) in occupied) Mark(x, y, w, h);
+        }
+
+        void Mark(int x, int y, int w, int h)
+        {
+            int x0 = Math.Max(0, x), y0 = Math.Max(0, y);
+            int x1 = Math.Min(_w, x + Math.Max(0, w)), y1 = Math.Min(_h, y + Math.Max(0, h));
+            for (int yy = y0; yy < y1; yy++)
+                for (int xx = x0; xx < x1; xx++)
+                    _occ[yy * _w + xx] = true;
+        }
+
+        bool FindFree(int w, int h, out int fx, out int fy)
+        {
+            if (w <= 0 || h <= 0 || w > _w || h > _h)
+            {
+                fx = fy = 0;
+                return false;
+            }
+            for (int y = 0; y + h <= _h; y++)
+            {
+                for (int x = 0; x + w <= _w; x++)
+                {
+                    bool free = true;
+                    for (int yy = y; yy < y + h && free; yy++)
+                        for (int xx = x; xx < x + w; xx++)
+                            if (_occ[yy * _w + xx]) { free = false; break; }
+                    if (!free) continue;
+                    fx = x;
+                    fy = y;
+                    return true;
+                }
+            }
+            fx = fy = 0;
+            return false;
+        }
+
+        public bool CanReserve(int w, int h) => FindFree(w, h, out _, out _);
+
+        public bool TryReserve(int w, int h)
+        {
+            if (!FindFree(w, h, out int x, out int y)) return false;
+            Mark(x, y, w, h);
+            return true;
+        }
+
+        public bool CanReserve(ItemInstance item, bool forceUpright = false)
+        {
+            var (w, h) = forceUpright ? UprightItemSize(item) : (item.Width, item.Height);
+            return CanReserve(w, h);
+        }
+
+        public bool TryReserve(ItemInstance item, bool forceUpright = false)
+        {
+            var (w, h) = forceUpright ? UprightItemSize(item) : (item.Width, item.Height);
+            return TryReserve(w, h);
+        }
+
+        public int CountFitSlots(int w, int h, int maxSlots)
+        {
+            if (maxSlots <= 0 || w <= 0 || h <= 0 || w > _w || h > _h) return 0;
+            if (maxSlots == 1) return CanReserve(w, h) ? 1 : 0;
+            var scratch = (bool[])_occ.Clone();
+            int count = 0;
+            while (count < maxSlots)
+            {
+                bool placed = false;
+                for (int y = 0; y + h <= _h && !placed; y++)
+                {
+                    for (int x = 0; x + w <= _w; x++)
+                    {
+                        bool free = true;
+                        for (int yy = y; yy < y + h && free; yy++)
+                            for (int xx = x; xx < x + w; xx++)
+                                if (scratch[yy * _w + xx]) { free = false; break; }
+                        if (!free) continue;
+                        for (int yy = y; yy < y + h; yy++)
+                            for (int xx = x; xx < x + w; xx++)
+                                scratch[yy * _w + xx] = true;
+                        count++;
+                        placed = true;
+                        break;
+                    }
+                }
+                if (!placed) break;
+            }
+            return count;
+        }
+
+        public int CountFitSlots(ItemInstance item, int maxSlots, bool forceUpright = false)
+        {
+            var (w, h) = forceUpright ? UprightItemSize(item) : (item.Width, item.Height);
+            return CountFitSlots(w, h, maxSlots);
+        }
+
+        public int ReserveSlots(int w, int h, int slots)
+        {
+            int reserved = 0;
+            for (int i = 0; i < slots; i++)
+            {
+                if (!TryReserve(w, h)) break;
+                reserved++;
+            }
+            return reserved;
+        }
+
+        public int ReserveSlots(ItemInstance item, int slots, bool forceUpright = false)
+        {
+            var (w, h) = forceUpright ? UprightItemSize(item) : (item.Width, item.Height);
+            return ReserveSlots(w, h, slots);
+        }
+    }
+
+    FurnaceGridTracker BuildRemainingFurnaceTracker(Inventory furnaceGrid, Inventory workerInv, IncinerateRound round, TownState state, HashSet<string> uniforms)
+    {
+        var tracker = new FurnaceGridTracker(furnaceGrid);
+        if (round.CargoCounts.Count == 0) return tracker;
+        foreach (var (rec, qty) in round.CargoCounts)
+        {
+            int left = qty;
+            void ReserveFrom(Inventory src, string? sectionFilter, bool taggedBack)
+            {
+                for (int i = src.Items.Count - 1; i >= 0 && left > 0; i--)
+                {
+                    var it = src.Items[i];
+                    if (sectionFilter is not null && it.Section != sectionFilter) continue;
+                    if (taggedBack && it.TagOf(ModId) != IncinerateBackTag) continue;
+                    if (it.Record != rec) continue;
+                    if (!MayIncinerateItem(it, state.IncinerateCategories, state.IncinerateMaxGrade, uniforms, _cachedAmmoRecords, _cachedResearchRecords)) continue;
+                    int take = Math.Min(left, it.Quantity);
+                    int stackLimit = Math.Max(1, furnaceGrid.LimitOf(it));
+                    int slots = Math.Max(1, (take + stackLimit - 1) / stackLimit);
+                    tracker.ReserveSlots(it, slots, forceUpright: taggedBack);
+                    left -= take;
+                }
+            }
+            ReserveFrom(workerInv, Carried, taggedBack: false);
+            if (workerInv.Backpack?.Contents is { } bag && left > 0) ReserveFrom(bag, null, taggedBack: false);
+            if (round.CarriedInBack && left > 0) ReserveFrom(workerInv, "back", taggedBack: true);
+        }
+        return tracker;
+    }
 
     /// <summary>
     /// Saved set of disposal container building ids (persisted and hashed in format 46). Disposal boxes are excluded from normal Town Stock,
@@ -57,8 +229,10 @@ public sealed partial class FiefdomSystem
     sealed class IncinerateRound
     {
         public string FurnaceId = "";
+        public string PreferredFurnace = "";
         public string? TargetBoxId;
         public int TargetGroundId = -1;
+        public int GroundStops;
         public string? StashBoxId;
         public bool EmptyingOutput;
         public bool CarryingToFurnace;
@@ -630,6 +804,7 @@ public sealed partial class FiefdomSystem
                         var resumed = new IncinerateRound
                         {
                             FurnaceId = resumeFurnace,
+                            PreferredFurnace = postFurnace,
                             CarryingToFurnace = true,
                             CarriedInBack = true,
                             LastActiveTick = world.Tick,
@@ -673,7 +848,7 @@ public sealed partial class FiefdomSystem
                 continue;
             }
             if (!round.Walking) continue;
-            DriveIncinerateRound(world, town, state, id, slot, cold, inv, round);
+            DriveIncinerateRound(world, town, state, id, slot, cold, inv, round, claimedGround);
         }
     }
 
@@ -763,6 +938,7 @@ public sealed partial class FiefdomSystem
                         return new IncinerateRound
                         {
                             FurnaceId = fId,
+                            PreferredFurnace = preferredFurnace,
                             TargetBoxId = boxId,
                             LastActiveTick = world.Tick,
                         };
@@ -798,6 +974,7 @@ public sealed partial class FiefdomSystem
                     return new IncinerateRound
                     {
                         FurnaceId = bestFurnace,
+                        PreferredFurnace = preferredFurnace,
                         TargetGroundId = bestGround,
                         LastActiveTick = world.Tick,
                     };
@@ -824,7 +1001,107 @@ public sealed partial class FiefdomSystem
         return null;
     }
 
-    void DriveIncinerateRound(World world, PlayerTown town, TownState state, ulong id, int slot, CharacterCold cold, Inventory inv, IncinerateRound round)
+    int TryTakeGroundItemForIncinerator(World world, CharacterCold cold, Inventory inv, IncinerateRound round, int groundId,
+        Inventory furnaceGrid, FurnaceGridTracker furnaceTracker)
+    {
+        var peek = world.GroundItems.Find(groundId);
+        if (peek is null) return 0;
+        if (!CanIncineratorCarryItem(cold, inv, peek.Item, out bool needsBack)) return 0;
+        if (needsBack && round.CarriedInBack) return 0;
+        int stackLimit = Math.Max(1, furnaceGrid.LimitOf(peek.Item));
+        int needSlots = Math.Max(1, (peek.Item.Quantity + stackLimit - 1) / stackLimit);
+        int fitSlots = furnaceTracker.CountFitSlots(peek.Item, needSlots, forceUpright: needsBack);
+        if (fitSlots <= 0) return 0;
+
+        var taken = world.GroundItems.Take(groundId);
+        if (taken is null) return 0;
+        var item = taken.Item;
+        int maxUnits = fitSlots >= needSlots ? item.Quantity : fitSlots * stackLimit;
+        ItemInstance? holdBack = null;
+        if (maxUnits < item.Quantity)
+        {
+            holdBack = item.WithQuantity(item.Quantity - maxUnits);
+            item.Quantity = maxUnits;
+        }
+        int before = item.Quantity;
+        bool usedBack = false;
+        bool all = inv.AddTo(Carried, item);
+        if (!all && item.Quantity > 0 && item.Contents is null && inv.Backpack?.Contents is { } bag)
+            all = bag.AddTo("backpack_content", item);
+        if (!all && item.Quantity == before && !round.CarriedInBack && furnaceTracker.CanReserve(item, forceUpright: true)
+            && TrySlingGroundItemToBack(cold, item, inv, out bool consumedAll))
+        {
+            all = consumedAll;
+            round.CarriedInBack = true;
+            usedBack = true;
+        }
+        int got = all ? before : before - item.Quantity;
+        if (got > 0)
+        {
+            round.CargoCounts[item.Record] = round.CargoCounts.GetValueOrDefault(item.Record) + got;
+            int usedSlots = Math.Max(1, (got + stackLimit - 1) / stackLimit);
+            furnaceTracker.ReserveSlots(item, usedSlots, forceUpright: usedBack);
+        }
+        int remainUnits = (all ? 0 : item.Quantity) + (holdBack?.Quantity ?? 0);
+        if (remainUnits > 0)
+        {
+            var putBack = !all && item.Quantity > 0 ? item : holdBack!;
+            putBack.Quantity = remainUnits;
+            var r = taken.Rotation;
+            float yaw = 2f * MathF.Atan2(r.Y, r.W);
+            world.GroundItems.Place(putBack, taken.Position, yaw, null, taken.OwnedBy);
+        }
+        return got;
+    }
+
+    static void SwitchIncineratorToDelivery(World world, int slot, IncinerateRound round)
+    {
+        round.TargetBoxId = null;
+        round.TargetGroundId = -1;
+        round.CarryingToFurnace = true;
+        round.Walking = false;
+        round.WalkStarted = 0;
+        TaskStart.End(world, slot, TaskEnd.Stopped);
+        DecisionSystem.Request(world, slot);
+    }
+
+    void RedirectOrReturnIncineratorCargo(World world, PlayerTown town, TownState state, ulong id, int slot, IncinerateRound round, HashSet<string> uniforms)
+    {
+        if (round.FurnaceId.Length > 0)
+            _incinerateSiteSkip[(id, round.FurnaceId)] = world.Tick + TidySkipTicks;
+        if (round.CargoCounts.Count == 0)
+        {
+            CancelIncinerateRound(world, id);
+            return;
+        }
+        if (PickTownFurnace(world, town, state, uniforms, id, "", requireIdleAndRoom: true) is { } altFurnace)
+        {
+            round.FurnaceId = altFurnace;
+            SwitchIncineratorToDelivery(world, slot, round);
+            return;
+        }
+        foreach (string dispId in _disposalBoxes)
+        {
+            if (world.Buildings.Find(dispId) is { Complete: true, Destroyed: false } ds
+                && ds.Owner == town.Owner && TownOf(world, ds) == town.Number && !IsArmory(ds)
+                && world.Machines.Find(dispId) is { Data.IsStorage: true, Closed: false })
+            {
+                round.TargetBoxId = dispId;
+                round.TargetGroundId = -1;
+                round.CarryingToFurnace = false;
+                round.ReturningToDisposal = true;
+                round.Walking = false;
+                round.WalkStarted = 0;
+                TaskStart.End(world, slot, TaskEnd.Stopped);
+                DecisionSystem.Request(world, slot);
+                return;
+            }
+        }
+        CancelIncinerateRound(world, id);
+    }
+
+    void DriveIncinerateRound(World world, PlayerTown town, TownState state, ulong id, int slot, CharacterCold cold, Inventory inv, IncinerateRound round,
+        HashSet<int> claimedGround)
     {
         var at = world.Characters.Next[slot].Position;
         Vector2 at2 = new(at.X, at.Z);
@@ -1033,10 +1310,21 @@ public sealed partial class FiefdomSystem
                 var targetFurnace = world.Machines.Find(round.FurnaceId) is { Data.IsFurnace: true } tfm ? tfm : null;
                 if (targetFurnace is null || !FurnaceReadyToLoadAndBurn(targetFurnace, state, uniforms, null) || targetFurnace.Storage is not { } fGrid)
                 {
-                    CancelIncinerateRound(world, id);
-                    return;
+                    if (PickTownFurnace(world, town, state, uniforms, id, round.PreferredFurnace, requireIdleAndRoom: true) is { } altFid
+                        && world.Machines.Find(altFid) is { Data.IsFurnace: true, Storage: { } altGrid } altFm)
+                    {
+                        round.FurnaceId = altFid;
+                        targetFurnace = altFm;
+                        fGrid = altGrid;
+                    }
+                    else
+                    {
+                        CancelIncinerateRound(world, id);
+                        return;
+                    }
                 }
-                // Pull one matching stack that fits in the target furnace grid so leftover disposal cargo is never stranded into Town Stock.
+                // Scoop as many matching stacks as fit in both the worker (pockets, worn backpack, and optional back sling) and the target furnace grid.
+                var furnaceTracker = BuildRemainingFurnaceTracker(fGrid, inv, round, state, uniforms);
                 int took = 0;
                 bool sawEligible = false;
                 for (int i = bstock.Items.Count - 1; i >= 0; i--)
@@ -1045,25 +1333,28 @@ public sealed partial class FiefdomSystem
                     if (!MayIncinerateItem(it, state.IncinerateCategories, state.IncinerateMaxGrade, uniforms, _cachedAmmoRecords, _cachedResearchRecords)) continue;
                     sawEligible = true;
                     bool fitsCarrierMainOrBag = HasRoomForItem(inv, it);
-                    if (fitsCarrierMainOrBag)
-                    {
-                        if (!fGrid.HasRoomIn(Carried, it)) continue;
-                    }
-                    else
-                    {
-                        if (!FurnaceGridFitsUpright(fGrid, it)) continue;
-                    }
-                    int mv = fitsCarrierMainOrBag ? MoveIntoCarrier(bstock, it, it.Quantity, inv) : 0;
-                    if (mv == 0 && !round.CarriedInBack && TrySlingOneFromContainerToBack(cold, bstock, it, inv))
+                    bool needsBack = !fitsCarrierMainOrBag;
+                    if (needsBack && (round.CarriedInBack || !CanSlingLongWeaponOnBack(cold, inv, it))) continue;
+                    int stackLimit = Math.Max(1, fGrid.LimitOf(it));
+                    int needSlots = Math.Max(1, (it.Quantity + stackLimit - 1) / stackLimit);
+                    int fitSlots = furnaceTracker.CountFitSlots(it, needSlots, forceUpright: needsBack);
+                    if (fitSlots <= 0) continue;
+                    int maxUnits = fitSlots >= needSlots ? it.Quantity : fitSlots * stackLimit;
+                    int mv = fitsCarrierMainOrBag ? MoveIntoCarrier(bstock, it, maxUnits, inv) : 0;
+                    bool usedBack = false;
+                    if (mv == 0 && !round.CarriedInBack && furnaceTracker.CanReserve(it, forceUpright: true)
+                        && TrySlingOneFromContainerToBack(cold, bstock, it, inv))
                     {
                         mv = 1;
                         round.CarriedInBack = true;
+                        usedBack = true;
                     }
                     if (mv > 0)
                     {
                         round.CargoCounts[it.Record] = round.CargoCounts.GetValueOrDefault(it.Record) + mv;
+                        int usedSlots = Math.Max(1, (mv + stackLimit - 1) / stackLimit);
+                        furnaceTracker.ReserveSlots(it, usedSlots, forceUpright: usedBack);
                         took += mv;
-                        break;
                     }
                 }
                 if (took <= 0)
@@ -1073,21 +1364,26 @@ public sealed partial class FiefdomSystem
                     return;
                 }
                 world.Machines.Touch();
-                round.TargetBoxId = null;
-                round.CarryingToFurnace = true;
-                round.Walking = false;
-                round.WalkStarted = 0;
-                TaskStart.End(world, slot, TaskEnd.Stopped);
-                DecisionSystem.Request(world, slot);
+                SwitchIncineratorToDelivery(world, slot, round);
                 return;
             }
             if (round.TargetGroundId >= 0)
             {
+                void DeliverOrFallback()
+                {
+                    if (world.Buildings.Find(round.FurnaceId) is { Complete: true, Destroyed: false }
+                        && world.Machines.Find(round.FurnaceId) is { Data.IsFurnace: true } fm0
+                        && FurnaceReadyToLoadAndBurn(fm0, state, uniforms, null))
+                        SwitchIncineratorToDelivery(world, slot, round);
+                    else
+                        RedirectOrReturnIncineratorCargo(world, town, state, id, slot, round, uniforms);
+                }
                 var g = world.GroundItems.Find(round.TargetGroundId);
                 if (g is null || !IsSafeGroundIncinerateItem(world, town, state, g)
                     || !MayIncinerateItem(g.Item, state.IncinerateCategories, state.IncinerateMaxGrade, uniforms, _cachedAmmoRecords, _cachedResearchRecords))
                 {
-                    CancelIncinerateRound(world, id);
+                    if (round.CargoCounts.Count > 0) DeliverOrFallback();
+                    else CancelIncinerateRound(world, id);
                     return;
                 }
                 if (Vector2.Distance(at2, new(g.Position.X, g.Position.Z)) > PorterReach)
@@ -1095,7 +1391,8 @@ public sealed partial class FiefdomSystem
                     if (cold.PathFailed || (round.WalkStarted > 0 && world.Tick - round.WalkStarted > round.WalkLimit))
                     {
                         _incinerateGroundSkip[round.TargetGroundId] = world.Tick + TidySkipTicks;
-                        CancelIncinerateRound(world, id);
+                        if (round.CargoCounts.Count > 0) DeliverOrFallback();
+                        else CancelIncinerateRound(world, id);
                     }
                     else if (world.Characters.Next[slot].Task != (byte)CharacterTask.GoTo)
                     {
@@ -1104,36 +1401,104 @@ public sealed partial class FiefdomSystem
                     }
                     return;
                 }
-                var taken = world.GroundItems.Take(round.TargetGroundId);
-                if (taken is not null)
+                var targetFurnace = world.Machines.Find(round.FurnaceId) is { Data.IsFurnace: true } gfm ? gfm : null;
+                if (targetFurnace is null || !FurnaceReadyToLoadAndBurn(targetFurnace, state, uniforms, null) || targetFurnace.Storage is not { } gfGrid)
                 {
-                    var item = taken.Item;
-                    int before = item.Quantity;
-                    bool all = inv.AddTo(Carried, item);
-                    if (!all && item.Quantity > 0 && inv.Backpack?.Contents is { } bag)
-                        all = bag.AddTo("backpack_content", item);
-                    if (!all && item.Quantity > 0 && !round.CarriedInBack && TrySlingGroundItemToBack(cold, item, inv, out bool consumedAll))
+                    if (PickTownFurnace(world, town, state, uniforms, id, round.PreferredFurnace, requireIdleAndRoom: true) is { } altFid
+                        && world.Machines.Find(altFid) is { Data.IsFurnace: true, Storage: { } altGrid } altFm)
                     {
-                        all = consumedAll;
-                        round.CarriedInBack = true;
+                        round.FurnaceId = altFid;
+                        targetFurnace = altFm;
+                        gfGrid = altGrid;
                     }
-                    int got = all ? before : before - item.Quantity;
-                    if (got > 0)
-                        round.CargoCounts[item.Record] = round.CargoCounts.GetValueOrDefault(item.Record) + got;
-                    if (!all && item.Quantity > 0)
-                        world.GroundItems.Drop(item, taken.Position, 0f);
+                    else
+                    {
+                        if (round.CargoCounts.Count > 0) RedirectOrReturnIncineratorCargo(world, town, state, id, slot, round, uniforms);
+                        else CancelIncinerateRound(world, id);
+                        return;
+                    }
                 }
+                var pilePos = g.Position;
+                var furnaceTracker = BuildRemainingFurnaceTracker(gfGrid, inv, round, state, uniforms);
+                int primaryGot = TryTakeGroundItemForIncinerator(world, cold, inv, round, round.TargetGroundId, gfGrid, furnaceTracker);
+                if (primaryGot <= 0 && round.CargoCounts.Count == 0)
+                {
+                    _incinerateGroundSkip[round.TargetGroundId] = world.Tick + TidySkipTicks;
+                    CancelIncinerateRound(world, id);
+                    return;
+                }
+
+                // Scoop additional nearby burnable ground items in the same pile (within PileScoopRadius) so one stop clears the pile.
+                float pileR2 = PileScoopRadius * PileScoopRadius;
+                var pileExtras = new List<(int Id, float D2)>();
+                foreach (var other in world.GroundItems.All)
+                {
+                    if (other.Id == round.TargetGroundId || claimedGround.Contains(other.Id)) continue;
+                    if (_incinerateGroundSkip.TryGetValue(other.Id, out long skipUntil) && skipUntil > world.Tick) continue;
+                    float d2 = Vector2.DistanceSquared(new(other.Position.X, other.Position.Z), new(pilePos.X, pilePos.Z));
+                    if (d2 > pileR2) continue;
+                    if (!IsSafeGroundIncinerateItem(world, town, state, other)) continue;
+                    if (!MayIncinerateItem(other.Item, state.IncinerateCategories, state.IncinerateMaxGrade, uniforms, _cachedAmmoRecords, _cachedResearchRecords)) continue;
+                    pileExtras.Add((other.Id, d2));
+                }
+                if (pileExtras.Count > 0)
+                {
+                    pileExtras.Sort(static (a, b) =>
+                    {
+                        int dc = a.D2.CompareTo(b.D2);
+                        return dc != 0 ? dc : a.Id.CompareTo(b.Id);
+                    });
+                    for (int ei = 0; ei < pileExtras.Count; ei++)
+                    {
+                        int extraId = pileExtras[ei].Id;
+                        if (TryTakeGroundItemForIncinerator(world, cold, inv, round, extraId, gfGrid, furnaceTracker) > 0)
+                            claimedGround.Add(extraId);
+                    }
+                }
+
                 if (round.CargoCounts.Count == 0)
                 {
                     CancelIncinerateRound(world, id);
                     return;
                 }
-                round.TargetGroundId = -1;
-                round.CarryingToFurnace = true;
-                round.Walking = false;
-                round.WalkStarted = 0;
-                TaskStart.End(world, slot, TaskEnd.Stopped);
-                DecisionSystem.Request(world, slot);
+
+                // If both the worker and the furnace still have room, chain to the nearest safe burnable ground item nearby before walking back.
+                if (round.GroundStops + 1 < MaxIncinerateGroundStops)
+                {
+                    float chainR2 = IncinerateChainRadius * IncinerateChainRadius;
+                    int nextGround = -1;
+                    float bestD2 = float.MaxValue;
+                    foreach (var cand in world.GroundItems.All)
+                    {
+                        if (cand.Id == round.TargetGroundId || claimedGround.Contains(cand.Id)) continue;
+                        if (_incinerateGroundSkip.TryGetValue(cand.Id, out long csu) && csu > world.Tick) continue;
+                        float d2 = Vector2.DistanceSquared(at2, new(cand.Position.X, cand.Position.Z));
+                        if (d2 > chainR2) continue;
+                        if (!IsSafeGroundIncinerateItem(world, town, state, cand)) continue;
+                        if (!MayIncinerateItem(cand.Item, state.IncinerateCategories, state.IncinerateMaxGrade, uniforms, _cachedAmmoRecords, _cachedResearchRecords)) continue;
+                        if (!CanIncineratorCarryItem(cold, inv, cand.Item, out bool cBack)) continue;
+                        if (cBack && round.CarriedInBack) continue;
+                        if (!furnaceTracker.CanReserve(cand.Item, forceUpright: cBack)) continue;
+                        if (nextGround < 0 || d2 < bestD2 || (d2 == bestD2 && cand.Id < nextGround))
+                        {
+                            nextGround = cand.Id;
+                            bestD2 = d2;
+                        }
+                    }
+                    if (nextGround >= 0)
+                    {
+                        round.TargetGroundId = nextGround;
+                        round.GroundStops++;
+                        claimedGround.Add(nextGround);
+                        round.Walking = false;
+                        round.WalkStarted = 0;
+                        TaskStart.End(world, slot, TaskEnd.Stopped);
+                        DecisionSystem.Request(world, slot);
+                        return;
+                    }
+                }
+
+                SwitchIncineratorToDelivery(world, slot, round);
                 return;
             }
             CancelIncinerateRound(world, id);
@@ -1141,18 +1506,18 @@ public sealed partial class FiefdomSystem
         }
 
         // Delivery phase: walk to the Item Furnace, load its storage grid, and ignite it.
+        var uniformsDeliver = TownProtectedUniformRecords(state);
         if (world.Buildings.Find(round.FurnaceId) is not { Complete: true, Destroyed: false } furnaceSite
             || world.Machines.Find(round.FurnaceId) is not { Data.IsFurnace: true, Storage: { } grid } furnace)
         {
-            CancelIncinerateRound(world, id);
+            RedirectOrReturnIncineratorCargo(world, town, state, id, slot, round, uniformsDeliver);
             return;
         }
         if (!AtSiteStandSpot(world, slot, furnaceSite))
         {
             if (cold.PathFailed || (round.WalkStarted > 0 && world.Tick - round.WalkStarted > round.WalkLimit))
             {
-                _incinerateSiteSkip[(id, round.FurnaceId)] = world.Tick + TidySkipTicks;
-                CancelIncinerateRound(world, id);
+                RedirectOrReturnIncineratorCargo(world, town, state, id, slot, round, uniformsDeliver);
             }
             else if (world.Characters.Next[slot].Task != (byte)CharacterTask.GoTo)
             {
@@ -1162,45 +1527,50 @@ public sealed partial class FiefdomSystem
             return;
         }
         int loaded = 0;
-        var uniformsDeliver = TownProtectedUniformRecords(state);
-        foreach (var (rec, qty) in round.CargoCounts.ToList())
+        bool furnaceLoadable = !furnace.Burning && !furnace.Closed
+            && furnace.Output is { Full: false } fOutReady && fOutReady.Count < fOutReady.Recipe.Capacity
+            && (grid.Items.Count == 0 || CanSafelyIgniteFurnaceGrid(grid, state, uniformsDeliver));
+        if (furnaceLoadable)
         {
-            int left = qty;
-            void LoadFrom(Inventory src, string? sectionFilter)
+            foreach (var (rec, qty) in round.CargoCounts.ToList())
             {
-                for (int i = src.Items.Count - 1; i >= 0 && left > 0; i--)
+                int left = qty;
+                void LoadFrom(Inventory src, string? sectionFilter)
                 {
-                    var it = src.Items[i];
-                    if (sectionFilter is not null && it.Section != sectionFilter) continue;
-                    if (it.Record != rec) continue;
-                    if (!MayIncinerateItem(it, state.IncinerateCategories, state.IncinerateMaxGrade, uniformsDeliver, _cachedAmmoRecords, _cachedResearchRecords)) continue;
-                    int mv = ItemMoves.Move(src, it, Math.Min(left, it.Quantity), grid, Carried);
-                    left -= mv;
-                    loaded += mv;
+                    for (int i = src.Items.Count - 1; i >= 0 && left > 0; i--)
+                    {
+                        var it = src.Items[i];
+                        if (sectionFilter is not null && it.Section != sectionFilter) continue;
+                        if (it.Record != rec) continue;
+                        if (!MayIncinerateItem(it, state.IncinerateCategories, state.IncinerateMaxGrade, uniformsDeliver, _cachedAmmoRecords, _cachedResearchRecords)) continue;
+                        int mv = ItemMoves.Move(src, it, Math.Min(left, it.Quantity), grid, Carried);
+                        left -= mv;
+                        loaded += mv;
+                    }
                 }
-            }
-            LoadFrom(inv, sectionFilter: Carried);
-            if (inv.Backpack?.Contents is { } bag && left > 0) LoadFrom(bag, sectionFilter: null);
-            if (round.CarriedInBack && left > 0)
-            {
-                bool backChanged = false;
-                for (int i = inv.Items.Count - 1; i >= 0 && left > 0; i--)
+                LoadFrom(inv, sectionFilter: Carried);
+                if (inv.Backpack?.Contents is { } bag && left > 0) LoadFrom(bag, sectionFilter: null);
+                if (round.CarriedInBack && left > 0)
                 {
-                    var it = inv.Items[i];
-                    if (it.Section != "back" || it.Record != rec || it.TagOf(ModId) != IncinerateBackTag) continue;
-                    if (!MayIncinerateItem(it, state.IncinerateCategories, state.IncinerateMaxGrade, uniformsDeliver, _cachedAmmoRecords, _cachedResearchRecords)) continue;
-                    if (!FurnaceGridFitsUpright(grid, it)) continue;
-                    it.SetTag(ModId, "");
-                    int mv = ItemMoves.Move(inv, it, Math.Min(left, it.Quantity), grid, Carried);
-                    if (mv > 0) { left -= mv; loaded += mv; backChanged = true; }
-                    else it.SetTag(ModId, IncinerateBackTag);
+                    bool backChanged = false;
+                    for (int i = inv.Items.Count - 1; i >= 0 && left > 0; i--)
+                    {
+                        var it = inv.Items[i];
+                        if (it.Section != "back" || it.Record != rec || it.TagOf(ModId) != IncinerateBackTag) continue;
+                        if (!MayIncinerateItem(it, state.IncinerateCategories, state.IncinerateMaxGrade, uniformsDeliver, _cachedAmmoRecords, _cachedResearchRecords)) continue;
+                        if (!FurnaceGridFitsUpright(grid, it)) continue;
+                        it.SetTag(ModId, "");
+                        int mv = ItemMoves.Move(inv, it, Math.Min(left, it.Quantity), grid, Carried);
+                        if (mv > 0) { left -= mv; loaded += mv; backChanged = true; }
+                        else it.SetTag(ModId, IncinerateBackTag);
+                    }
+                    if (backChanged) RefreshCharacterEquipment(cold);
+                    if (!inv.Items.Any(x => x.Section == "back" && x.TagOf(ModId) == IncinerateBackTag))
+                        round.CarriedInBack = false;
                 }
-                if (backChanged) RefreshCharacterEquipment(cold);
-                if (!inv.Items.Any(x => x.Section == "back" && x.TagOf(ModId) == IncinerateBackTag))
-                    round.CarriedInBack = false;
+                if (left <= 0) round.CargoCounts.Remove(rec);
+                else round.CargoCounts[rec] = left;
             }
-            if (left <= 0) round.CargoCounts.Remove(rec);
-            else round.CargoCounts[rec] = left;
         }
         if ((loaded > 0 || round.IgnitingOnly) && !furnace.Burning && grid.Items.Count > 0
             && furnace.Output is { Full: false } fOut && fOut.Count < fOut.Recipe.Capacity
@@ -1219,35 +1589,11 @@ public sealed partial class FiefdomSystem
         {
             world.Machines.Touch();
         }
-        // If leftover items remain (furnace filled mid-walk), redirect to another furnace or return them to a disposal box instead of Town Stock.
+        // If leftover items remain (or furnace started burning / filled mid-walk), redirect to another idle furnace or return to a disposal box.
         if (round.CargoCounts.Count > 0)
         {
-            _incinerateSiteSkip[(id, round.FurnaceId)] = world.Tick + TidySkipTicks;
-            if (PickTownFurnace(world, town, state, uniformsDeliver, id, "", requireIdleAndRoom: true) is { } altFurnace)
-            {
-                round.FurnaceId = altFurnace;
-                round.Walking = false;
-                round.WalkStarted = 0;
-                TaskStart.End(world, slot, TaskEnd.Stopped);
-                DecisionSystem.Request(world, slot);
-                return;
-            }
-            foreach (string dispId in _disposalBoxes)
-            {
-                if (world.Buildings.Find(dispId) is { Complete: true, Destroyed: false } ds
-                    && ds.Owner == town.Owner && TownOf(world, ds) == town.Number && !IsArmory(ds)
-                    && world.Machines.Find(dispId) is { Data.IsStorage: true, Closed: false })
-                {
-                    round.TargetBoxId = dispId;
-                    round.CarryingToFurnace = false;
-                    round.ReturningToDisposal = true;
-                    round.Walking = false;
-                    round.WalkStarted = 0;
-                    TaskStart.End(world, slot, TaskEnd.Stopped);
-                    DecisionSystem.Request(world, slot);
-                    return;
-                }
-            }
+            RedirectOrReturnIncineratorCargo(world, town, state, id, slot, round, uniformsDeliver);
+            return;
         }
         CancelIncinerateRound(world, id);
     }

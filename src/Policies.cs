@@ -76,6 +76,9 @@ public enum LootRule : byte
 
     /// <summary>Everything they carry and wear, locked pieces (shackles) excepted.</summary>
     Everything = 2,
+
+    /// <summary>Non-gear inventory items (such as bandages, food, and trade goods), leaving weapons, armour, and bags behind.</summary>
+    ItemsOnly = 3,
 }
 
 /// <summary>

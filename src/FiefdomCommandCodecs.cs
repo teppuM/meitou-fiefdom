@@ -21,6 +21,7 @@ static class FiefdomCommandCodecs
         // Town & permissions
         Reg<SetTown>(ctx, "set-town", (w, c) => { w.Write(c.Town); w.Write(c.On); }, (r, t) => new SetTown(r.ReadInt32(), r.ReadBoolean()) { Tick = t });
         Reg<SetCityProperty>(ctx, "set-city-property", (w, c) => { w.Write(c.TownNumber); w.Write(c.On); }, (r, t) => new SetCityProperty(r.ReadInt32(), r.ReadBoolean()) { Tick = t });
+        Reg<SetPublicTownJobs>(ctx, "set-public-town-jobs", (w, c) => { w.Write(c.Town); w.Write(c.On); }, (r, t) => new SetPublicTownJobs(r.ReadInt32(), r.ReadBoolean()) { Tick = t });
         Reg<SetAllowMembersManage>(ctx, "set-allow-members", (w, c) => { w.Write(c.Town); w.Write(c.Allow); }, (r, t) => new SetAllowMembersManage(r.ReadInt32(), r.ReadBoolean()) { Tick = t });
 
         // Building, storage, shop, bed, and cosmetic post rules

@@ -890,7 +890,7 @@ public sealed class FiefdomMod : IMod
                 (byte)(v switch { "letgo" => RunawayRule.LetGo, "execute" => RunawayRule.Execute, _ => RunawayRule.BringBack })) { Tick = context.Tick },
             "freeafter" => new SetTownPolicy(town.Number, PolicyKind.FreeAfterDays, "", byte.TryParse(v, out byte d) ? d : (byte)0) { Tick = context.Tick },
             "loot" => new SetTownPolicy(town.Number, PolicyKind.Loot, "",
-                (byte)(v switch { "gear" => LootRule.Gear, "all" => LootRule.Everything, _ => LootRule.Off })) { Tick = context.Tick },
+                (byte)(v switch { "gear" => LootRule.Gear, "items" => LootRule.ItemsOnly, "all" => LootRule.Everything, _ => LootRule.Off })) { Tick = context.Tick },
             "ageslaves" => new AgeTownSlaves(town.Number, int.TryParse(v, out int days) ? days : 0) { Tick = context.Tick },
             _ => null,
         };

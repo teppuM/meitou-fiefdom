@@ -1,9 +1,11 @@
 using System.Numerics;
+using Meitou.Data.Fcs;
 using Meitou.Data.Gameplay.Ai;
 using Meitou.Simulation;
 using Meitou.Simulation.Ai;
 using Meitou.Simulation.Construction;
 using Meitou.Simulation.Factions;
+using Meitou.Simulation.Items;
 using Meitou.Simulation.Locks;
 using Meitou.Simulation.Movement;
 using Meitou.Simulation.Player;
@@ -150,9 +152,11 @@ public sealed partial class FiefdomSystem
             return true;
         }
         if (command is not SetTownPolicy set) return false;
-        var town = set.Kind == PolicyKind.LineSexRule ? FindTownByNumber(world, set.Town) : world.Buildings.FindTown(set.Town);
+        var town = set.Kind is PolicyKind.LineSexRule or PolicyKind.SettlerRaceSex
+            ? FindTownByNumber(world, set.Town)
+            : world.Buildings.FindTown(set.Town);
         if (town is null || !IsFiefdom(world, town) || KeyOf(town) is not { } key) return true;
-        if (IsCityProperty(town) && set.Kind != PolicyKind.LineSexRule) return true;
+        if (IsCityProperty(town) && set.Kind is not (PolicyKind.LineSexRule or PolicyKind.SettlerRaceSex)) return true;
         var state = TownOf(key);
         string actor = ActorPrefix(world, command);
         switch (set.Kind)
@@ -196,8 +200,9 @@ public sealed partial class FiefdomSystem
                 }
             case PolicyKind.Loot:
                 {
-                    if (set.Value > (byte)LootRule.Everything || state.Loot == (LootRule)set.Value) return true;
-                    state.Loot = (LootRule)set.Value;
+                    var nextLoot = (LootRule)set.Value;
+                    if (!Enum.IsDefined(nextLoot) || state.Loot == nextLoot) return true;
+                    state.Loot = nextLoot;
                     state.Tell(world.GameHours, $"{actor}porters {LootWords(state.Loot)}");
                     break;
                 }
@@ -272,9 +277,30 @@ public sealed partial class FiefdomSystem
     internal static string LootWords(LootRule rule) => rule switch
     {
         LootRule.Gear => "take the weapons and armour of fallen attackers",
+        LootRule.ItemsOnly => "take non-gear items from fallen attackers",
         LootRule.Everything => "take everything fallen attackers carry",
         _ => "leave fallen attackers' belongings alone",
     };
+
+    /// <summary>
+    /// Whether <paramref name="item"/> should be stripped from a fallen attacker under <paramref name="rule"/>.
+    /// Locked items and shackles are never stripped; <see cref="LootRule.ItemsOnly"/> strips loose items (such as bandages, food, and trade goods)
+    /// from pockets and inside worn backpacks while leaving weapons, crossbows, armour, bags, and attached limbs behind.
+    /// </summary>
+    internal static bool ShouldStripFallenItem(ItemInstance item, LootRule rule, bool fromBackpack = false)
+    {
+        if (rule == LootRule.Off || item.LockedOn || LockSystem.IsShackles(item)) return false;
+        if (rule == LootRule.Everything) return !fromBackpack;
+        if (rule == LootRule.Gear) return !fromBackpack && InventoryCommands.IsEquipmentSection(item.Section);
+        if (rule == LootRule.ItemsOnly)
+        {
+            if (item.Death || item.Contents is not null) return false;
+            if (!fromBackpack && (InventoryCommands.IsEquipmentSection(item.Section) || InventoryCommands.IsLimbSection(item.Section)))
+                return false;
+            return item.Type is not (FcsRecordType.Weapon or FcsRecordType.Crossbow or FcsRecordType.Armour or FcsRecordType.Container);
+        }
+        return false;
+    }
 
     /// <summary>
     /// Every second: gives caged prisoners the sentences the town's policies call for, lets go or condemns runaways, frees slaves who have served
@@ -316,11 +342,21 @@ public sealed partial class FiefdomSystem
                 for (int i = inv.Items.Count - 1; i >= 0; i--)
                 {
                     var item = inv.Items[i];
-                    if (item.LockedOn || LockSystem.IsShackles(item)) continue;
-                    if (state.Loot == LootRule.Gear && !Meitou.Simulation.Items.InventoryCommands.IsEquipmentSection(item.Section)) continue;
+                    if (!ShouldStripFallenItem(item, state.Loot, fromBackpack: false)) continue;
                     inv.Items.RemoveAt(i);
                     world.GroundItems.Place(item, pos, 0f, null, town.Owner);
                     taken++;
+                }
+                if (state.Loot == LootRule.ItemsOnly && inv.Backpack?.Contents is { } bag)
+                {
+                    for (int bi = bag.Items.Count - 1; bi >= 0; bi--)
+                    {
+                        var bItem = bag.Items[bi];
+                        if (!ShouldStripFallenItem(bItem, state.Loot, fromBackpack: true)) continue;
+                        bag.Items.RemoveAt(bi);
+                        world.GroundItems.Place(bItem, pos, 0f, null, town.Owner);
+                        taken++;
+                    }
                 }
                 if (taken == 0) continue;
                 RefreshCharacterEquipment(cold);

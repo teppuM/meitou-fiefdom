@@ -263,6 +263,8 @@ public sealed partial class FiefdomSystem
 
             case SetCityProperty cp:
                 return CanToggleCityProperty(world, cp, seat);
+            case SetPublicTownJobs ptj:
+                return TownManageableBySeat(world, ptj.Town, seat);
 
             case SetRule sr:
                 return SiteManageableBySeat(world, sr.Site, seat);

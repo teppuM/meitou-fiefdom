@@ -85,7 +85,10 @@ sealed partial class FiefdomUi
         float rightInnerW = Math.Max(140f, cardW - 16f);
 
         bool canManage = FiefdomSystem.LocalViewer.CanManage(town);
-        var lifeDesc = WrapText("Lets hungry residents buy meals from staffed town food counters with their earned wages and gather at public seating during evening off-shift hours (18:00 to 23:00). Yields immediately to companion mod errands, shifts, and musters.", CharsFor(rightInnerW - 32f, 0.85f)).ToList();
+        string lifeText = town.IsCityProperty
+            ? "Lets hungry residents buy meals from your food counters or open NPC shops in town with their earned wages and gather at public seating during evening off-shift hours (18:00 to 23:00). Yields immediately to companion mod errands, shifts, and musters."
+            : "Lets hungry residents buy meals from staffed town food counters with their earned wages and gather at public seating during evening off-shift hours (18:00 to 23:00). Yields immediately to companion mod errands, shifts, and musters.";
+        var lifeDesc = WrapText(lifeText, CharsFor(rightInnerW - 32f, 0.85f)).ToList();
         float lifeH = Math.Max(112f, 30f + lifeDesc.Count * 16f + 38f);
         var lifeCard = MakeCard(keys, "setg-life", "TOWN LIFE", Esc(town.SettlementTier), 0f, 0f, cardW, lifeH);
         for (int i = 0; i < lifeDesc.Count; i++)
@@ -101,6 +104,16 @@ sealed partial class FiefdomUi
             Text = town.LocalResidentLife ? "Local life: On" : "Local life: Off",
             Enabled = canManage, Action = canManage ? keys.Do : "", Argument = canManage ? "toggle-local-life" : "",
         });
+        if (town.IsCityProperty)
+        {
+            lifeCard.Children.Add(new UiNode(keys.Node("setg-public-jobs-btn"), UiNodeKind.Button)
+            {
+                Placement = P(192f, 24f, 194f, lifeH - 32f), Style = town.PublicTownJobs ? keys.SmallChosen : keys.Small,
+                Text = town.PublicTownJobs ? "Public town jobs: On" : "Public town jobs: Off",
+                Tooltip = "Include standing outdoor public machines in the host city (such as public farms and wells) on the Work tab and in Town Farming.",
+                Enabled = canManage, Action = canManage ? keys.Do : "", Argument = canManage ? "toggle-public-jobs" : "",
+            });
+        }
         rightScroll.Children.Add(lifeCard);
 
         bool mpShown = FiefdomSystem.LocalViewer.IsMultiplayer;

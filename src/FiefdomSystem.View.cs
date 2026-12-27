@@ -272,6 +272,9 @@ public sealed record TownView(
     /// <summary>Level <c>TownSite.Index</c> when <see cref="IsCityProperty"/> is true, or <c>-1</c> for player outposts.</summary>
     public int CitySiteIndex { get; init; } = -1;
 
+    /// <summary>Whether standing outdoor public operable town machines in the host city are included as work posts on this City Property.</summary>
+    public bool PublicTownJobs { get; init; } = true;
+
     /// <summary>Formatted uniform piece names for the town's steward, or empty string when unset.</summary>
     public string StewardUniform { get; init; } = "";
 
@@ -700,7 +703,7 @@ public sealed partial class FiefdomSystem
                 label = UniformLabel(uniKey);
             }
             if (IsCityProperty(town) && uniKey is GuardUniformKey or GateGuardUniformKey or SlaveUniformKey
-                or JailorTitleKey or HandlerTitleKey or PatrolLeaderTitleKey or RoadGuardTitleKey or StewardTitleKey)
+                or JailorTitleKey or HandlerTitleKey or PatrolLeaderTitleKey or RoadGuardTitleKey)
                 continue;
             var cid = world.LastingIds.Find(new LastingId(id));
             if (cid.IsNone) continue;
@@ -934,7 +937,7 @@ public sealed partial class FiefdomSystem
         });
         return new TownView(town.Number, town.Name, region?.Name ?? "unknown", state.Open, state.Cap, state.Pace, state.AllowHarmed,
             region is { Harms.Count: > 0 } ? string.Join(", ", region.Harms.Select(SettlerData.NameOf)) : "",
-            races, steward, note, pull, reasons, NextGroupText(world, state, groups.Count > 0, homes.Count > 0, free, residents, pull, anyCandidate, wouldFitWithBeds), residents,
+            races, steward, note, pull, reasons, NextGroupText(world, state, groups.Count > 0, homes.Count > 0, free, residents, pull, anyCandidate, wouldFitWithBeds, isCity), residents,
             homes.Sum(h => h.Beds), free, [.. homes.Select(h => new HomeLine(EngineHooks.SiteDisplayName(h.Site), h.BedUsers, h.Beds))], groups, [.. state.News], stewardId,
             PostLines(world, town, state, out var unposted), unposted, WorkLines(world, town, state), people,
             _lastBill.GetValueOrDefault(state.Key).Paid, _lastBill.GetValueOrDefault(state.Key).Unpaid, isCity ? [] : PolicyLines(world, town, state), captain, captainId,
@@ -961,7 +964,8 @@ public sealed partial class FiefdomSystem
             SettlementTier = SettlementTierOf(world, town, state.Key),
             IsCityProperty = isCity,
             CitySiteIndex = isCity ? CitySiteIndexOf(world, town.Number) : -1,
-            StewardUniform = isCity ? "" : UniformNames(state.JobUniforms.GetValueOrDefault(StewardTitleKey)),
+            PublicTownJobs = state.PublicTownJobs,
+            StewardUniform = UniformNames(state.JobUniforms.GetValueOrDefault(StewardTitleKey)),
             RecruitPrisoners = !isCity && state.RecruitPrisoners,
             StewardRawName = stewardRaw,
             CaptainRawName = captainRaw,
@@ -1052,6 +1056,8 @@ public sealed partial class FiefdomSystem
                 new("porter", "Copy: Town Porter"),
                 new("medic", "Copy: Field Medic (Aid + Robotics + Rescue)"),
                 new("engineer", "Copy: Town Engineer"),
+                new("farmer", "Copy: Town Farmer (All farms + Haul)"),
+                new("steward", "Copy: Town Steward"),
             }
             : new List<CustomJobBaseline>
             {
@@ -1081,7 +1087,7 @@ public sealed partial class FiefdomSystem
         }
         foreach (var def in _customJobs.Values)
         {
-            if (isCity && (def.GuardClass || def.StewardFills || def.Duties.Any(d => !IsAllowedCityCustomDuty(d.Kind)))) continue;
+            if (isCity && (def.GuardClass || def.Duties.Any(d => !IsAllowedCityCustomDuty(d.Kind)))) continue;
             string townLabel = def.Town == state.Key ? "" : " (other town)";
             list.Add(new CustomJobBaseline("copy:" + def.Id, $"Copy custom: {def.Name}{townLabel}"));
         }
@@ -1252,7 +1258,9 @@ public sealed partial class FiefdomSystem
                     RawName = rawH,
                 });
             }
-            string where = first.Parent is not null && FindParentSiteOrShell(world, first) is { } outer ? EngineHooks.InBuildingPhrase(outer) : "outside";
+            string where = Meitou.Simulation.Production.ProductionSystem.IsTownWork(first.Id)
+                ? "public in town"
+                : first.Parent is not null && FindParentSiteOrShell(world, first) is { } outer ? EngineHooks.InBuildingPhrase(outer) : "outside";
             if (posts[0].Kind == PostKind.Counter)
             {
                 var sells = SellsAt(first.Id);
@@ -1976,11 +1984,11 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// When the next group comes, in words.
     /// </summary>
-    static string NextGroupText(World world, TownState state, bool coming, bool hasHome, int free, int residents, int pull, bool anyCandidate, bool wouldFitWithBeds)
+    static string NextGroupText(World world, TownState state, bool coming, bool hasHome, int free, int residents, int pull, bool anyCandidate, bool wouldFitWithBeds, bool isCity = false)
     {
-        if (!state.Open) return "Closed: no settlers come.";
-        if (coming) return "A group is coming: no other comes until it has settled or gone.";
-        if (residents >= state.Cap) return "The town is at its cap.";
+        if (!state.Open) return isCity ? "Closed: no solo applicants come." : "Closed: no settlers come.";
+        if (coming) return isCity ? "An applicant is on the way: no other comes until they settle or move on." : "A group is coming: no other comes until it has settled or gone.";
+        if (residents >= state.Cap) return isCity ? "This city property is at its resident cap." : "The town is at its cap.";
         if (!hasHome && !anyCandidate) return "No home yet: let residents live in a building (its own panel).";
         if (!anyCandidate)
         {
@@ -1990,9 +1998,17 @@ public sealed partial class FiefdomSystem
                 : "Not enough free beds for any matching group: build more beds in a residents' home.";
         }
         if (pull < NoArrivalsBelow) return FiefdomText.T($"The pull is below {NoArrivalsBelow}: nobody wants to come.");
-        if (residents == 0) return "New town: settlers are looking your way and should head over soon.";
+        if (residents == 0) return isCity
+            ? "Open to solo workers: an occasional applicant should stop by soon."
+            : "New town: settlers are looking your way and should head over soon.";
 
-        double avg = ExpectedSettlerHours(pull, state.Pace, residents);
+        double avg = ExpectedSettlerHours(pull, state.Pace, residents, isCity);
+        if (isCity)
+        {
+            return avg < 48
+                ? FiefdomText.T($"Solo workers roll periodically (about every {Math.Max(1, (int)Math.Round(avg)).ToString(CultureInfo.InvariantCulture)} hours on average).")
+                : FiefdomText.T($"Solo workers roll periodically (about every {Math.Round(avg / 24, 1).ToString(CultureInfo.InvariantCulture)} days on average).");
+        }
         return avg < 48
             ? FiefdomText.T($"Settlers roll periodically (about every {Math.Max(1, (int)Math.Round(avg)).ToString(CultureInfo.InvariantCulture)} hours on average).")
             : FiefdomText.T($"Settlers roll periodically (about every {Math.Round(avg / 24, 1).ToString(CultureInfo.InvariantCulture)} days on average).");
