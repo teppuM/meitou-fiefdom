@@ -216,7 +216,7 @@ public sealed partial class FiefdomSystem
         if (destKey.Length == 0)
         {
             if (!_relocations.TryGetValue(lid, out var active)) return;
-            if (loaded && InTown(pos, originTown))
+            if (loaded && InTown(world, pos, originTown))
             {
                 if (CompleteRelocationArrival(world, lid, res, originTown, originKey, active, isReturn: true))
                     TownOf(originKey).Tell(world.GameHours, $"{actor}cancelled relocation of {res.Name}");
@@ -495,7 +495,7 @@ public sealed partial class FiefdomSystem
             var pos = table.Next[slot].Position;
             var targetPos = ResolveRelocationTargetPoint(world, targetTown);
             float dist = Vector2.Distance(new(pos.X, pos.Z), new(targetPos.X, targetPos.Z));
-            bool arrived = InTown(pos, targetTown) && (dist <= 220f || cold.WalkEnd == WalkEnd.Finished);
+            bool arrived = InTown(world, pos, targetTown) && (dist <= 220f || cold.WalkEnd == WalkEnd.Finished);
             if (arrived)
             {
                 if (!reloc.Returning && !CanSettlementReceiveRelocation(world, targetTown, TownOf(targetKey), IsRobot(cold), lid, out string fullWhy))

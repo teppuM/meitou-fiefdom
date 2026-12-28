@@ -303,7 +303,7 @@ public sealed partial class FiefdomSystem
         if (_animals.ContainsKey(id)) return;
 
         var at = table.Next[slot].Position;
-        if (Vector2.Distance(new Vector2(at.X, at.Z), Centre(town)) > town.Radius) return;
+        if (TownDist(world, at, town) > town.Radius) return;
 
         int controllable = 0;
         for (int i = 0; i < table.HighWater; i++)
@@ -663,7 +663,7 @@ public sealed partial class FiefdomSystem
             if (rec.Town != state.Key || rec.Role != AnimalRole.Pack || !PackOfTrader(aid, trader)) continue;
             var ac = world.LastingIds.Find(new LastingId(aid));
             if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive) continue;
-            if (!InTown(table.Next[aslot].Position, town)) continue;
+            if (!InTown(world, table.Next[aslot].Position, town)) continue;
             if (table.Cold(aslot) is not { Medical: { Dead: false, Incapacitated: false }, IsImprisoned: false, Inventory: { } inv } acold || acold.Faction != town.Owner) continue;
             if (!HasBackpack(acold)) continue;
             PrunePackManifest(aid, inv);
@@ -737,7 +737,7 @@ public sealed partial class FiefdomSystem
             var ac = world.LastingIds.Find(new LastingId(aid));
             if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive) continue;
             var apos = table.Next[aslot].Position;
-            if (!InTown(apos, town)) continue;
+            if (!InTown(world, apos, town)) continue;
             if (table.Cold(aslot) is not { Medical: { Dead: false, Incapacitated: false }, InCombat: false, IsImprisoned: false, Inventory: { } inv } acold || acold.Faction != town.Owner) continue;
             if (!acold.CarriedBy.IsNone || !HasBackpack(acold)) continue;
 
@@ -1191,8 +1191,7 @@ public sealed partial class FiefdomSystem
                     && FindTown(world, rec.Town) is { } freeTown)
                 {
                     var apos = table.Next[slot].Position;
-                    var centre = Centre(freeTown);
-                    float dist = Vector2.Distance(new Vector2(apos.X, apos.Z), centre);
+                    float dist = TownDist(world, apos, freeTown);
                     float hardLeash = freeTown.Radius + 45f;
                     float combatRecall = freeTown.Radius + 90f;
                     float driftRadius = MathF.Max(120f, freeTown.Radius * 0.72f);
@@ -1305,7 +1304,7 @@ public sealed partial class FiefdomSystem
                     if (cold.Jobs.Count > 0)
                         ClearAnimalJobs(world, slot, cold);
                     var apos = table.Next[slot].Position;
-                    if (FindTown(world, rec.Town) is { } animalTown && !InTown(apos, animalTown))
+                    if (FindTown(world, rec.Town) is { } animalTown && !InTown(world, apos, animalTown))
                         OrderStrandedCaravanMemberHome(world, animalTown, id, c, slot, cold, apos);
                     else
                         _caravanReturnWalk.Remove(id);
@@ -1548,7 +1547,7 @@ public sealed partial class FiefdomSystem
                 if (rec.Town != townKey) continue;
                 var ac = world.LastingIds.Find(new LastingId(aid));
                 if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive) continue;
-                if (!InTown(table.Next[aslot].Position, town)) continue;
+                if (!InTown(world, table.Next[aslot].Position, town)) continue;
                 if (table.Cold(aslot) is not { Medical: { Dead: false, Hunger: < Hungry, Fed: <= 0 } } acold || IsRoboticAnimal(acold)) continue;
                 if (acold.Inventory is { } ainv && HasAnimalFeedAnywhere(ainv)) continue;
                 if (_handlerRounds.Values.Any(r => r.Task == HandlerTask.FeedAnimal && (r.Target == ac || (r.FeedQueue is { } q && q.Contains(ac))))) continue;
@@ -1617,7 +1616,7 @@ public sealed partial class FiefdomSystem
                 var ac = world.LastingIds.Find(new LastingId(aid));
                 if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive) continue;
                 if (table.Cold(aslot) is not { Medical: { Dead: false, Incapacitated: false }, InCombat: false, Stats: { } stats }) continue;
-                if (!InTown(table.Next[aslot].Position, town)) continue;
+                if (!InTown(world, table.Next[aslot].Position, town)) continue;
                 if (NextTrainableStat(stats, cap) is not null)
                     return new HandlerRound { Task = HandlerTask.TrainAnimal, Target = ac, StartedTick = world.Tick };
             }
@@ -1761,7 +1760,7 @@ public sealed partial class FiefdomSystem
                 {
                     if (!table.TryResolveNext(round.Target, out int ts) || !table.Next[ts].Alive
                         || table.Cold(ts) is not { Medical: { Dead: false } med } tCold
-                        || !InTown(table.Next[ts].Position, town))
+                        || !InTown(world, table.Next[ts].Position, town))
                     {
                         AdvanceHandlerFeedQueue(world, id, slot, cold, round);
                         return;

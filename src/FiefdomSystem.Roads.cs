@@ -319,7 +319,7 @@ public sealed partial class FiefdomSystem
             ulong id = cold.LastingId.Value;
             var pos = table.Next[slot].Position;
             bool animal = _animals.TryGetValue(id, out var townAnimal);
-            if (!InTown(pos, town))
+            if (!InTown(world, pos, town))
             {
                 if (!_traders.ContainsKey(id) && !_caravanGuards.ContainsKey(id) && !(animal && IsCaravanAnimal(townAnimal!))
                     && !_patrolLeaders.ContainsKey(id) && !_roadGuards.ContainsKey(id) && !IsInPrisonerConvoy(id)

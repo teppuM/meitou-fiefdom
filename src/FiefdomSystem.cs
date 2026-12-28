@@ -391,11 +391,28 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     {
         if (world.Buildings.FindTown(command.Town) is not { } town || !IsHumanFaction(world, town.Owner)) return;
         if (MpBridge.CommandSeat(command) > 0 && SeatOf(world, command).FactionIndex != town.Owner) return;
+        TurnTown(world, town, command.On, ActorPrefix(world, command));
+    }
 
+    /// <summary>
+    /// <see cref="FiefdomApi.SetTown"/>: the same as the command, for another mod on the simulation thread. False when refused.
+    /// </summary>
+    internal bool SetTownApi(World world, int townNumber, bool on)
+    {
+        if (world.Buildings.FindTown(townNumber) is not { } town || !IsHumanFaction(world, town.Owner)) return false;
+        TurnTown(world, town, on, "");
+        return IsFiefdom(world, town) == on;
+    }
+
+    /// <summary>
+    /// Tags or untags an outpost already checked, and tells the town's news, naming who did it with <paramref name="actor"/>.
+    /// </summary>
+    void TurnTown(World world, PlayerTown town, bool on, string actor)
+    {
         string key = KeyOf(town) ?? NewKey();
         bool was = IsFiefdom(world, town);
-        town.ModTags[ModId] = (command.On ? OnPrefix : OffPrefix) + key;
-        if (!command.On && was)
+        town.ModTags[ModId] = (on ? OnPrefix : OffPrefix) + key;
+        if (!on && was)
         {
             if (_mustered.TryGetValue(key, out var activeMuster))
                 StandDownMuster(world, town, key, activeMuster);
@@ -413,9 +430,9 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
                 }
             }
         }
-        if (command.On != was) TownOf(key).Tell(world.GameHours, $"{ActorPrefix(world, command)}{(command.On ? "became a Fiefdom town" : "stopped being a Fiefdom town")}");
+        if (on != was) TownOf(key).Tell(world.GameHours, $"{actor}{(on ? "became a Fiefdom town" : "stopped being a Fiefdom town")}");
         InvalidateWorldIndex();
-        if (command.On) EnsureTownNaturalResourceMachines(world);
+        if (on) EnsureTownNaturalResourceMachines(world);
         _dirty = true;
     }
 
@@ -585,6 +602,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     {
         _hookWorld = world;
         Interlocked.CompareExchange(ref s_uiSystem, this, null);
+        RefreshRefusedBeds(world);
         long phase = world.Tick % SettlerEvery;
         bool settle = phase == 0;
         if (_captiveJobs.Count > 0) CatchCaptivePickups(world);
@@ -750,6 +768,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _reattach = true;
         Interlocked.Exchange(ref s_viewRequested, 0);
         ResetStoreCache();
+        RefreshRefusedBeds(world);
         ReattachLent(world);
         EnsureTownNaturalResourceMachines(world);
         if (fromSave)

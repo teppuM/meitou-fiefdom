@@ -898,9 +898,8 @@ public sealed partial class FiefdomSystem
             if (cold.CarriedBy.IsNone && cold.Medical is { Incapacitated: false })
             {
                 var pos = table.Next[slot].Position;
-                var centre = Centre(town);
                 float fleeR = town.Radius + SlaveFleeMargin;
-                if (Vector2.DistanceSquared(new(pos.X, pos.Z), centre) > fleeR * fleeR)
+                if (TownDist2(world, pos, town) > fleeR * fleeR)
                 {
                     string? workSiteId = rec.WorkSite.Length > 0 ? rec.WorkSite
                         : !string.IsNullOrEmpty(cold.OperateSite) ? cold.OperateSite
@@ -982,7 +981,7 @@ public sealed partial class FiefdomSystem
             // Off work (nighttime, policy off, hungry, or no open machine): keep WorkSite while still outside town.Radius so the escape
             // check never falsely tags an outer-farm slave as escaped 1 second after sunset.
             var retPos = table.Next[slot].Position;
-            bool insideRadius = Vector2.DistanceSquared(new(retPos.X, retPos.Z), Centre(town)) <= town.Radius * town.Radius;
+            bool insideRadius = InTown(world, retPos, town);
             if (rec.WorkSite.Length > 0 && insideRadius)
             {
                 rec.WorkSite = "";
@@ -1283,7 +1282,6 @@ public sealed partial class FiefdomSystem
     CharacterId FindDownedHostile(World world, PlayerTown town, TownState state)
     {
         var centre = Centre(town);
-        float r2 = town.Radius * town.Radius;
         var table = world.Characters;
         int playerFaction = town.Owner;
         CharacterId best = CharacterId.None;
@@ -1299,7 +1297,7 @@ public sealed partial class FiefdomSystem
 
             var pos = table.Next[s].Position;
             float d2 = (pos.X - centre.X) * (pos.X - centre.X) + (pos.Z - centre.Y) * (pos.Z - centre.Y);
-            if (d2 > r2) continue;
+            if (!InTown(world, pos, town)) continue;
 
             bool escapedSlave = cold.SlaveState == 2 && cold.SlaveOwner == playerFaction;
             bool hostile = escapedSlave
@@ -1537,6 +1535,7 @@ public sealed partial class FiefdomSystem
             blockReason = "already enslaved here";
             return false;
         }
+        if (!PersonAllowed(world, prisoner)) { blockReason = "kept by another mod"; return false; }
         if (!byPlayer && IsSettlerBlocked(state, prisoner)) { blockReason = "race blocked in Settlers"; return false; }
         if (ResidentsOf(state.Key) >= state.Cap) { blockReason = "at resident cap"; return false; }
 
@@ -1711,7 +1710,7 @@ public sealed partial class FiefdomSystem
                         if (cage is null)
                         {
                             var cat = table.Next[slot].Position;
-                            if (InTown(cat, town) && MayCarryOut(targetCold, town.Owner) && !_noCarryOut.Contains(round.Target)
+                            if (InTown(world, cat, town) && MayCarryOut(targetCold, town.Owner) && !_noCarryOut.Contains(round.Target)
                                 && DumpPointFor(world, town, cat, LiveTowns(world), out var dump, out bool viaGate))
                             {
                                 _jailorRounds.Remove(id);

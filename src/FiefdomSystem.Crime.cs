@@ -161,7 +161,7 @@ public sealed partial class FiefdomSystem
                 if (table.Cold(slot) is not { Medical: { Dead: false, Incapacitated: false }, IsImprisoned: false } cold || cold.Faction != town.Owner) continue;
                 if (cold.InSomething == HeldState.Bed || cold.InCombat) continue;
                 var pos = table.Next[slot].Position;
-                if (!InTown(pos, town)) continue;
+                if (!InTown(world, pos, town)) continue;
                 int crimeRiskPct = FiefdomApi.HasBehaviorProviders ? ExternalBehaviorOf(world, lid, state.Key).CrimeRiskPercent : 100;
                 if (crimeRiskPct <= 0) continue;
 

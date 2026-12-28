@@ -375,7 +375,7 @@ public sealed partial class FiefdomSystem
         if (InLentSquad(cold)) return false;
         var task = (CharacterTask)world.Characters.Next[slot].Task;
         if (cold.InSomething == HeldState.Bed || task == CharacterTask.Sleep) return false;
-        if (OnErrand(id) || !InTown(world.Characters.Next[slot].Position, town)) return false;
+        if (OnErrand(id) || !InTown(world, world.Characters.Next[slot].Position, town)) return false;
 
         var band = CurrentPriorityBand(world, townKey, id, c, slot, cold, allowYieldRoutineForCleanup: true,
             ignoreBand: alreadyUnloading ? ResidentPriorityBand.ExcessItemCleanup : ResidentPriorityBand.None);
@@ -395,7 +395,7 @@ public sealed partial class FiefdomSystem
         var task = (CharacterTask)world.Characters.Next[slot].Task;
         if (cold.InSomething == HeldState.Bed || task == CharacterTask.Sleep) return false;
         if (NeedsToEatForRest(cold, id)) return false;
-        if (!InTown(world.Characters.Next[slot].Position, town)) return false;
+        if (!InTown(world, world.Characters.Next[slot].Position, town)) return false;
         if (IsGateGuard(id) || _patrolGuards.ContainsKey(id) || CustomDutyActive(world, id, CustomDutyKind.TownPatrol)
             || CustomDutyActive(world, id, CustomDutyKind.Bodyguard)) return false;
 

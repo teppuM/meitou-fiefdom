@@ -217,7 +217,7 @@ public sealed partial class FiefdomSystem
         {
             if (d.Kind != CustomDutyKind.Bodyguard) continue;
             if (!TryResolveBodyguardTarget(world, d.Site, town.Owner, id, out _, out int tSlot, out _)) continue;
-            protecteeOutsideTown = !InTown(world.Characters.Next[tSlot].Position, town);
+            protecteeOutsideTown = !InTown(world, world.Characters.Next[tSlot].Position, town);
             return true;
         }
         return false;
@@ -1017,7 +1017,7 @@ public sealed partial class FiefdomSystem
                             if (TryResolveBodyguardTarget(world, d.Site, town.Owner, id, out _, out _, out _))
                             {
                                 AddWantedUnique(new GivenJob(TaskType.Bodyguard, d.Site), TaskType.Bodyguard);
-                                if (world.Tick % 300 == 0 && cold.Inventory is { } bgInv && InTown(table.Next[slot].Position, town))
+                                if (world.Tick % 300 == 0 && cold.Inventory is { } bgInv && InTown(world, table.Next[slot].Position, town))
                                     TopUpBodyguardRoadRations(world, town, cold, bgInv);
                             }
                             break;

@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using Meitou.Data.Gameplay.Ai;
 using Meitou.Simulation;
@@ -662,6 +663,108 @@ public static partial class FiefdomApi
             return true;
         }
     }
+
+    #endregion
+
+    #region Town areas, bed filters and resident filters
+
+    static volatile (string Id, Func<World, string, Vector3, bool?> Contains)[] s_townAreas = [];
+    static volatile (string Id, Func<World, string, bool> Allows)[] s_bedFilters = [];
+    static volatile (string Id, Func<World, ulong, bool> Allows)[] s_residentFilters = [];
+
+    internal static bool HasTownAreas => s_townAreas.Length > 0;
+    internal static bool HasBedFilters => s_bedFilters.Length > 0;
+    internal static bool HasResidentFilters => s_residentFilters.Length > 0;
+    internal static (string Id, Func<World, string, Vector3, bool?> Contains)[] TownAreas => s_townAreas;
+    internal static (string Id, Func<World, string, bool> Allows)[] BedFilters => s_bedFilters;
+    internal static (string Id, Func<World, ulong, bool> Allows)[] ResidentFilters => s_residentFilters;
+
+    /// <summary>
+    /// Registers a say in what counts as inside a town, for towns whose ground is not a circle seen from above (a cave under open land).
+    /// <paramref name="contains"/> receives the world, the town's key and a point: true means inside the town (even past its radius), false
+    /// means neither in it nor near it (an enemy there raises no alarm), and null leaves it to the town's radius as always. Areas are asked in id
+    /// order and the first answer that is not null counts. Asked often on the simulation thread, so it must be quick, change nothing, and
+    /// answer from the world's state alone so server and clients agree. Safe to call via reflection with no compile-time reference to Fiefdom.
+    /// </summary>
+    public static void RegisterTownArea(string id, Func<World, string, Vector3, bool?> contains)
+    {
+        if (string.IsNullOrWhiteSpace(id)) throw new ArgumentException("Area id is required.", nameof(id));
+        ArgumentNullException.ThrowIfNull(contains);
+        lock (s_gate) s_townAreas = WithFilter(s_townAreas, id, contains);
+    }
+
+    /// <summary>
+    /// Unregisters a previously registered town area.
+    /// </summary>
+    public static bool UnregisterTownArea(string id)
+    {
+        lock (s_gate)
+        {
+            int had = s_townAreas.Length;
+            s_townAreas = WithoutFilter(s_townAreas, id);
+            return s_townAreas.Length < had;
+        }
+    }
+
+    /// <summary>
+    /// Registers a filter deciding whether Fiefdom may use a bed (<paramref name="allows"/> receives the world and the bed's building site id;
+    /// returning false keeps the bed out of a home's count and keeps Fiefdom's residents, guards, patients and guests out of it, while the
+    /// player's own setting for the bed stays as it is). Asked for every bed of the player's on every simulation tick, so it must be quick,
+    /// change nothing, and answer from the world's state alone so server and clients agree. Safe to call via reflection with no compile-time
+    /// reference to Fiefdom.
+    /// </summary>
+    public static void RegisterBedFilter(string id, Func<World, string, bool> allows)
+    {
+        if (string.IsNullOrWhiteSpace(id)) throw new ArgumentException("Filter id is required.", nameof(id));
+        ArgumentNullException.ThrowIfNull(allows);
+        lock (s_gate) s_bedFilters = WithFilter(s_bedFilters, id, allows);
+    }
+
+    /// <summary>
+    /// Unregisters a previously registered bed filter.
+    /// </summary>
+    public static bool UnregisterBedFilter(string id)
+    {
+        lock (s_gate)
+        {
+            int had = s_bedFilters.Length;
+            s_bedFilters = WithoutFilter(s_bedFilters, id);
+            return s_bedFilters.Length < had;
+        }
+    }
+
+    /// <summary>
+    /// Registers a filter deciding whether Fiefdom may take someone on (<paramref name="allows"/> receives the world and the person's lasting id;
+    /// returning false keeps Fiefdom from making them a resident, giving them work or a guard's post, or making them steward or guard captain). It
+    /// is asked when someone is taken on: a resident refused later stays a resident but gets no new work. Someone without a lasting id yet is not
+    /// asked about. It must change nothing and answer from the world's state alone so server and clients agree. Safe to call via reflection with
+    /// no compile-time reference to Fiefdom.
+    /// </summary>
+    public static void RegisterResidentFilter(string id, Func<World, ulong, bool> allows)
+    {
+        if (string.IsNullOrWhiteSpace(id)) throw new ArgumentException("Filter id is required.", nameof(id));
+        ArgumentNullException.ThrowIfNull(allows);
+        lock (s_gate) s_residentFilters = WithFilter(s_residentFilters, id, allows);
+    }
+
+    /// <summary>
+    /// Unregisters a previously registered resident filter.
+    /// </summary>
+    public static bool UnregisterResidentFilter(string id)
+    {
+        lock (s_gate)
+        {
+            int had = s_residentFilters.Length;
+            s_residentFilters = WithoutFilter(s_residentFilters, id);
+            return s_residentFilters.Length < had;
+        }
+    }
+
+    static (string, T)[] WithFilter<T>((string Id, T Ask)[] filters, string id, T ask) =>
+        [.. filters.Where(f => !string.Equals(f.Id, id, StringComparison.Ordinal)).Append((id, ask)).OrderBy(f => f.Item1, StringComparer.Ordinal)];
+
+    static (string, T)[] WithoutFilter<T>((string Id, T Ask)[] filters, string id) =>
+        [.. filters.Where(f => !string.Equals(f.Id, id, StringComparison.Ordinal))];
 
     #endregion
 

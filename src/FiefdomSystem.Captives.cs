@@ -89,7 +89,7 @@ public sealed partial class FiefdomSystem
         {
             float dist = town.Radius + past;
             dump = new Vector3(centre.X + dir.X * dist, from.Y, centre.Y + dir.Y * dist);
-            if (!InAnyTown(dump, live)) return true;
+            if (!InAnyTown(world, dump, live)) return true;
         }
         dump = default;
         return false;
@@ -98,10 +98,10 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// Whether a point lies inside any of the player's live towns.
     /// </summary>
-    static bool InAnyTown(Vector3 at, List<(PlayerTown Town, TownState State)> live)
+    bool InAnyTown(World world, Vector3 at, List<(PlayerTown Town, TownState State)> live)
     {
         foreach (var (town, _) in live)
-            if (InTown(at, town)) return true;
+            if (InTown(world, at, town)) return true;
         return false;
     }
 
@@ -382,7 +382,7 @@ public sealed partial class FiefdomSystem
             {
                 if (!table.Next[s].Alive || table.Cold(s) is not { IsImprisoned: false } cold || cold.Faction == playerFaction || cold.Medical is { Dead: true }) continue;
                 var pos = table.Next[s].Position;
-                float d2 = Vector2.DistanceSquared(new(pos.X, pos.Z), centre);
+                float d2 = TownDist2(world, pos, town);
                 if (d2 > reach2) continue;
                 if (cold.SlaveState == 1 && cold.SlaveOwner == playerFaction) continue;   // the town's own enslaved workers
                 var id = table.IdOf(s);
@@ -432,7 +432,7 @@ public sealed partial class FiefdomSystem
                 }
                 if (!cold.Carrying.IsNone) { carrying.Add((id, cold, slot)); continue; }
                 if (table.Next[slot].Task == (byte)CharacterTask.Sleep || HoldsOtherOrder(world, slot, id)) continue;
-                if (!InTown(table.Next[slot].Position, town)) continue;
+                if (!InTown(world, table.Next[slot].Position, town)) continue;
                 workers.Add((id, c, table.Next[slot].Position));
             }
 
@@ -471,7 +471,7 @@ public sealed partial class FiefdomSystem
                 if (cages.Count == 0)
                 {
                     var at = table.Next[slot].Position;
-                    if (InTown(at, town) && MayCarryOut(body, playerFaction) && !_noCarryOut.Contains(cold.Carrying)
+                    if (InTown(world, at, town) && MayCarryOut(body, playerFaction) && !_noCarryOut.Contains(cold.Carrying)
                         && DumpPointFor(world, town, at, live, out var dump, out bool viaGate))
                     {
                         Log($"{town.Name}: {cold.Name} is still carrying {body.Name}; carrying them {(viaGate ? "outside the gate" : "out of town")}");
@@ -643,7 +643,7 @@ public sealed partial class FiefdomSystem
             var tsPos = table.Next[ts].Position;
             bool carriedOut = job.ViaGate
                 ? (Vector2.DistanceSquared(new(tsPos.X, tsPos.Z), new(doneDump.X, doneDump.Z)) <= 60f * 60f || IsOutsideGate(world, outOf, tsPos))
-                : !InAnyTown(tsPos, LiveTowns(world));
+                : !InAnyTown(world, tsPos, LiveTowns(world));
             if (carriedOut)
             {
                 if (job.ViaGate) _noCarryOut.Add(job.Target);
@@ -667,7 +667,7 @@ public sealed partial class FiefdomSystem
                 if (world.Tick > job.WalkLimit)
                 {
                     bool alreadyOut = job.ViaGate && FindTown(world, job.Town) is { } vt && IsOutsideGate(world, vt, at);
-                    if (!alreadyOut && InAnyTown(at, LiveTowns(world)))
+                    if (!alreadyOut && InAnyTown(world, at, LiveTowns(world)))
                     {
                         Log($"{TownName(world, job.Town)}: {cold.Name} gave up carrying {job.TargetName} out of town (walk too long); put down, left for a cage");
                         _noCarryOut.Add(job.Target);
@@ -714,7 +714,7 @@ public sealed partial class FiefdomSystem
                 if (cage is null)
                 {
                     var at = table.Next[slot].Position;
-                    if (town is not null && InTown(at, town) && MayCarryOut(target, town.Owner) && !_noCarryOut.Contains(job.Target)
+                    if (town is not null && InTown(world, at, town) && MayCarryOut(target, town.Owner) && !_noCarryOut.Contains(job.Target)
                         && DumpPointFor(world, town, at, LiveTowns(world), out var outPoint, out bool viaGate))
                     {
                         Log($"{town.Name}: {cold.Name} found no free cage for {job.TargetName}; carrying them {(viaGate ? "outside the gate" : "out of town")}");

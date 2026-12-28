@@ -395,7 +395,7 @@ public sealed partial class FiefdomSystem
                 if (table.Cold(slot) is not { Medical: { Dead: false, Incapacitated: false, Crawling: false } medical, Inventory: { } inv } cold) continue;
                 if (cold.Faction != town.Owner || cold.InCombat || cold.Fleeing || cold.IsImprisoned || cold.SlaveState != 0 || !cold.CarriedBy.IsNone) continue;
                 var pos = table.Next[slot].Position;
-                if (!InTown(pos, town)) continue;
+                if (!InTown(world, pos, town)) continue;
 
                 // 2a. Circular meal purchase at open staffed town Food counters (or open NPC town shops in City Properties) when awake, hungry, and carrying no food.
                 bool robot = IsRobot(cold);
@@ -1199,7 +1199,7 @@ public sealed partial class FiefdomSystem
             bool shopOpen = shopSquad is not null
                 && IsNpcFoodShopOpen(world, shopSquad, walk.ShopBuildingId, town.Owner, siteIndex,
                     townBuildings: null, townCentre, maxRangeSq, out _, out _, out shopkeeperLoaded);
-            bool unloadedOffscreenFallback = !shopkeeperLoaded && shopOpen && (timedOut || cold.PathFailed) && InTown(pos, town);
+            bool unloadedOffscreenFallback = !shopkeeperLoaded && shopOpen && (timedOut || cold.PathFailed) && InTown(world, pos, town);
 
             if (arrived || unloadedOffscreenFallback)
             {

@@ -22,6 +22,10 @@ public sealed partial class FiefdomSystem
         _brokenCaravanSales.Clear();
         _brokenCrime.Clear();
         _brokenCageFilters.Clear();
+        _brokenTownAreas.Clear();
+        _brokenBedFilters.Clear();
+        _brokenResidentFilters.Clear();
+        _refusedBeds.Clear();
         _brokenExecutions.Clear();
         _testingThieves.Clear();
         _reportedRoles.Clear();

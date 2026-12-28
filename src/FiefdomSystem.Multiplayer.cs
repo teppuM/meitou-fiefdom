@@ -1,3 +1,4 @@
+using System.Numerics;
 using Meitou.Simulation;
 using Meitou.Simulation.Construction;
 using Meitou.Simulation.Factions;
@@ -552,6 +553,85 @@ public sealed partial class FiefdomSystem
             {
                 _brokenCageFilters.Add(id);
                 Log($"cage filter '{id}' threw and was disabled for this world: {e.Message}");
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Town areas, bed filters and resident filters that threw in this world (disabled for the rest of the world, as cage filters are).
+    /// </summary>
+    readonly HashSet<string> _brokenTownAreas = new(StringComparer.Ordinal);
+    readonly HashSet<string> _brokenBedFilters = new(StringComparer.Ordinal);
+    readonly HashSet<string> _brokenResidentFilters = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// What other mods' town areas say of <paramref name="at"/>: inside <paramref name="town"/>, neither in nor near it, or null when the town's
+    /// radius decides. Fast no-op when none is registered.
+    /// </summary>
+    bool? AskTownArea(World world, Vector3 at, PlayerTown town)
+    {
+        if (!FiefdomApi.HasTownAreas || KeyOf(town) is not { } key) return null;
+        foreach (var (id, contains) in FiefdomApi.TownAreas)
+        {
+            if (_brokenTownAreas.Contains(id)) continue;
+            try
+            {
+                if (contains(world, key, at) is { } inside) return inside;
+            }
+            catch (Exception e)
+            {
+                _brokenTownAreas.Add(id);
+                Log($"town area '{id}' threw and was disabled for this world: {e.Message}");
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// The squared distance on the ground from <paramref name="town"/>'s centre, for deciding who is in or near it: as another mod's town area
+    /// has it, someone it takes in is never farther than the radius, and someone it leaves out is out of any reach.
+    /// </summary>
+    float TownDist2(World world, Vector3 at, PlayerTown town)
+    {
+        float d2 = Vector2.DistanceSquared(new(at.X, at.Z), Centre(town));
+        return AskTownArea(world, at, town) switch
+        {
+            true => MathF.Min(d2, town.Radius * town.Radius),
+            false => float.MaxValue,
+            null => d2,
+        };
+    }
+
+    /// <summary>The square root of <see cref="TownDist2"/>.</summary>
+    float TownDist(World world, Vector3 at, PlayerTown town) => MathF.Sqrt(TownDist2(world, at, town));
+
+    /// <summary>
+    /// Whether Fiefdom may take on the person with lasting id <paramref name="lid"/> (0, no lasting id yet: always).
+    /// </summary>
+    bool PersonAllowed(World world, ulong lid) =>
+        !FiefdomApi.HasResidentFilters || lid == 0
+            || FiltersAllow(world, lid, FiefdomApi.ResidentFilters, _brokenResidentFilters, "resident");
+
+    /// <inheritdoc cref="PersonAllowed(World, ulong)"/>
+    bool PersonAllowed(World world, CharacterCold cold) => PersonAllowed(world, cold.LastingId.IsNone ? 0 : cold.LastingId.Value);
+
+    /// <summary>
+    /// Asks every filter not in <paramref name="broken"/>; one that throws goes there and no longer counts.
+    /// </summary>
+    static bool FiltersAllow<T>(World world, T what, (string Id, Func<World, T, bool> Allows)[] filters, HashSet<string> broken, string kind)
+    {
+        foreach (var (id, allows) in filters)
+        {
+            if (broken.Contains(id)) continue;
+            try
+            {
+                if (!allows(world, what)) return false;
+            }
+            catch (Exception e)
+            {
+                broken.Add(id);
+                Log($"{kind} filter '{id}' threw and was disabled for this world: {e.Message}");
             }
         }
         return true;

@@ -44,7 +44,7 @@ public sealed partial class FiefdomSystem
     {
         if (FindTown(world, townKey) is not { } town) return false;
         var pos = world.Characters.Next[slot].Position;
-        return Vector2.Distance(new Vector2(pos.X, pos.Z), Centre(town)) <= town.Radius + 40f;
+        return TownDist(world, pos, town) <= town.Radius + 40f;
     }
 
     /// <summary>

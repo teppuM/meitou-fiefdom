@@ -977,7 +977,7 @@ public sealed partial class FiefdomSystem
             var cv = CaravanOfGuard(gid);
             if (cv is null || cv.Leader != traderId) continue;
             var gc = world.LastingIds.Find(new LastingId(gid));
-            if (gc.IsNone || !table.TryResolveNext(gc, out int gs) || !table.Next[gs].Alive || !InTown(table.Next[gs].Position, town)) continue;
+            if (gc.IsNone || !table.TryResolveNext(gc, out int gs) || !table.Next[gs].Alive || !InTown(world, table.Next[gs].Position, town)) continue;
             if (table.Cold(gs) is not { Inventory: not null, Medical: { Dead: false, Incapacitated: false }, InCombat: false } gcold) continue;
             humans.Add(gcold);
             if (IsRobot(gcold)) hasRobot = true;
@@ -990,7 +990,7 @@ public sealed partial class FiefdomSystem
             var acv = CaravanOfAnimal(aid);
             if (acv is null || acv.Leader != traderId) continue;
             var ac = world.LastingIds.Find(new LastingId(aid));
-            if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive || !InTown(table.Next[aslot].Position, town)) continue;
+            if (ac.IsNone || !table.TryResolveNext(ac, out int aslot) || !table.Next[aslot].Alive || !InTown(world, table.Next[aslot].Position, town)) continue;
             if (table.Cold(aslot) is not { Inventory: not null, Medical: { Dead: false, Incapacitated: false }, InCombat: false } acold) continue;
             if (IsRoboticAnimal(acold)) hasRobot = true;
             else { animals.Add(acold); hasOrganic = true; }
@@ -1171,10 +1171,10 @@ public sealed partial class FiefdomSystem
             if (on)
             {
                 var pos = table.Next[slot].Position;
-                if (_bedHealing.ContainsKey(id) && InTown(pos, town)) continue;
+                if (_bedHealing.ContainsKey(id) && InTown(world, pos, town)) continue;
                 if (!_traderTrips.TryGetValue(id, out var trip))
                 {
-                    if (!InTown(pos, town))
+                    if (!InTown(world, pos, town))
                     {
                         // Never start a fresh caravan trip from the wilderness: walk the stranded trader back home first.
                         OrderStrandedCaravanMemberHome(world, town, id, c, slot, cold, pos);
@@ -1355,7 +1355,7 @@ public sealed partial class FiefdomSystem
                 ClearCaravanBodyguardJob(world, id);
                 continue;
             }
-            if (_bedHealing.ContainsKey(id) && InTown(pos, town))
+            if (_bedHealing.ContainsKey(id) && InTown(world, pos, town))
             {
                 ClearCaravanBodyguardJob(world, id);
                 continue;
@@ -1368,7 +1368,7 @@ public sealed partial class FiefdomSystem
             {
                 bool carryingTrader = _traders.ContainsKey(carriedCold.LastingId.Value);
                 ClearCaravanBodyguardJob(world, id);
-                if (InTown(pos, town))
+                if (InTown(world, pos, town))
                 {
                     if (table.Next[slot].Task != (byte)CharacterTask.PutDown && !PlayerOrders.Holds(world, slot))
                     {
@@ -1406,7 +1406,7 @@ public sealed partial class FiefdomSystem
             if (!on)
             {
                 ClearCaravanBodyguardJob(world, id);
-                if (!InTown(pos, town))
+                if (!InTown(world, pos, town))
                     OrderStrandedCaravanMemberHome(world, town, id, c, slot, cold, pos);
                 else
                     _caravanReturnWalk.Remove(id);
@@ -1532,7 +1532,7 @@ public sealed partial class FiefdomSystem
 
             // 4. Critically injured / incapacitated trader on the ground outside town: after bandaging (or if no kit / medic blocked), pick them up and carry home.
             var traderPos = table.Next[target.Slot].Position;
-            if (tc.Medical is { Incapacitated: true } && tc.CarriedBy.IsNone && !tc.IsImprisoned && !InTown(traderPos, town))
+            if (tc.Medical is { Incapacitated: true } && tc.CarriedBy.IsNone && !tc.IsImprisoned && !InTown(world, traderPos, town))
             {
                 bool needsAid = Meitou.Simulation.FirstAid.FirstAidSystem.NeedsFirstAid(world, tc);
                 bool canRoadBandage = needsAid && !tc.InCombat && !_treatRetry.ContainsKey(target.TraderId)
@@ -1559,7 +1559,7 @@ public sealed partial class FiefdomSystem
                     if (oc.IsNone || !table.TryResolveNext(oc, out int oslot) || !table.Next[oslot].Alive) continue;
                     if (table.Cold(oslot) is not { Medical: { Dead: false, Incapacitated: true }, CarriedBy.IsNone: true, IsImprisoned: false } ocold) continue;
                     var opos = table.Next[oslot].Position;
-                    if (InTown(opos, town)) continue;
+                    if (InTown(world, opos, town)) continue;
                     if (Vector3.DistanceSquared(pos, opos) > 1200f * 1200f) continue;
 
                     bool needsAid = Meitou.Simulation.FirstAid.FirstAidSystem.NeedsFirstAid(world, ocold);
@@ -1599,7 +1599,7 @@ public sealed partial class FiefdomSystem
                     var ac = world.LastingIds.Find(new LastingId(trip.LoadAnimalId));
                     int aslot = -1;
                     bool validAnimal = !ac.IsNone && PackOfTrader(trip.LoadAnimalId, id) && table.TryResolveNext(ac, out aslot) && table.Next[aslot].Alive
-                        && InTown(table.Next[aslot].Position, town)
+                        && InTown(world, table.Next[aslot].Position, town)
                         && table.Cold(aslot) is { Medical: { Dead: false, Incapacitated: false }, InCombat: false, IsImprisoned: false, CarriedBy.IsNone: true } acold && acold.Faction == town.Owner
                         && HasBackpack(acold);
                     if (!validAnimal || world.Tick > trip.LoadAnimalDeadlineTick)
@@ -1926,7 +1926,8 @@ public sealed partial class FiefdomSystem
                         BeginTraderReturn(world, town, slot, cold, trip);
                         return;
                     }
-                    if (distToDest <= MathF.Max(destTown.Radius, 280f) || (cold.WalkEnd == WalkEnd.Finished && distToDest <= destTown.Radius + 250f))
+                    if ((distToDest <= MathF.Max(destTown.Radius, 280f) || (cold.WalkEnd == WalkEnd.Finished && distToDest <= destTown.Radius + 250f))
+                        && AskTownArea(world, pos, destTown) != false)
                     {
                         trip.Stage = trip.EmptyPullRun && trip.ReturnGoods != Goods.None
                             ? TraderStage.LoadingReturnAtPlayerTown
@@ -2277,7 +2278,8 @@ public sealed partial class FiefdomSystem
             case TraderStage.Returning:
                 var home = Centre(town);
                 float distHome = Vector2.Distance(new Vector2(pos.X, pos.Z), home);
-                if (distHome <= MathF.Max(town.Radius, 180f) || (cold.WalkEnd == WalkEnd.Finished && distHome <= MathF.Max(town.Radius + 150f, 350f)))
+                if ((distHome <= MathF.Max(town.Radius, 180f) || (cold.WalkEnd == WalkEnd.Finished && distHome <= MathF.Max(town.Radius + 150f, 350f)))
+                    && AskTownArea(world, pos, town) != false)
                 {
                     if (trip.IsSupplyRoute && (trip.CarryingReturnCargo || trip.Manifest.Count > 0
                         || FindNearbyPackAnimalWithManifest(world, trip.Town, id, pos, trip.RelayedAnimals, 2500f) is not null))
