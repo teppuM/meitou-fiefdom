@@ -164,10 +164,148 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Human-readable label for a custom duty in <paramref name="world"/>.
+    /// Deterministically ensures every living humanoid belonging to a human faction with a managed Fiefdom town has a stable <see cref="LastingId"/>
+    /// (once per game second in the serial step, never from <c>BuildView</c>) so Bodyguard custom-duty options stay strictly read-only and
+    /// multiplayer-deterministic.
     /// </summary>
-    string DutyLabel(World world, CustomDuty d)
+    void EnsureBodyguardTargetLastingIds(World world)
     {
+        if (world.Tick % 60 != 0 || _towns.Count == 0) return;
+        var table = world.Characters;
+        for (int s = 0; s < table.HighWater; s++)
+        {
+            if (!table.Next[s].Alive || table.Cold(s) is not { LastingId.IsNone: true, Medical.Dead: false, IsImprisoned: false, SlaveState: 0 } cold)
+                continue;
+            if (!IsHumanFaction(world, cold.Faction) || SquadRegistry.IsAnimal(cold)) continue;
+            world.LastingIds.GetOrGive(table.IdOf(s));
+        }
+    }
+
+    /// <summary>
+    /// Resolves the living faction ally targeted by a <see cref="CustomDutyKind.Bodyguard"/> duty (<paramref name="site"/> stores the target's
+    /// stable lasting ID). Returns false when the target is missing, dead, belongs to another faction, or is <paramref name="selfLastingId"/>.
+    /// </summary>
+    bool TryResolveBodyguardTarget(World world, string site, int ownerFaction, ulong selfLastingId,
+        out CharacterId targetChar, out int targetSlot, out CharacterCold? targetCold)
+    {
+        targetChar = CharacterId.None;
+        targetSlot = -1;
+        targetCold = null;
+        if (!ulong.TryParse(site, out ulong targetLid) || targetLid == 0 || targetLid == selfLastingId) return false;
+        var c = world.LastingIds.Find(new LastingId(targetLid));
+        if (c.IsNone || !world.Characters.TryResolveNext(c, out int slot) || !world.Characters.Next[slot].Alive) return false;
+        if (world.Characters.Cold(slot) is not { Medical.Dead: false } cold || cold.Faction != ownerFaction) return false;
+        targetChar = c;
+        targetSlot = slot;
+        targetCold = cold;
+        return true;
+    }
+
+    /// <summary>
+    /// Whether resident <paramref name="id"/> currently has an active <see cref="CustomDutyKind.Bodyguard"/> duty with a living protectee, and
+    /// whether that protectee is currently outside the resident's home town.
+    /// </summary>
+    bool HasActiveBodyguardDuty(World world, ulong id, out bool protecteeOutsideTown)
+    {
+        protecteeOutsideTown = false;
+        if (CustomJobOf(id) is not { } def || !_residents.TryGetValue(id, out var res)) return false;
+        if (StoppedUnpaid(id, PayOf(id).Unpaid)) return false;
+        if (!OnShiftFor(world, id, CustomJobShiftOf(def, id), world.GameHours, healthyAndFed: true)) return false;
+        if (FindTown(world, res.Town) is not { } town) return false;
+
+        foreach (var d in def.Duties)
+        {
+            if (d.Kind != CustomDutyKind.Bodyguard) continue;
+            if (!TryResolveBodyguardTarget(world, d.Site, town.Owner, id, out _, out int tSlot, out _)) continue;
+            protecteeOutsideTown = !InTown(world.Characters.Next[tSlot].Position, town);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Tops up an organic bodyguard inside their home town with up to 2 spare edible meals from Town Stock so escorting a protectee outside town
+    /// does not leave them starving on the road.
+    /// </summary>
+    void TopUpBodyguardRoadRations(World world, PlayerTown town, CharacterCold cold, Inventory inv)
+    {
+        if (IsRobot(cold)) return;
+        int carried = CountEdibleFoodUnitsAnywhere(cold, inv);
+        if (carried >= 2) return;
+
+        var needs = MachineNeeds(world, town.Number);
+        var boxes = TownStock(world, town.Number).ToList();
+        if (boxes.Count == 0) return;
+
+        Dictionary<string, int>? totals = null;
+        if (needs.Count > 0)
+        {
+            totals = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var (_, st) in boxes)
+                foreach (var it in st.Items)
+                    if (IsEdibleFoodFor(cold, it))
+                        totals[it.Record] = totals.GetValueOrDefault(it.Record) + it.Quantity;
+        }
+
+        int taken = 0;
+        foreach (var (_, stock) in boxes)
+        {
+            if (carried + taken >= 2) break;
+            var meals = stock.Items
+                .Where(i => IsEdibleFoodFor(cold, i))
+                .OrderByDescending(i => i.Charges)
+                .ThenByDescending(i => i.MaxCharges)
+                .ToList();
+            foreach (var meal in meals)
+            {
+                if (carried + taken >= 2) break;
+                int want = 2 - (carried + taken);
+                if (needs.TryGetValue(meal.Record, out int need) && totals is not null)
+                {
+                    int avail = totals.GetValueOrDefault(meal.Record) - need;
+                    if (avail <= 0) continue;
+                    want = Math.Min(want, avail);
+                }
+                if (!HasRoomForItem(inv, meal)) continue;
+                int moved = MoveIntoCarrier(stock, meal, want, inv);
+                if (moved > 0)
+                {
+                    taken += moved;
+                    if (totals is not null) totals[meal.Record] = Math.Max(0, totals.GetValueOrDefault(meal.Record) - moved);
+                }
+            }
+        }
+        if (taken > 0)
+        {
+            world.Machines.Touch();
+            Log($"{town.Name}: bodyguard {cold.Name} packed {taken} road meal(s) from town stock");
+        }
+    }
+
+    /// <summary>
+    /// Human-readable label for a custom duty in <paramref name="world"/>. When <paramref name="ownerFaction"/> is non-negative,
+    /// <see cref="CustomDutyKind.Bodyguard"/> targets are strictly scoped to that faction to prevent cross-clan leakage in Free Clans.
+    /// </summary>
+    string DutyLabel(World world, CustomDuty d, int ownerFaction = -1)
+    {
+        if (d.NeedsCharacter)
+        {
+            if (ulong.TryParse(d.Site, out ulong targetLid) && targetLid != 0)
+            {
+                var tc = world.LastingIds.Find(new LastingId(targetLid));
+                if (!tc.IsNone && world.Characters.TryResolveNext(tc, out int ts) && world.Characters.Cold(ts) is { } tcold
+                    && (ownerFaction < 0 || tcold.Faction == ownerFaction))
+                {
+                    bool alive = world.Characters.Next[ts].Alive && tcold.Medical is not { Dead: true };
+                    string name = WindowDisplayName(targetLid, tcold.Name);
+                    return alive ? $"Bodyguard: {name}" : $"Bodyguard: {name} (dead)";
+                }
+                if (_residents.TryGetValue(targetLid, out var tr)
+                    && (ownerFaction < 0 || (FindTown(world, tr.Town) is { } trTown && trTown.Owner == ownerFaction)))
+                    return $"Bodyguard: {WindowDisplayName(targetLid, tr.Name)} (away)";
+            }
+            return "Bodyguard: (missing target)";
+        }
         if (!d.NeedsSite) return CustomDuty.TownWideLabel(d.Kind);
         string siteName = FindSiteOrShell(world, d.Site) is { } s
             ? (ProductionSystem.IsTownWork(d.Site) ? FiefdomText.T($"{EngineHooks.SiteDisplayName(s)} (public)") : EngineHooks.SiteDisplayName(s))
@@ -302,14 +440,21 @@ public sealed partial class FiefdomSystem
         if (baselineKey.StartsWith("copy:", StringComparison.Ordinal)
             && _customJobs.TryGetValue(baselineKey[5..], out var src))
         {
+            bool sameOwner = src.Town == def.Town || (FindTown(world, src.Town) is { } srcTown && srcTown.Owner == town.Owner);
             def.Capacity = src.Capacity;
             def.GuardClass = src.GuardClass;
             def.StewardFills = src.StewardFills;
             foreach (var d in src.Duties)
             {
-                // Keep town-wide duties always; keep building duties only if copying within the same town.
-                if (!d.NeedsSite || src.Town == def.Town)
+                // Keep town-wide duties always; keep building duties only within the same town and character duties only within the same faction.
+                if (d.NeedsCharacter)
+                {
+                    if (sameOwner) def.Duties.Add(d);
+                }
+                else if (!d.NeedsSite || src.Town == def.Town)
+                {
                     def.Duties.Add(d);
+                }
             }
             if (_titles.TryGetValue(CustomJobLine + src.Id, out var srcTitle) && !srcTitle.IsEmpty)
                 _titles[CustomJobLine + def.Id] = srcTitle;
@@ -353,11 +498,28 @@ public sealed partial class FiefdomSystem
         _dirty = true;
     }
 
+    bool IsOwnFactionBodyguardTarget(World world, string site, int ownerFaction)
+    {
+        if (!ulong.TryParse(site, out ulong targetLid) || targetLid == 0) return false;
+        var tc = world.LastingIds.Find(new LastingId(targetLid));
+        if (!tc.IsNone && world.Characters.TryResolveNext(tc, out int ts)
+            && world.Characters.Next[ts].Alive
+            && world.Characters.Cold(ts) is { Medical.Dead: false } tcold
+            && !SquadRegistry.IsAnimal(tcold))
+            return tcold.Faction == ownerFaction;
+        if (_residents.TryGetValue(targetLid, out var tr) && FindTown(world, tr.Town) is { } trTown)
+            return trTown.Owner == ownerFaction;
+        return false;
+    }
+
     void ApplyAddCustomJobDuty(World world, AddCustomJobDuty cmd)
     {
         if (!_customJobs.TryGetValue(cmd.JobId, out var def)) return;
-        if (FindTown(world, def.Town) is { } dt && IsCityProperty(dt) && !IsAllowedCityCustomDuty(cmd.Kind)) return;
-        var duty = new CustomDuty(cmd.Kind, cmd.Site ?? "", cmd.Offer);
+        var dt = FindTown(world, def.Town);
+        if (dt is not null && IsCityProperty(dt) && !IsAllowedCityCustomDuty(cmd.Kind)) return;
+        string site = cmd.Site ?? "";
+        if (cmd.Kind == CustomDutyKind.Bodyguard && (dt is null || !IsOwnFactionBodyguardTarget(world, site, dt.Owner))) return;
+        var duty = new CustomDuty(cmd.Kind, site, cmd.Offer);
         if (def.Duties.Contains(duty)) return;
 
         bool wasGuard = def.EffectiveGuardClass;
@@ -365,7 +527,7 @@ public sealed partial class FiefdomSystem
         bool nowGuard = def.EffectiveGuardClass;
         _dirty = true;
         if (wasGuard != nowGuard) SyncCustomJobGuardSquads(world, def, nowGuard);
-        Log($"custom job {def.Id} ({def.Name}): added duty {DutyLabel(world, duty)}");
+        Log($"custom job {def.Id} ({def.Name}): added duty {DutyLabel(world, duty, dt?.Owner ?? -1)}");
     }
 
     void ApplyRemoveCustomJobDuty(World world, RemoveCustomJobDuty cmd)
@@ -380,11 +542,27 @@ public sealed partial class FiefdomSystem
         bool nowGuard = def.EffectiveGuardClass;
         _dirty = true;
         if (wasGuard != nowGuard) SyncCustomJobGuardSquads(world, def, nowGuard);
-        Log($"custom job {def.Id} ({def.Name}): removed duty {DutyLabel(world, removed)}");
+        int ownerFaction = FindTown(world, def.Town)?.Owner ?? -1;
+        Log($"custom job {def.Id} ({def.Name}): removed duty {DutyLabel(world, removed, ownerFaction)}");
     }
 
     void CleanupRemovedDuty(World world, CustomJobDef def, CustomDuty removed)
     {
+        if (removed.Kind == CustomDutyKind.Bodyguard)
+        {
+            var table = world.Characters;
+            var remJob = new GivenJob(TaskType.Bodyguard, removed.Site);
+            foreach (var (rid, jid) in _customJobHolders)
+            {
+                if (jid != def.Id) continue;
+                var c = world.LastingIds.Find(new LastingId(rid));
+                if (!c.IsNone && table.TryResolveNext(c, out int slot) && table.Cold(slot) is { } bcold)
+                {
+                    TakeGiven(world, c, bcold, remJob);
+                    if (_given.TryGetValue(rid, out var g)) g.Remove(remJob);
+                }
+            }
+        }
         if (removed.Kind == CustomDutyKind.GuardGate)
         {
             var table = world.Characters;
@@ -739,7 +917,9 @@ public sealed partial class FiefdomSystem
 
             var shift = CustomJobShiftOf(def, id);
             var pay = PayOf(id);
-            bool healthyAndFed = cold.Medical is not { Incapacitated: true } && !TooHungry(cold, pay, res.Name);
+            bool bodyguardingOutside = HasActiveBodyguardDuty(world, id, out bool protecteeOutside) && protecteeOutside;
+            bool healthyAndFed = cold.Medical is not { Incapacitated: true }
+                && (bodyguardingOutside || !TooHungry(cold, pay, res.Name));
             bool on = !StoppedUnpaid(id, pay.Unpaid) && OnShiftFor(world, id, shift, now, healthyAndFed);
             if (on)
                 pay.Worked |= ShiftWorkedBit(shift, now);
@@ -832,6 +1012,14 @@ public sealed partial class FiefdomSystem
                             break;
                         case CustomDutyKind.Rest:
                             AddWantedUnique(new GivenJob((TaskType)RestRow, ""), (TaskType)RestRow);
+                            break;
+                        case CustomDutyKind.Bodyguard:
+                            if (TryResolveBodyguardTarget(world, d.Site, town.Owner, id, out _, out _, out _))
+                            {
+                                AddWantedUnique(new GivenJob(TaskType.Bodyguard, d.Site), TaskType.Bodyguard);
+                                if (world.Tick % 300 == 0 && cold.Inventory is { } bgInv && InTown(table.Next[slot].Position, town))
+                                    TopUpBodyguardRoadRations(world, town, cold, bgInv);
+                            }
                             break;
                     }
                 }
@@ -1598,7 +1786,7 @@ public sealed partial class FiefdomSystem
         }
 
         bool isRobot = IsRobot(cold);
-        bool keepTwoMeals = !isRobot && IsTurretGunner(world, id, cold);
+        bool keepTwoMeals = !isRobot && (IsTurretGunner(world, id, cold) || HasCustomDuty(id, CustomDutyKind.Bodyguard));
         bool keepRobotKitFlag = isRobot || CarriesKitOnDuty(id) || _handlers.ContainsKey(id) || HasCustomDuty(id, CustomDutyKind.BeastHandler)
             || HasCustomDuty(id, CustomDutyKind.Robotics) || cold.Jobs.Any(j => j.Type == TaskType.JobRepairRobot)
             || _treating.ContainsKey(id) || (_kitFetchedHoldUntil.TryGetValue(id, out long rHold) && world.Tick < rHold);
@@ -1614,7 +1802,7 @@ public sealed partial class FiefdomSystem
         foreach (var (_, item) in CarriedItems(inv))
         {
             if (item.LockedOn || item.Contents is not null) continue;
-            if (!isRobot && item.IsFood)
+            if (!isRobot && IsEdibleFoodFor(cold, item))
             {
                 bool betterThan1 = keepFood is null || item.MaxCharges > keepFood.MaxCharges
                     || (item.MaxCharges == keepFood.MaxCharges && item.Quantity > keepFood.Quantity);
@@ -1931,6 +2119,7 @@ public sealed partial class FiefdomSystem
     /// </summary>
     static bool IsHigherPriorityThanUnload(TaskType type) => type is
         TaskType.JobMedic or TaskType.JobRepairRobot or TaskType.FindAndRescueIfTheresBeds or TaskType.FindBedAndPutIn
+        or TaskType.Bodyguard or TaskType.StayCloseToTarget
         or (TaskType)RunnerRow or (TaskType)JailorRow or (TaskType)BeastHandlerRow or (TaskType)ButcherRow or (TaskType)IncinerateRow or (TaskType)StewardRow;
 
     /// <summary>

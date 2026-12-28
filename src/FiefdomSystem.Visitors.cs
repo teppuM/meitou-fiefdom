@@ -1594,7 +1594,9 @@ public sealed partial class FiefdomSystem
                 || _cityInnStays.ContainsKey(bed.Occupant))
                 continue;
             if (!table.TryResolveNext(bed.Occupant, out int slot) || !table.Next[slot].Alive) continue;
-            if (table.Cold(slot) is not { } cold) continue;
+            if (table.Cold(slot) is not { Medical: { Dead: false, Incapacitated: false } } cold) continue;
+            if (cold.Faction < 0 || IsHumanFaction(world, cold.Faction)) continue;
+            if (world.Squads.Find(cold.SquadId) is { Ai.Contract: not null }) continue;
             TryAdoptOrWakeCityInnGuest(world, town, state.Key, bldId, site.Id, fixtureId, bed.Occupant, cold, now, inBed: true);
         }
     }

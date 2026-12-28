@@ -981,20 +981,22 @@ public sealed partial class FiefdomSystem
         };
     }
 
-    CustomJobView MakeCustomJobView(World world, CustomJobDef def)
+    CustomJobView MakeCustomJobView(World world, CustomJobDef def, int ownerFaction = -1)
     {
+        if (ownerFaction < 0) ownerFaction = FindTown(world, def.Town)?.Owner ?? -1;
         var duties = new List<CustomDutyView>(def.Duties.Count);
         foreach (var d in def.Duties)
-            duties.Add(new CustomDutyView(d.Kind, d.Site, d.Offer, DutyLabel(world, d)));
+            duties.Add(new CustomDutyView(d.Kind, d.Site, d.Offer, DutyLabel(world, d, ownerFaction)));
         return new CustomJobView(def.Id, def.Name, def.Capacity, def.GuardClass, def.EffectiveGuardClass,
             def.StewardFills, CustomJobDailyWage(def), duties);
     }
 
     List<CustomJobView> TownCustomJobViews(World world, TownState state)
     {
+        int ownerFaction = FindTown(world, state.Key)?.Owner ?? -1;
         var list = new List<CustomJobView>();
         foreach (var def in _customJobs.Values)
-            if (def.Town == state.Key) list.Add(MakeCustomJobView(world, def));
+            if (def.Town == state.Key) list.Add(MakeCustomJobView(world, def, ownerFaction));
         return list;
     }
 
@@ -1043,6 +1045,32 @@ public sealed partial class FiefdomSystem
             list.Add(new CustomDutyOption(d.Kind, d.Site, 0, DutyLabel(world, d)));
         }
         list.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Label, b.Label));
+
+        // Add living player-faction people (controllable squad members first, then town residents) for Bodyguard duties.
+        var bgPeople = new List<(bool IsSquad, string Label, string Site)>();
+        var table = world.Characters;
+        for (int s = 0; s < table.HighWater; s++)
+        {
+            if (!table.Next[s].Alive || table.Cold(s) is not { Medical.Dead: false, IsImprisoned: false, SlaveState: 0 } cc) continue;
+            if (cc.Faction != town.Owner || SquadRegistry.IsAnimal(cc) || cc.LastingId.IsNone) continue;
+            ulong lid = cc.LastingId.Value;
+            if (lid == 0) continue;
+            string site = lid.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (!seen.Add($"{(int)CustomDutyKind.Bodyguard}|{site}|0")) continue;
+            bool isSquad = world.Squads.Find(cc.SquadId) is { Independent: false };
+            string roleNote = isSquad ? "squad" : "resident";
+            string label = $"Bodyguard: {WindowDisplayName(lid, cc.Name)} ({roleNote})";
+            bgPeople.Add((isSquad, label, site));
+        }
+        bgPeople.Sort(static (a, b) =>
+        {
+            if (a.IsSquad != b.IsSquad) return a.IsSquad ? -1 : 1;
+            int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.Label, b.Label);
+            return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.Site, b.Site);
+        });
+        foreach (var p in bgPeople)
+            list.Add(new CustomDutyOption(CustomDutyKind.Bodyguard, p.Site, 0, p.Label));
+
         return list;
     }
 
@@ -1058,10 +1086,12 @@ public sealed partial class FiefdomSystem
                 new("engineer", "Copy: Town Engineer"),
                 new("farmer", "Copy: Town Farmer (All farms + Haul)"),
                 new("steward", "Copy: Town Steward"),
+                new("bodyguard", "Bodyguard (First Aid + Rescue)"),
             }
             : new List<CustomJobBaseline>
             {
                 new("", "Blank (no duties)"),
+                new("bodyguard", "Bodyguard (First Aid + Rescue)"),
                 new("warden", "Prison Warden (Captain + Jailor + Town Guard)"),
                 new("porter", "Copy: Town Porter"),
                 new("jailor", "Copy: Town Jailor"),
@@ -1748,15 +1778,15 @@ public sealed partial class FiefdomSystem
                 });
             }
             string where = def.Duties.Count == 0 ? "no duties yet"
-                : def.Duties.Count == 1 ? DutyLabel(world, def.Duties[0])
-                : $"{DutyLabel(world, def.Duties[0])} +{def.Duties.Count - 1}";
+                : def.Duties.Count == 1 ? DutyLabel(world, def.Duties[0], town.Owner)
+                : $"{DutyLabel(world, def.Duties[0], town.Owner)} +{def.Duties.Count - 1}";
             lines.Add(new WorkLine(lineKey, def.Name, where, PostKind.CustomJob,
                 def.Capacity == 0 ? int.MaxValue : def.Capacity, hours, holders, [], Goods.None)
             {
                 TitleKey = CustomJobTitleKey(def.Id),
                 UniformKey = lineKey,
                 Uniform = UniformNames(state.JobUniforms.GetValueOrDefault(lineKey)),
-                CustomJob = MakeCustomJobView(world, def),
+                CustomJob = MakeCustomJobView(world, def, town.Owner),
             });
         }
         if (_lineSexRules.Count > 0 || state.HiddenLines.Count > 0)

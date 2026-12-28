@@ -148,6 +148,12 @@ public sealed partial class FiefdomSystem : IChooserOwner
     readonly Dictionary<ulong, long> _merchantWalkRetry = [];
 
     /// <summary>
+    /// Merchants currently yielding their counter post to fetch or buy food (rebuilt serially in <see cref="StepMerchants"/> so
+    /// <see cref="MerchantJob.CanRun"/> can read it safely during the parallel think phase).
+    /// </summary>
+    readonly HashSet<ulong> _merchantFoodBreak = [];
+
+    /// <summary>
     /// The town-stock goods each merchant carries for their shop, by lasting id, then item record and units (saved). Only these go into shop stock,
     /// so a merchant never sells their own belongings.
     /// </summary>
@@ -812,7 +818,7 @@ public sealed partial class FiefdomSystem : IChooserOwner
 
     /// <summary>
     /// The serial part of the merchant's system: keeps merchant squads and faction shops in sync, runs trickle-in outside restocking, plans
-    /// optional town-surplus wholesale pickups, and completes merchant walks.
+    /// optional town-surplus wholesale pickups, yields hungry shopkeepers so they leave their spot to get food, and completes merchant walks.
     /// </summary>
     void StepMerchants(World world)
     {
@@ -820,12 +826,37 @@ public sealed partial class FiefdomSystem : IChooserOwner
         StepTrickle(world);
         PlanRestocks(world);
         RefreshCounterSpots(world);
+        _merchantFoodBreak.Clear();
+        double now = world.GameHours;
         var table = world.Characters;
         foreach (var (id, holder) in _holders)
         {
             if (!IsMerchant(world, holder)) continue;
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || table.Cold(slot) is not { } cold) continue;
+
+            bool needsFoodBreak = _npcMealWalks.ContainsKey(id)
+                || (_pay.TryGetValue(id, out var mpay) && mpay.Eating);
+            if (!needsFoodBreak && !IsRobot(cold)
+                && cold.Medical is { Dead: false, Incapacitated: false, Crawling: false, Fed: <= 0, Hunger: < LocalMealBuyHunger }
+                && cold.Inventory is { } minv && CountEdibleFoodUnitsAnywhere(cold, minv) == 0
+                && !cold.InCombat && !cold.Fleeing && !cold.IsImprisoned && cold.SlaveState == 0 && cold.CarriedBy.IsNone
+                && FindTown(world, holder.Town) is { } mtown)
+            {
+                needsFoodBreak = CanMerchantAcquireFoodNow(world, mtown, TownOf(holder.Town), id, cold, minv, now);
+            }
+
+            if (needsFoodBreak)
+            {
+                _merchantFoodBreak.Add(id);
+                _trips.Remove(id);
+                if (cold.Running is { Row: (TaskType)MerchantRow })
+                {
+                    TaskStart.End(world, slot, TaskEnd.Stopped);
+                    DecisionSystem.Request(world, slot);
+                }
+                continue;
+            }
 
             if (!_trips.TryGetValue(id, out string? target))
             {
@@ -1124,6 +1155,7 @@ public sealed partial class FiefdomSystem : IChooserOwner
         {
             var cold = world.Characters.Cold(slot);
             if (cold is null || k >= cold.Jobs.Count || cold.Jobs[k].Site is not { } counter) return DecisionCheck.No("no counter");
+            if (!cold.LastingId.IsNone && owner._merchantFoodBreak.Contains(cold.LastingId.Value)) return DecisionCheck.No("getting food");
             if (world.Buildings.Find(counter) is not { Complete: true }) return DecisionCheck.No("counter gone");
             bool cooling = !cold.LastingId.IsNone && owner._merchantWalkRetry.TryGetValue(cold.LastingId.Value, out long retryTick) && world.Tick < retryTick;
             bool needsWalk = !cooling && (owner.CarriesFor(cold, counter) || owner._restockFrom.ContainsKey(counter) || owner.FarFromCounter(world, slot, counter));

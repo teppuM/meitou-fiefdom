@@ -844,6 +844,7 @@ public sealed partial class FiefdomSystem
             CaravanVisits(world, town, state);
         }
         StepCaravanTrade(world);
+        EnsureBodyguardTargetLastingIds(world);
         PayOutsideIncome(world);
         StepPosts(world);
         StepMerchants(world);

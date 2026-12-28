@@ -165,7 +165,8 @@ public sealed partial class FiefdomSystem
     bool CarriesKitOnDuty(ulong id) => IsGuard(id) || _caravanGuards.ContainsKey(id) || _traders.ContainsKey(id)
         || _patrolLeaders.ContainsKey(id) || _roadGuards.ContainsKey(id)
         || _handlers.ContainsKey(id) || HasCustomDuty(id, CustomDutyKind.BeastHandler)
-        || IsGuardClassCustomHolder(id) || HasCustomDuty(id, CustomDutyKind.FirstAid);
+        || IsGuardClassCustomHolder(id) || HasCustomDuty(id, CustomDutyKind.FirstAid)
+        || HasCustomDuty(id, CustomDutyKind.Bodyguard);
 
     bool CharacterIsRobotById(World world, ulong id)
     {

@@ -455,7 +455,7 @@ public sealed partial class FiefdomSystem
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) continue;
             if (table.Cold(slot) is not { Medical: { Dead: false, Incapacitated: false } medical, Inventory: { } inv } cold || IsRobot(cold)) continue;
             if (medical.Fed > 0) continue;
-            int foodUnits = CountFoodUnitsAnywhere(inv);
+            int foodUnits = CountEdibleFoodUnitsAnywhere(cold, inv);
             bool gunner = IsTurretGunner(world, id, cold);
             bool needsMeal = gunner
                 ? (foodUnits == 0 && medical.Hunger < 2.55f) || (foodUnits < 2 && medical.Hunger < 2.45f)
@@ -474,7 +474,7 @@ public sealed partial class FiefdomSystem
         {
             if (!table.Next[s].Alive || table.Cold(s) is not { IsImprisoned: true, InWhat: { } cageId } pc || pc.Faction == town.Owner || IsRobot(pc)) continue;
             if (pc.Medical is not { Dead: false } med || med.Fed > 0 || med.Hunger >= prisonThreshold) continue;
-            if (pc.Inventory is not { } pinv || HasFoodAnywhere(pinv)) continue;
+            if (pc.Inventory is not { } pinv || HasEdibleFoodAnywhere(pc, pinv)) continue;
             if (CageBuildingOf(world, cageId) is not { Complete: true, Destroyed: false } cageSite
                 || cageSite.Owner != town.Owner || TownOf(world, cageSite) != town.Number || !CageAllowed(world, cageId)) continue;
             var cid = table.IdOf(s);

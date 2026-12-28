@@ -345,7 +345,8 @@ public sealed partial class FiefdomSystem : IStorageFilter, IStoragePriority, ID
         || (_activeConvoyEscorts.Count > 0 && _activeConvoyEscorts.Contains(lastingId))
         || (_activeConvoyAnimals.Count > 0 && _activeConvoyAnimals.Contains(lastingId))
         || IsCaptiveInTransit(lastingId)
-        || _relocations.ContainsKey(lastingId);
+        || _relocations.ContainsKey(lastingId)
+        || HasCustomDuty(lastingId, CustomDutyKind.Bodyguard);
 
     /// <summary>
     /// Maps every live mobile Fiefdom character (patrols, caravans, pack/caravan-guard animals, prisoner convoy escorts, in-transit captives,
@@ -354,7 +355,8 @@ public sealed partial class FiefdomSystem : IStorageFilter, IStoragePriority, ID
     internal Dictionary<CharacterId, int> BuildMapMobileMap(World world)
     {
         if (_patrolLeaders.Count == 0 && _roadGuards.Count == 0 && _traders.Count == 0 && _caravanGuards.Count == 0
-            && _animals.Count == 0 && _activeConvoyEscorts.Count == 0 && _activeConvoyAnimals.Count == 0 && _inTransitCaptives.Count == 0 && _relocations.Count == 0)
+            && _animals.Count == 0 && _activeConvoyEscorts.Count == 0 && _activeConvoyAnimals.Count == 0 && _inTransitCaptives.Count == 0
+            && _relocations.Count == 0 && _customJobHolders.Count == 0)
             return [];
 
         var map = new Dictionary<CharacterId, int>();
@@ -389,6 +391,9 @@ public sealed partial class FiefdomSystem : IStorageFilter, IStoragePriority, ID
             foreach (var cap in cv.Captives)
                 if (cap.CaptiveId != 0 && !cap.Delivered) AddMobile(cap.CaptiveId, cv.OriginTown);
         foreach (var (id, rel) in _relocations) AddMobile(id, rel.OriginTown);
+        foreach (var (id, _) in _customJobHolders)
+            if (HasCustomDuty(id, CustomDutyKind.Bodyguard) && _residents.TryGetValue(id, out var bgRes))
+                AddMobile(id, bgRes.Town);
         return map;
     }
 

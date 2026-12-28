@@ -35,10 +35,12 @@ public enum CustomDutyKind : byte
     Rest = 24,
     Butcher = 25,
     Incinerate = 26,
+    Bodyguard = 27,
 }
 
 /// <summary>
-/// One entry in a custom job's ordered priority list. Town-wide duties leave <see cref="Site"/> empty; building duties name the target site ID.
+/// One entry in a custom job's ordered priority list. Town-wide duties leave <see cref="Site"/> empty; building duties name the target site ID;
+/// character-targeted duties (<see cref="CustomDutyKind.Bodyguard"/>) store the protected character's stable lasting ID.
 /// </summary>
 public sealed record CustomDuty(CustomDutyKind Kind, string Site = "", int Offer = 0)
 {
@@ -49,6 +51,11 @@ public sealed record CustomDuty(CustomDutyKind Kind, string Site = "", int Offer
         or CustomDutyKind.StandPost or CustomDutyKind.HaulStorage or CustomDutyKind.ModOffer;
 
     /// <summary>
+    /// Whether this duty targets a specific character (stored by stable lasting ID in <see cref="Site"/>).
+    /// </summary>
+    public bool NeedsCharacter => Kind == CustomDutyKind.Bodyguard;
+
+    /// <summary>
     /// Whether this duty is a native Kenshi perma-job synced onto the character's job list while on shift.
     /// </summary>
     public bool IsNativePermaJob => Kind is CustomDutyKind.FirstAid or CustomDutyKind.Robotics or CustomDutyKind.Rescue
@@ -56,7 +63,7 @@ public sealed record CustomDuty(CustomDutyKind Kind, string Site = "", int Offer
         or CustomDutyKind.HaulStorage or CustomDutyKind.ModOffer
         or CustomDutyKind.HaulAllStorage or CustomDutyKind.FillWorkstations
         or CustomDutyKind.TownResearch or CustomDutyKind.TownMining or CustomDutyKind.TownFarming
-        or CustomDutyKind.Rest;
+        or CustomDutyKind.Rest or CustomDutyKind.Bodyguard;
 
     /// <summary>
     /// Whether this duty makes a custom job Guard-class (barracks housing, guard wage, kit carrying, muster participation).

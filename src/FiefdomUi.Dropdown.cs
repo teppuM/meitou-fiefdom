@@ -772,6 +772,14 @@ sealed partial class FiefdomUi
                     for (int i = 0; i < tv.CustomDutyOptions.Count; i++)
                     {
                         var opt = tv.CustomDutyOptions[i];
+                        if (opt.Kind != CustomDutyKind.Bodyguard) continue;
+                        bool has = cj.Duties.Any(d => d.Kind == opt.Kind && d.Site == opt.Site && d.Offer == opt.Offer);
+                        list.Add(new DropdownOption($"opt:{i}", opt.Label, has ? "Already added" : "", Group: "Bodyguard (specific person)", Selected: has));
+                    }
+                    for (int i = 0; i < tv.CustomDutyOptions.Count; i++)
+                    {
+                        var opt = tv.CustomDutyOptions[i];
+                        if (opt.Kind == CustomDutyKind.Bodyguard) continue;
                         bool has = cj.Duties.Any(d => d.Kind == opt.Kind && d.Site == opt.Site && d.Offer == opt.Offer);
                         list.Add(new DropdownOption($"opt:{i}", opt.Label, has ? "Already added" : "", Group: "Town buildings & posts", Selected: has));
                     }

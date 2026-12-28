@@ -670,6 +670,7 @@ public sealed partial class FiefdomSystem
                 ulong glid = cold.LastingId.IsNone ? 0 : cold.LastingId.Value;
                 if (!cold.CarriedBy.IsNone || held.Next[s].Task == (byte)CharacterTask.Treat || _hunts.ContainsKey(m)
                     || (glid != 0 && IsInPrisonerConvoy(glid))
+                    || (glid != 0 && HasActiveBodyguardDuty(world, glid, out _))
                     || (glid != 0 && _bedHealing.ContainsKey(glid) && TooHurtToMuster(cold)))
                     continue;
                 if (glid != 0 && FiefdomApi.DecisionHooks.Length > 0)
@@ -752,12 +753,13 @@ public sealed partial class FiefdomSystem
                 }
                 ulong glid = cold.LastingId.IsNone ? 0 : cold.LastingId.Value;
                 bool onConvoy = glid != 0 && IsInPrisonerConvoy(glid);
+                bool onBodyguard = glid != 0 && HasActiveBodyguardDuty(world, glid, out _);
                 bool tooHurtInBed = glid != 0 && _bedHealing.ContainsKey(glid) && TooHurtToMuster(cold);
                 if (cold.InCombat || cold.IsImprisoned || !cold.CarriedBy.IsNone
                     || charTable.Next[s].Task == (byte)CharacterTask.Treat || _hunts.ContainsKey(m)
-                    || onConvoy || tooHurtInBed)
+                    || onConvoy || onBodyguard || tooHurtInBed)
                 {
-                    (left ??= []).Add($"{cold.Name} ({(cold.InCombat ? "fighting" : cold.IsImprisoned ? "caged" : !cold.CarriedBy.IsNone ? "carried" : onConvoy ? "on convoy" : tooHurtInBed ? "badly hurt" : "busy")})");
+                    (left ??= []).Add($"{cold.Name} ({(cold.InCombat ? "fighting" : cold.IsImprisoned ? "caged" : !cold.CarriedBy.IsNone ? "carried" : onConvoy ? "on convoy" : onBodyguard ? "bodyguarding" : tooHurtInBed ? "badly hurt" : "busy")})");
                     continue;
                 }
                 if (glid != 0 && FiefdomApi.DecisionHooks.Length > 0)

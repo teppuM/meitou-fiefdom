@@ -87,6 +87,12 @@ public sealed partial class FiefdomSystem
         CustomDutyKind.HaulAllStorage,
     ];
 
+    static readonly CustomDutyKind[] s_bodyguardBaselineDuties =
+    [
+        CustomDutyKind.FirstAid,
+        CustomDutyKind.Rescue,
+    ];
+
     static readonly CustomDutyKind[] s_gateGuardDuties =
     [
         CustomDutyKind.GuardGate,
@@ -153,6 +159,10 @@ public sealed partial class FiefdomSystem
                 return true;
             case "farmer":
                 duties = s_farmerBaselineDuties;
+                return true;
+            case "bodyguard":
+                duties = s_bodyguardBaselineDuties;
+                guardClass = true;
                 return true;
             default:
                 duties = [];

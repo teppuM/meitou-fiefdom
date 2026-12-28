@@ -2029,12 +2029,12 @@ public sealed partial class FiefdomSystem
             bool chungry = TooHungry(cold!, cpay, r!.Name);
             bool con = OnShiftFor(world, id, holder.Shift, cnow, !chungry) && !chungry && !StoppedUnpaid(id, cpay.Unpaid);
             var cjob = new GivenJob(PermaJobs.JobOf(kind.Task) ?? kind.Task, "");
-            bool chad = Has(cold!, cjob);
+            bool chad = Has(world, cold!, cjob);
             if (con && chad) cpay.Worked |= ShiftWorkedBit(holder.Shift, cnow);
             _wanted.Clear();
             if (con) _wanted.Add((cjob, kind.Task));
             KeepJobs(world, id, c, cold!);
-            bool chas = Has(cold!, cjob);
+            bool chas = Has(world, cold!, cjob);
             if (con && !_npcMealWalks.ContainsKey(id) && ((!chad && chas) || (!InCivilianBedHours(world) && cold!.OrderQueue.Front is { Row: TaskType.UseBed })))
                 WakeForDuty(world, c, slot, cold!, id);
             return;
@@ -2055,13 +2055,13 @@ public sealed partial class FiefdomSystem
         bool hungry = TooHungry(cold!, pay, r!.Name);
         bool on = OnShiftFor(world, id, holder.Shift, now, !hungry) && !hungry && !StoppedUnpaid(id, pay.Unpaid);
         var own = new GivenJob(post.Job, holder.Site);
-        bool had = Has(cold!, own);
+        bool had = Has(world, cold!, own);
         if (on && had) pay.Worked |= ShiftWorkedBit(holder.Shift, now);
 
         WantedJobs(world, town.Number, post, on, id);
         OrderMachineFillsBeforeStorage(world);
         KeepJobs(world, id, c, cold!);
-        bool has = Has(cold!, own);
+        bool has = Has(world, cold!, own);
         if (on && !_npcMealWalks.ContainsKey(id) && ((!had && has) || (!InCivilianBedHours(world) && cold!.OrderQueue.Front is { Row: TaskType.UseBed })))
             WakeForDuty(world, c, slot, cold!, id);
         if (on && !had && has) Log($"{r.Name}: on shift at the {NameOf(post)} ({Names.Of(holder.Shift)}), jobs {cold!.Jobs.Count}");
@@ -2259,11 +2259,44 @@ public sealed partial class FiefdomSystem
                 given.RemoveAt(i);
             }
 
-        // Sweep any orphaned vanilla workstation/hauling/turret jobs on a Fiefdom resident not in _wanted
+        // Sweep any orphaned vanilla workstation/hauling/turret/bodyguard jobs on a Fiefdom resident not in _wanted
         // (leaving other mods' offered jobs and Fiefdom's custom rows untouched).
+        bool isIndependentBase = world.Squads.Find(cold.SquadId) is { Independent: true };
+        HashSet<CharacterId>? keptFollowTargets = null;
         for (int i = cold.Jobs.Count - 1; i >= 0; i--)
         {
             var j = cold.Jobs[i];
+            if (j.Type is TaskType.Bodyguard or TaskType.StayCloseToTarget && isIndependentBase)
+            {
+                bool wantedBg = false;
+                if (!j.Character.IsNone)
+                {
+                    for (int wi = 0; wi < _wanted.Count; wi++)
+                    {
+                        var wj = _wanted[wi].Job;
+                        if (wj.Type == TaskType.Bodyguard
+                            && ulong.TryParse(wj.Site, out ulong wlid) && wlid != 0
+                            && world.LastingIds.Find(new LastingId(wlid)) == j.Character)
+                        {
+                            wantedBg = true;
+                            break;
+                        }
+                    }
+                }
+                if (wantedBg && j.Type == TaskType.StayCloseToTarget)
+                {
+                    keptFollowTargets ??= [];
+                    if (!keptFollowTargets.Add(j.Character)) wantedBg = false;
+                }
+                if (!wantedBg)
+                {
+                    if (cold.Running is { Row: TaskType.Bodyguard or TaskType.StayCloseToTarget } && world.Characters.TryResolveNext(c, out int bgSlot))
+                        TaskStart.End(world, bgSlot, TaskEnd.Stopped);
+                    cold.FollowOrder = CharacterId.None;
+                    SendProductionForChar(world, c, new RemoveJob(c, i) { Tick = world.Tick });
+                }
+                continue;
+            }
             if (j.Type is not (TaskType.OperateMachinery or TaskType.OperateAutomaticMachinery
                 or TaskType.OperateStorage or TaskType.ManATurretPlayerJob))
                 continue;
@@ -2298,15 +2331,15 @@ public sealed partial class FiefdomSystem
 
         foreach (var (job, order) in _wanted)
         {
-            if (Has(cold, job) || HoldsOthers(cold, job, given)) continue;
+            if (Has(world, cold, job) || HoldsOthers(cold, job, given)) continue;
             Give(world, c, cold, job, order);
-            if (!Has(cold, job)) continue;
+            if (!Has(world, cold, job)) continue;
             given ??= _given[id] = [];
             if (!given.Contains(job)) given.Add(job);
             if (order == TaskType.OperateAutomaticMachinery)
             {
                 var comp = new GivenJob(TaskType.OperateStorage, job.Site);
-                if (IsWanted(comp) && Has(cold, comp) && !given.Contains(comp)) given.Add(comp);
+                if (IsWanted(comp) && Has(world, cold, comp) && !given.Contains(comp)) given.Add(comp);
             }
         }
 
@@ -2339,7 +2372,7 @@ public sealed partial class FiefdomSystem
         int top = -1;
         foreach (var j in cold.Jobs)
         {
-            int r = RankOf(j, given);
+            int r = RankOf(world, j, given);
             _ranks.Add(r);
             if (r < 0) continue;
             if (r < top) sorted = false;
@@ -2365,15 +2398,20 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// A job's place for <see cref="KeepOrder"/>: a duty row's rank, or a wanted job Fiefdom gave at its place in <see cref="_wanted"/>; -1 else.
     /// </summary>
-    int RankOf(PermaJob j, List<GivenJob>? given)
+    int RankOf(World world, PermaJob j, List<GivenJob>? given)
     {
         foreach (var (row, rank) in _rowRanks)
             if (j.Type == (TaskType)row) return rank;
         if (given is null) return -1;
         for (int w = 0; w < _wanted.Count; w++)
         {
-            if (!IsJob(j, _wanted[w].Job)) continue;
-            return given.Contains(_wanted[w].Job) ? w * 64 + 63 : -1;
+            var wj = _wanted[w].Job;
+            if (IsJob(world, j, wj))
+                return given.Contains(wj) ? (wj.Type == TaskType.Bodyguard ? w * 64 + 62 : w * 64 + 63) : -1;
+            if (j.Type == TaskType.StayCloseToTarget && wj.Type == TaskType.Bodyguard
+                && !j.Character.IsNone && ulong.TryParse(wj.Site, out ulong wlid) && wlid != 0
+                && world.LastingIds.Find(new LastingId(wlid)) == j.Character)
+                return given.Contains(wj) ? w * 64 + 63 : -1;
         }
         return -1;
     }
@@ -2463,12 +2501,21 @@ public sealed partial class FiefdomSystem
             }
             if (_holders.ContainsKey(id)) continue;
             bool isIndependent = world.Squads.Find(cold.SquadId) is { Independent: true };
+            bool isRoadEscort = _caravanGuards.ContainsKey(id) || _roadGuards.ContainsKey(id) || IsInPrisonerConvoy(id);
             for (int i = cold.Jobs.Count - 1; i >= 0; i--)
             {
                 var j = cold.Jobs[i];
                 if (isIndependent && JobOffers.Of((int)j.Type) is not null)
                 {
                     RemoveHijackedOfferJob(world, c, cold, i, j);
+                    continue;
+                }
+                if (isIndependent && !isRoadEscort && j.Type is TaskType.Bodyguard or TaskType.StayCloseToTarget)
+                {
+                    if (cold.Running is { Row: TaskType.Bodyguard or TaskType.StayCloseToTarget })
+                        TaskStart.End(world, slot, TaskEnd.Stopped);
+                    cold.FollowOrder = CharacterId.None;
+                    SendProductionForChar(world, c, new RemoveJob(c, i) { Tick = world.Tick });
                     continue;
                 }
                 if (IsDutyJob(j))
@@ -2536,18 +2583,26 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// Whether the job list holds <paramref name="job"/>.
     /// </summary>
-    static bool Has(CharacterCold cold, GivenJob job)
+    static bool Has(World world, CharacterCold cold, GivenJob job)
     {
         foreach (var j in cold.Jobs)
-            if (IsJob(j, job)) return true;
+            if (IsJob(world, j, job)) return true;
         return false;
     }
 
     /// <summary>
     /// The one way to tell whether a job on a character's list is <paramref name="job"/>: the engine stores an untargeted job (Engineer, Medic,
-    /// Robotics, Rescue) with no building (null) where Fiefdom's records hold "", so never compare <c>Site</c> with == directly.
+    /// Robotics, Rescue) with no building (null) where Fiefdom's records hold "", and a <see cref="TaskType.Bodyguard"/> job with
+    /// <see cref="PermaJob.Character"/> where Fiefdom stores the target's lasting ID in <see cref="GivenJob.Site"/>.
     /// </summary>
-    static bool IsJob(PermaJob j, GivenJob job) => j.Type == job.Type && (j.Site ?? "") == job.Site;
+    static bool IsJob(World world, PermaJob j, GivenJob job)
+    {
+        if (j.Type != job.Type) return false;
+        if (job.Type == TaskType.Bodyguard)
+            return !j.Character.IsNone && ulong.TryParse(job.Site, out ulong targetLid) && targetLid != 0
+                && world.LastingIds.Find(new LastingId(targetLid)) == j.Character;
+        return (j.Site ?? "") == job.Site;
+    }
 
     /// <summary>
     /// Whether <paramref name="j"/> is an untargeted job only Fiefdom gives a townsperson: a custom job's duty (Engineer, First Aid, Robotics,
@@ -2601,6 +2656,28 @@ public sealed partial class FiefdomSystem
                 DecisionSystem.Request(cold);
             }
         }
+        else if (order == TaskType.Bodyguard)
+        {
+            if (ulong.TryParse(job.Site, out ulong targetLid) && targetLid != 0)
+            {
+                var targetChar = world.LastingIds.Find(new LastingId(targetLid));
+                if (!targetChar.IsNone && targetChar != c && world.Characters.IsAlive(targetChar))
+                {
+                    SendProductionForChar(world, c, new AddOrderJob([c], TaskType.Bodyguard, targetChar) { Tick = world.Tick });
+                    // PermaJobs.Give appends StayCloseToTarget as an unchecked companion to Bodyguard; keep at most one per target.
+                    int seenFollow = 0;
+                    for (int i = 0; i < cold.Jobs.Count; i++)
+                        if (cold.Jobs[i].Type == TaskType.StayCloseToTarget && cold.Jobs[i].Character == targetChar)
+                            seenFollow++;
+                    for (int i = cold.Jobs.Count - 1; i >= 0 && seenFollow > 1; i--)
+                    {
+                        if (cold.Jobs[i].Type != TaskType.StayCloseToTarget || cold.Jobs[i].Character != targetChar) continue;
+                        SendProductionForChar(world, c, new RemoveJob(c, i) { Tick = world.Tick });
+                        seenFollow--;
+                    }
+                }
+            }
+        }
         else if (string.IsNullOrEmpty(job.Site))
             SendProductionForChar(world, c, new AddOrderJob([c], order, CharacterId.None) { Tick = world.Tick });
         else
@@ -2630,13 +2707,35 @@ public sealed partial class FiefdomSystem
     /// </summary>
     void TakeGiven(World world, CharacterId c, CharacterCold cold, GivenJob job)
     {
+        if (job.Type == TaskType.Bodyguard)
+        {
+            if (cold.Running is { Row: TaskType.Bodyguard or TaskType.StayCloseToTarget } && world.Characters.TryResolveNext(c, out int bgSlot))
+                TaskStart.End(world, bgSlot, TaskEnd.Stopped);
+            cold.FollowOrder = CharacterId.None;
+
+            CharacterId targetChar = ulong.TryParse(job.Site, out ulong targetLid) && targetLid != 0
+                ? world.LastingIds.Find(new LastingId(targetLid))
+                : CharacterId.None;
+            for (int i = cold.Jobs.Count - 1; i >= 0; i--)
+            {
+                var j = cold.Jobs[i];
+                if (j.Type is not (TaskType.Bodyguard or TaskType.StayCloseToTarget)) continue;
+                bool match = !targetChar.IsNone
+                    ? j.Character == targetChar
+                    : (j.Character.IsNone || !world.Characters.IsAlive(j.Character));
+                if (match)
+                    SendProductionForChar(world, c, new RemoveJob(c, i) { Tick = world.Tick });
+            }
+            return;
+        }
+
         if ((job.Type == (TaskType)MerchantRow || job.Type == (TaskType)IncinerateRow || job.Type == (TaskType)StandPostRow || job.Type == (TaskType)RestRow)
             && cold.Running is { } run && run.Row == job.Type && world.Characters.TryResolveNext(c, out int slot))
             TaskStart.End(world, slot, TaskEnd.Stopped);
 
         for (int i = cold.Jobs.Count - 1; i >= 0; i--)
         {
-            if (!IsJob(cold.Jobs[i], job)) continue;
+            if (!IsJob(world, cold.Jobs[i], job)) continue;
             SendProductionForChar(world, c, new RemoveJob(c, i) { Tick = world.Tick });
             if (job.Type == TaskType.FindAndRescueIfTheresBeds)
             {
