@@ -618,8 +618,13 @@ public sealed partial class FiefdomSystem
             || !tag.StartsWith(ShopTag, StringComparison.Ordinal))
             return null;
         if (!_residents.TryGetValue(lid, out var res) || res.Home.Length == 0) return null;
-        var homeSquad = HomeSquadOf(world, res.Home);
-        return homeSquad is { Dead: false, OwnPurse: true } && homeSquad.Id != currentSquad.Id ? homeSquad : null;
+        Squad? best = null;
+        foreach (var sq in HomeSquadsOf(world, res.Home))
+        {
+            if (sq.Dead || !sq.OwnPurse || sq.Id == currentSquad.Id || IsLentSquad(sq.Id)) continue;
+            if (best is null || sq.Money > best.Money) best = sq;
+        }
+        return best;
     }
 
     /// <summary>

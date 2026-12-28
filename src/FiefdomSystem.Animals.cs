@@ -186,23 +186,44 @@ public sealed partial class FiefdomSystem
         return total;
     }
 
-    /// <summary>Returns the town's autonomous animal squad, creating it on demand.</summary>
+    /// <summary>
+    /// Returns a non-lent autonomous town animal squad with room under the game's per-squad size limit, creating chunk 1
+    /// (<c>animals:&lt;town&gt;</c>) or an overflow chunk (<c>animals:&lt;town&gt;#2</c>, ...) when existing chunks are full.
+    /// </summary>
     Squad? AnimalSquad(World world, PlayerTown town, TownState state)
     {
-        string tag = AnimalTag + state.Key;
-        foreach (var sq in world.Squads.All)
-            if (!sq.Dead && sq.Faction == town.Owner && sq.ModTags.GetValueOrDefault(ModId) == tag)
-                return sq;
         if (_ai is null || _player is null) return null;
+        int maxSquad = MpBridge.MaxSquadSize(world, _data);
+        var existing = new List<Squad>();
+        bool hasChunk1 = false;
+        int maxChunk = 1;
+        foreach (var sq in world.Squads.All)
+        {
+            if (sq.Dead || sq.Faction != town.Owner || IsLentSquad(sq.Id)) continue;
+            if (!sq.ModTags.TryGetValue(ModId, out string? t)) continue;
+            if (ParseChunkedTag(t, AnimalTag, out int chunk) != state.Key) continue;
+            existing.Add(sq);
+            if (chunk == 1) hasChunk1 = true;
+            if (chunk > maxChunk) maxChunk = chunk;
+        }
+        existing.Sort(static (a, b) => a.Id.CompareTo(b.Id));
+        for (int i = 0; i < existing.Count; i++)
+        {
+            if (existing[i].Members.Count < maxSquad)
+            {
+                EnsureTownSquadPlayerFlags(world, existing[i], ownPurse: false, optionsKind: "animal");
+                return existing[i];
+            }
+        }
 
+        string tag = !hasChunk1 ? AnimalTag + state.Key : $"{AnimalTag}{state.Key}#{maxChunk + 1}";
         var center = Centre(town);
         var created = MpBridge.NewSquad(world, town.Owner, _data.Db, new Vector3(center.X, 0f, center.Y), "Fiefdom");
         if (created is null) return null;
         created.Name = $"{town.Name} animals";
         created.ModTags[ModId] = tag;
         SendAiForSquad(world, created, new SetSquadAutonomy(created.Id, true, Independent: true, Owner: ModId) { Tick = world.Tick });
-        _player.Inputs(world, [new SetSquadUncounted(created.Id, true, ModId) { Tick = world.Tick }]);
-        GiveTownSquadOptions(world, created, "animal");
+        EnsureTownSquadPlayerFlags(world, created, ownPurse: false, optionsKind: "animal");
         return created;
     }
 
@@ -1075,9 +1096,7 @@ public sealed partial class FiefdomSystem
         {
             if (squad.Dead || !IsHumanFaction(world, squad.Faction)) continue;
             if (!squad.ModTags.TryGetValue(ModId, out string? tag)) continue;
-            string? townKey = tag.StartsWith(AnimalTag, StringComparison.Ordinal)
-                ? tag[AnimalTag.Length..]
-                : TownOfRoadTag(tag);
+            string? townKey = ParseAnimalTown(tag) ?? TownOfRoadTag(tag);
             if (townKey is null || !_towns.ContainsKey(townKey)) continue;
 
             foreach (var member in squad.Members)

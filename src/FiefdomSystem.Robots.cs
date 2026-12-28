@@ -97,7 +97,7 @@ public sealed partial class FiefdomSystem
         {
             if (existing[i].Members.Count < maxSquad)
             {
-                GiveTownSquadOptions(world, existing[i], isGuard ? "guard" : "resident");
+                EnsureTownSquadPlayerFlags(world, existing[i], ownPurse: true, optionsKind: isGuard ? "guard" : "resident");
                 return existing[i];
             }
         }
@@ -112,12 +112,7 @@ public sealed partial class FiefdomSystem
         List<SimCommand> ai = [new SetSquadAutonomy(made.Id, true, Independent: true, Owner: ModId) { Tick = world.Tick }];
         if (_data.Db.Find(pkg) is not null) ai.Add(new ChangeAi(made.Id, pkg) { Tick = world.Tick });
         SendAiForSquad(world, made, ai);
-        _player.Inputs(world,
-        [
-            new SetSquadUncounted(made.Id, true, ModId) { Tick = world.Tick },
-            new SetSquadPurse(made.Id, true, ModId) { Tick = world.Tick },
-        ]);
-        GiveTownSquadOptions(world, made, isGuard ? "guard" : "resident");
+        EnsureTownSquadPlayerFlags(world, made, ownPurse: true, optionsKind: isGuard ? "guard" : "resident");
         Log($"{town.Name}: {(isGuard ? "robot guard" : "robot resident")} squad {made.Id} made ({made.ModTags[ModId]})");
         return made;
     }

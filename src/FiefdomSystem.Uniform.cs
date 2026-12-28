@@ -396,8 +396,8 @@ public sealed partial class FiefdomSystem
                 .ToList();
             foreach (var squad in AllGuardSquads(world, town))
             {
-                string homeId = squad.ModTags.TryGetValue(ModId, out string? tag) && tag.StartsWith(GuardTag, StringComparison.Ordinal)
-                    ? tag[GuardTag.Length..] : "";
+                string homeId = squad.ModTags.TryGetValue(ModId, out string? tag) && ParseGuardSite(tag) is { } parsedGuardSite
+                    ? parsedGuardSite : "";
                 var homeSite = FindSiteOrShell(world, homeId);
                 bool isBarracks = homeSite is not null && (_rules.GetValueOrDefault(homeId) & BuildingRule.Guards) != 0;
                 var guardSources = new List<(string Id, Inventory Stock)>();

@@ -132,6 +132,68 @@ public sealed partial class FiefdomSystem
         SendAiForSquad(world, squad, [command]);
 
     /// <summary>
+    /// Stamps a controlling seat of <paramref name="squad"/>'s faction onto each command and feeds them to <see cref="_player"/>.
+    /// Required in multiplayer (especially dedicated Free Clans servers where seat 0 has no active faction, so <c>SquadManagement.Apply</c>
+    /// drops seat-0 <c>SetSquadUncounted</c>, <c>SetSquadPurse</c>, and <c>SetSquadOptions</c> commands).
+    /// </summary>
+    void SendPlayerForSquad(World world, Squad squad, IReadOnlyList<SimCommand> commands)
+    {
+        if (_player is null || commands.Count == 0) return;
+        int seat = MpBridge.SeatIdForFaction(world, squad.Faction, squad.Id);
+        for (int i = 0; i < commands.Count; i++) MpBridge.SetCommandSeat(commands[i], seat);
+        _player.Inputs(world, commands);
+    }
+
+    void SendPlayerForSquad(World world, Squad squad, SimCommand command) =>
+        SendPlayerForSquad(world, squad, [command]);
+
+    /// <summary>
+    /// Ensures a non-lent Fiefdom town squad carries <see cref="Squad.Uncounted"/>, optional <see cref="Squad.OwnPurse"/>, and its town
+    /// <see cref="Squad.OwnOptions"/> via seat-stamped <see cref="_player"/> commands so dedicated Free Clans servers never drop them.
+    /// </summary>
+    void EnsureTownSquadPlayerFlags(World world, Squad squad, bool ownPurse, string optionsKind)
+    {
+        if (_player is null) return;
+        if (!IsLentSquad(squad.Id))
+        {
+            List<SimCommand>? cmds = null;
+            if (!squad.Uncounted)
+                (cmds ??= []).Add(new SetSquadUncounted(squad.Id, true, ModId) { Tick = world.Tick });
+            if (ownPurse && !squad.OwnPurse)
+                (cmds ??= []).Add(new SetSquadPurse(squad.Id, true, ModId) { Tick = world.Tick });
+            if (cmds is not null)
+                SendPlayerForSquad(world, squad, cmds);
+        }
+        GiveTownSquadOptions(world, squad, optionsKind);
+    }
+
+    /// <summary>
+    /// Parses a Fiefdom squad tag that may carry an overflow chunk suffix (<c>prefix&lt;key&gt;</c> for chunk 1, <c>prefix&lt;key&gt;#2</c>
+    /// for chunk 2, etc.). Returns the base key without any chunk suffix, or null when <paramref name="tag"/> does not match
+    /// <paramref name="prefix"/>.
+    /// </summary>
+    internal static string? ParseChunkedTag(string tag, string prefix, out int chunk)
+    {
+        chunk = 1;
+        if (!tag.StartsWith(prefix, StringComparison.Ordinal)) return null;
+        string rest = tag[prefix.Length..];
+        int hash = rest.LastIndexOf('#');
+        if (hash > 0
+            && int.TryParse(rest.AsSpan(hash + 1), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out int parsed)
+            && parsed >= 2)
+        {
+            chunk = parsed;
+            return rest[..hash];
+        }
+        return rest.Length > 0 ? rest : null;
+    }
+
+    internal static string? ParseHomeSite(string tag) => ParseChunkedTag(tag, HomeTag, out _);
+    internal static string? ParseGuardSite(string tag) => ParseChunkedTag(tag, GuardTag, out _);
+    internal static string? ParseAnimalTown(string tag) => ParseChunkedTag(tag, AnimalTag, out _);
+
+    /// <summary>
     /// Stamps a controlling seat of <paramref name="squad"/>'s faction onto <paramref name="command"/> and feeds it to <see cref="_trade"/>.
     /// Required in multiplayer because <c>TradeSystem.SetShop</c> checks <c>squad.Faction == seat.Faction.Index</c>.
     /// </summary>

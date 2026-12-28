@@ -319,6 +319,7 @@ public sealed partial class FiefdomSystem
         byte task = table.Next[slot].Task;
         if (dist <= 16f && task == (byte)CharacterTask.Idle)
         {
+            cold.PathFailed = false;
             table.Next[slot].Yaw = outYaw;
         }
         else if (dist > 16f && task == (byte)CharacterTask.Idle
@@ -355,6 +356,7 @@ public sealed partial class FiefdomSystem
         }
 
         var goal = waypoints[step].Pos;
+        if (world.Characters.Cold(slot) is { } pcold) pcold.PathFailed = false;
         if (world.GiveOrder(c, TaskType.MoveCusOrdered, point: goal).Verdict == OrderVerdict.Run)
             _patrolWalks[id] = goal;
     }

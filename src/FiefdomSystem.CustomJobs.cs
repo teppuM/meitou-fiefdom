@@ -2600,6 +2600,17 @@ public sealed partial class FiefdomSystem
                 }
                 if (rank < EffectiveGatePlaces(res.Town, gateSiteId))
                 {
+                    if (world.Tick % 150 == 0)
+                    {
+                        bool? fightRef = _customFightCache.TryGetValue(res.Town, out bool cachedFight) ? cachedFight : null;
+                        if (TryUnstuckGuard(world, town, id, c, slot, cold, res.Home, gateSiteId)) return;
+                        if (HandleGuardWeatherShelter(world, town, TownOf(res.Town), id, c, slot, cold, res.Home, ref fightRef, isGateGuard: true))
+                        {
+                            if (fightRef is { } fval) _customFightCache[res.Town] = fval;
+                            return;
+                        }
+                        if (fightRef is { } fval2) _customFightCache[res.Town] = fval2;
+                    }
                     var (spot, outYaw) = (world.Tick % 150 == 0 || !_gatePostActive.TryGetValue(id, out var existing))
                         ? ComputeGateRankPost(world, town, gateSite, rank)
                         : existing;
@@ -2613,7 +2624,17 @@ public sealed partial class FiefdomSystem
         }
 
         if (hasPatrol && on && !busy && world.Tick % 120 == 0)
+        {
+            bool? fightRef = _customFightCache.TryGetValue(res.Town, out bool cachedFight) ? cachedFight : null;
+            if (TryUnstuckGuard(world, town, id, c, slot, cold, res.Home)) return;
+            if (HandleGuardWeatherShelter(world, town, TownOf(res.Town), id, c, slot, cold, res.Home, ref fightRef, isGateGuard: false))
+            {
+                if (fightRef is { } fval) _customFightCache[res.Town] = fval;
+                return;
+            }
+            if (fightRef is { } fval2) _customFightCache[res.Town] = fval2;
             StepUnifiedPatrolWalk(world, town, id, c, slot, useStepCounter: false);
+        }
     }
 
     static (Vector3 Spot, float OutYaw) ComputeGateRankPost(World world, PlayerTown town, BuildSite gateSite, int rank)

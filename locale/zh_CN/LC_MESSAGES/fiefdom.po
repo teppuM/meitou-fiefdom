@@ -5765,3 +5765,174 @@ msgstr "只拿走绷带和食物等物品，留下武器与护甲"
 
 msgid "take non-gear items from fallen attackers"
 msgstr "拿走倒下袭击者身上的非装备物品"
+
+msgid "CASH"
+msgstr "现金"
+
+msgid "ACTIONS"
+msgstr "操作"
+
+msgid "Stats"
+msgstr "属性"
+
+msgid "Open full stats and cash sheet for this resident"
+msgstr "打开该居民的完整属性与现金面板"
+
+msgid "Move v"
+msgstr "迁移 v"
+
+msgid "Rejoin"
+msgstr "归队"
+
+msgid "Back to People"
+msgstr "返回居民列表"
+
+msgid "Next >"
+msgstr "下一个 >"
+
+msgid "< Prev"
+msgstr "< 上一个"
+
+msgid "Cash available:"
+msgstr "可用现金："
+
+msgid "Stats are unavailable while this resident's area is unloaded. Move closer or wait for their zone to load."
+msgstr "该居民所在区域尚未加载，暂时无法查看属性。请靠近或等待区域加载。"
+
+msgid "ATTRIBUTES & ATHLETIC"
+msgstr "基础属性与运动"
+
+msgid "MELEE & WEAPONS"
+msgstr "近战与武器"
+
+msgid "RANGED & STEALTH"
+msgstr "远程与潜行"
+
+msgid "MEDICAL, SCIENCE & TRADES"
+msgstr "医疗、科技与工艺"
+
+msgid "Strength"
+msgstr "力量"
+
+msgid "Toughness"
+msgstr "韧性"
+
+msgid "Dexterity"
+msgstr "敏捷"
+
+msgid "Perception"
+msgstr "感知"
+
+msgid "Athletics"
+msgstr "运动"
+
+msgid "Swimming"
+msgstr "游泳"
+
+msgid "Dodge"
+msgstr "闪避"
+
+msgid "Melee Attack"
+msgstr "近战攻击"
+
+msgid "Melee Defense"
+msgstr "近战防御"
+
+msgid "Martial Arts"
+msgstr "武术"
+
+msgid "Katanas"
+msgstr "武士刀"
+
+msgid "Sabres"
+msgstr "军刀"
+
+msgid "Hackers"
+msgstr "重刃"
+
+msgid "Heavy Weapons"
+msgstr "重武器"
+
+msgid "Blunt"
+msgstr "钝器"
+
+msgid "Polearms"
+msgstr "长柄武器"
+
+msgid "Turrets"
+msgstr "炮台"
+
+msgid "Crossbows"
+msgstr "弩"
+
+msgid "Precision Shooting"
+msgstr "精准射击"
+
+msgid "Stealth"
+msgstr "潜行"
+
+msgid "Lockpicking"
+msgstr "开锁"
+
+msgid "Thieving"
+msgstr "偷窃"
+
+msgid "Assassination"
+msgstr "暗杀"
+
+msgid "Field Medic"
+msgstr "医疗"
+
+msgid "Science"
+msgstr "科学"
+
+msgid "Engineering"
+msgstr "工程"
+
+msgid "Farming"
+msgstr "耕作"
+
+msgid "Cooking"
+msgstr "烹饪"
+
+msgid "Labouring"
+msgstr "劳作"
+
+msgid "Weapon Smith"
+msgstr "武器锻造"
+
+msgid "Armor Smith"
+msgstr "护甲锻造"
+
+msgid "Crossbow Smith"
+msgstr "制弩"
+
+msgid "Purse unavailable while unloaded"
+msgstr "区域未加载，暂时无法查看钱包"
+
+msgid "No personal or squad purse"
+msgstr "无个人或小队钱包"
+
+msgid "Shop counter purse: c.{1} | Household purse (shared): c.{2}"
+msgstr "柜台钱袋：c.{1} | 家庭钱袋（共用）：c.{2}"
+
+msgid "Shop counter purse: c.{1}"
+msgstr "柜台钱袋：c.{1}"
+
+msgid "Guard squad purse (shared): c.{1}"
+msgstr "守卫小队钱袋（共用）：c.{1}"
+
+msgid "Robot residents purse (shared): c.{1}"
+msgstr "机器人居民钱袋（共用）：c.{1}"
+
+msgid "Road squad purse (shared): c.{1}"
+msgstr "道路小队钱袋（共用）：c.{1}"
+
+msgid "Household purse ({1}, shared): c.{2}"
+msgstr "家庭钱袋（{1}，共用）：c.{2}"
+
+msgid "Squad purse (shared): c.{1}"
+msgstr "小队钱袋（共用）：c.{1}"
+
+msgid "home"
+msgstr "住所"

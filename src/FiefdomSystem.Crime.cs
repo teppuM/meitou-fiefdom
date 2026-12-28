@@ -600,7 +600,12 @@ public sealed partial class FiefdomSystem
                 if (rec.Caged && cold is { IsImprisoned: true })
                     world.Fixtures.Release(world, cid, town.Owner, jailer: true);
                 StripAllRoles(world, state, rec.Culprit);
-                if (live) Evict(world, cid);
+                if (live)
+                {
+                    Evict(world, cid);
+                    if (world.Characters.TryResolveNext(cid, out int exileSlot) && world.Characters.Cold(exileSlot) is { } exileCold && exileCold.Faction != town.Owner)
+                        GrantReleaseAmnesty(world, town, state, cid, exileSlot, exileCold);
+                }
                 _crimes.Remove(rec.Serial);
                 EmitTownEvent(world, FiefdomTownEventKind.CrimeSentenced, state.Key, town.Name, actorLastingId: rec.Culprit, detail: "exiled");
                 Log($"{town.Name}: crime #{rec.Serial} exiled {rec.CulpritName} ({actor})");

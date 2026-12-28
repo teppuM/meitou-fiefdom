@@ -40,7 +40,7 @@ public sealed record SetMark(string Site, StorageMark Mark) : SimCommand, IPause
 /// their way, and the residents (keyed by lasting id), all in the mod's own save data. It takes the interface's commands in its serial input
 /// step, checks each against the world, runs the settlers in its slow step, and publishes <see cref="View"/> for the interface.
 /// </summary>
-public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, IModSaveData, IWorldReady, IStateHashed, ICharacterDeathObserver, ISnapshotSource, Meitou.Simulation.Carrying.IInventoryAccessFilter
+public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, IModSaveData, IWorldReady, IStateHashed, ICharacterDeathObserver, ISnapshotSource, Meitou.Simulation.Carrying.IInventoryAccessFilter, Meitou.Simulation.Combat.ICombatEngageFilter, Meitou.Simulation.Locks.IHeldStateObserver
 {
     #region State
 
@@ -68,7 +68,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     /// The save data's format number. Each format adds to the one before and older ones still load; FEATURES.md "How it is built" lists what
     /// each adds.
     /// </summary>
-    internal const int SaveVersion = 47;
+    internal const int SaveVersion = 48;
 
     /// <summary>
     /// How often, in ticks, simulation pruning runs and the view is rebuilt while the Town window is open (or in multiplayer).
@@ -206,6 +206,14 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _carry = context.Find<Meitou.Simulation.Carrying.CarrySystem>();
         _combat = context.Find<Meitou.Simulation.Combat.CombatSystem>();
         JobOffers.Bind(_player);
+    }
+
+    /// <summary>
+    /// Isolated constructor for unit tests that exercise pure/world-level FiefdomSystem logic without a full simulation context.
+    /// </summary>
+    internal FiefdomSystem()
+    {
+        _data = null!;
     }
 
     /// <summary>
@@ -587,6 +595,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         Interlocked.CompareExchange(ref s_uiSystem, this, null);
         long phase = world.Tick % SettlerEvery;
         bool settle = phase == 0;
+        if (_pendingVanillaReleases.Count > 0) DrainPendingVanillaReleases(world);
         if (_captiveJobs.Count > 0) CatchCaptivePickups(world);
         if (_corpseJobs.Count > 0) CatchCorpsePickups(world);
         if (_executions.Count > 0) StepExecutions(world);
@@ -595,6 +604,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             KeyOldTowns(world);
             EnsureTownNaturalResourceMachines(world);
             EnsureCityPropertyPublicMachines(world);
+            StepReleaseAmnesty(world);
             StepSettlers(world);
             StepCosmeticPosts(world);
             StepJailors(world);
@@ -619,8 +629,9 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         if (_prisonerConvoys.Count > 0 || _cappedConvoyMembers.Count > 0)
             SyncConvoySpeedCaps(world);
 
+        bool extTitlesChanged = SyncExternalTitleRevision();
         bool built = world.Buildings.Revision != _seenRevision;
-        bool dirtyOrBuilt = _dirty || built;
+        bool dirtyOrBuilt = _dirty || built || extTitlesChanged;
         bool simRefresh = dirtyOrBuilt || world.Tick % RefreshEvery == 0;
         bool viewRequested = IsUiSystem && Interlocked.Exchange(ref s_viewRequested, 0) != 0;
 
@@ -763,6 +774,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             RecoverOrphanedTownAnimals(world);
             MigrateHomelessRobots(world);
             ClearStrayRestOrders(world);
+            KeepPackages(world);
         }
         BuildStores(world, rebuildBoxes: true);
         RebuildBedFilter();
@@ -1021,6 +1033,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         foreach (string db in _disposalBoxes) w.Write(db);
         w.Write(_neverSellBoxes.Count);
         foreach (string ns in _neverSellBoxes) w.Write(ns);
+        WriteReleaseAmnesty(w);
     }
 
     /// <summary>
@@ -1031,6 +1044,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     {
         using var r = new BinaryReader(stream, System.Text.Encoding.UTF8, leaveOpen: true);
         ClearTransientRuntimeState();
+        ClearReleaseAmnesty();
         _hijackedHaulRecords.Clear();
         _visitorShopPlans.Clear();
         _disposalBoxes.Clear();
@@ -1283,6 +1297,8 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
             for (int n = r.ReadInt32(); n > 0; n--) _disposalBoxes.Add(r.ReadString());
             for (int n = r.ReadInt32(); n > 0; n--) _neverSellBoxes.Add(r.ReadString());
         }
+        if (version >= 48)
+            ReadReleaseAmnesty(r);
         _dirty = true;
     }
 
@@ -1514,6 +1530,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         foreach (string db in _disposalBoxes) hasher.Add(Rng.StableHash(db) + 1427);
         hasher.Add(_neverSellBoxes.Count + 1429);
         foreach (string ns in _neverSellBoxes) hasher.Add(Rng.StableHash(ns) + 1433);
+        HashReleaseAmnesty(ref hasher);
     }
 
     #endregion

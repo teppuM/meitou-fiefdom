@@ -12,6 +12,8 @@ public sealed partial class FiefdomSystem
     {
         // World / view / hook caches
         InvalidateWorldIndex();
+        _repairedTownRadii.Clear();
+        _detachedAnyFoliageRock = false;
         _seenRevision = -1;
         _checkedDay = -1;
         _stores = TownStores.Empty;
@@ -105,11 +107,13 @@ public sealed partial class FiefdomSystem
         _haulHeldLogged.Clear();
         _executions.Clear();
         _executionRetry.Clear();
+        _pendingVanillaReleases.Clear();
 
         // Guards, musters, patrols, greetings, hunts
         _squadOptionsSent.Clear();
         _patrolStep.Clear();
         _patrolWalks.Clear();
+        _stuckNavChecks.Clear();
         _gatePostActive.Clear();
         _gateRetry.Clear();
         _mustered.Clear();
@@ -134,6 +138,7 @@ public sealed partial class FiefdomSystem
         _kitFetchedHoldUntil.Clear();
         _treating.Clear();
         _treatRetry.Clear();
+        _treatPairSkip.Clear();
         _bedHealing.Clear();
         _bedHealFightCache.Clear();
         _bedHealingReloadPending = true;

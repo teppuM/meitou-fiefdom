@@ -127,6 +127,23 @@ public sealed partial class FiefdomSystem
     readonly Dictionary<ulong, long> _treatRetry = [];
 
     /// <summary>
+    /// Per-(medic, patient) cooldown ticks after a treatment order failed to start or never reached the patient, so one unreachable medic cannot
+    /// repeatedly monopolize the same patient instead of letting another free medic step in. Not saved.
+    /// </summary>
+    readonly Dictionary<(ulong Medic, ulong Patient), long> _treatPairSkip = [];
+
+    /// <summary>
+    /// Ticks an unreachable (medic, patient) pair waits before retrying (2 minutes at 30 ticks/s).
+    /// </summary>
+    const int TreatPairSkipTicks = 3600;
+
+    /// <summary>
+    /// Horizontal distance within which an active hostile or fighting ally blocks guards from starting or continuing non-emergency bandaging orders.
+    /// </summary>
+    const float MedicCombatAbortRange = 420f;
+    const float MedicCivilianDangerRange = 300f;
+
+    /// <summary>
     /// Whether an item is a first aid kit (the game's item function 1).
     /// </summary>
     static bool IsFirstAidKit(ItemInstance item) => TownReserve.IsFirstAidKit(item);
@@ -515,29 +532,91 @@ public sealed partial class FiefdomSystem
 
     /// <summary>
     /// Sends the town's free guards with a kit to its people who need first aid: patients in lasting-id order, each the nearest free guard. A guard
-    /// is free when awake, not fighting, carrying a first aid kit, inside the town, holding no order of the player's, not fetching a kit and paid.
-    /// A patient is anyone of the player's faction inside the town, alive, not fighting, whom the game says needs first aid, no guard already
-    /// treating them, and not waiting out a failed start. A guard may be their own patient.
+    /// is free when awake, not fighting, carrying a first aid kit, has a working arm, inside the town, holding no order of the player's, not
+    /// fetching a kit and paid. Combat guards never start or hold bandaging orders during an active fight near them or their patient, because
+    /// first-aid orders outrank AI combat goals.
     /// </summary>
     void SendMedics(World world, string key, PlayerTown town)
     {
         var table = world.Characters;
+        var state = TownOf(key);
+        bool townFighting = TownInActiveFight(world, town, state);
 
-        // Guards sent before: free again once their treatment ended or never started.
+        // Collect active threat/combat positions near this town once so both abort checks and dispatch checks stay symmetric and O(medics * nearby threats).
+        List<Vector3>? combatSpots = null;
+        var centre = Centre(town);
+        float scanR = town.Radius + 500f;
+        float scanR2 = scanR * scanR;
+        for (int s = 0; s < table.HighWater; s++)
+        {
+            if (!table.Next[s].Alive || table.Cold(s) is not { IsImprisoned: false, CarriedBy.IsNone: true, Medical: { Dead: false, Incapacitated: false } } tc)
+                continue;
+            var tp = table.Next[s].Position;
+            if (Vector2.DistanceSquared(new(tp.X, tp.Z), centre) > scanR2) continue;
+            bool isThreat = tc.Faction == town.Owner
+                ? tc.InCombat
+                : (tc.SlaveState != 1 || tc.SlaveOwner != town.Owner)
+                    && !HasReleaseAmnesty(tc, town.Owner)
+                    && (IsLiveEnemy(town.Owner, tc.Faction) || MarkedOnSight(state, tc) || _foughtTown.ContainsKey(table.IdOf(s)));
+            if (isThreat) (combatSpots ??= []).Add(tp);
+        }
+
+        static bool ThreatNear(List<Vector3>? spots, Vector3 at, float range)
+        {
+            if (spots is null || spots.Count == 0) return false;
+            float r2 = range * range;
+            for (int i = 0; i < spots.Count; i++)
+            {
+                float dx = spots[i].X - at.X, dz = spots[i].Z - at.Z;
+                if (dx * dx + dz * dz <= r2) return true;
+            }
+            return false;
+        }
+
+        // Guards sent before in THIS town: free again once their treatment ended, never started, or active combat breaks out nearby.
+        HashSet<ulong>? abortedThisTick = null;
         foreach (var (guard, job) in _treating.ToList())
         {
+            if (!_residents.TryGetValue(guard, out var gRes) || gRes.Town != key) continue;
             var g = world.LastingIds.Find(new LastingId(guard));
             var p = world.LastingIds.Find(new LastingId(job.Patient));
             int gs = -1;
             bool alive = !g.IsNone && table.TryResolveNext(g, out gs);
             bool treating = alive && table.Next[gs].Task == (byte)CharacterTask.Treat;
             bool onWay = alive && OnTreatWay(world, gs);
-            bool needs = !p.IsNone && table.TryResolveNext(p, out int ps) && table.Next[ps].Alive && table.Cold(ps) is { } pc
+            int ps = -1;
+            bool pAlive = !p.IsNone && table.TryResolveNext(p, out ps) && table.Next[ps].Alive;
+            bool needs = pAlive && table.Cold(ps) is { } pc
                 && !(pc.IsImprisoned && Condemned(pc)) && (FirstAidSystem.NeedsFirstAid(world, pc) || NeedsRobotRepair(world, pc));
+
+            if (alive && table.Cold(gs) is { } gCold)
+            {
+                bool isFighter = IsGuardOrCustomGuard(guard) || state.CiviliansJoinFights
+                    || _musterActive.ContainsKey(g) || HasRow(gCold, MusterRow);
+                float dangerRange = isFighter ? MedicCombatAbortRange : MedicCivilianDangerRange;
+                bool danger = (isFighter && townFighting)
+                    || ThreatNear(combatSpots, table.Next[gs].Position, dangerRange)
+                    || (pAlive && ThreatNear(combatSpots, table.Next[ps].Position, dangerRange));
+                if (danger)
+                {
+                    if (treating) TaskStart.End(world, gs, TaskEnd.Stopped);
+                    if (treating || onWay)
+                        EnqueueOrderForChar(world, g, new StopCommand([g]) { Tick = world.Tick + 1 });
+                    _treating.Remove(guard);
+                    (abortedThisTick ??= []).Add(guard);
+                    DecisionSystem.Request(world, gs);
+                    continue;
+                }
+            }
+
             long age = world.Tick - job.Sent;
             if (treating && needs) continue;
             if (!treating && needs && (age < TreatStartTicks || onWay && age < TreatWalkTicks)) continue;
-            if (needs) _treatRetry[job.Patient] = world.Tick + TreatRetryTicks;
+            if (needs)
+            {
+                _treatPairSkip[(guard, job.Patient)] = world.Tick + TreatPairSkipTicks;
+                _treatRetry[job.Patient] = world.Tick + 90;
+            }
 
             // Orders still waiting (a sleeper that never got up, a walk that got nowhere) would hold the guard for good: clear them.
             if (onWay) EnqueueOrderForChar(world, g, new StopCommand([g]) { Tick = world.Tick + 1 });
@@ -545,6 +624,8 @@ public sealed partial class FiefdomSystem
         }
         foreach (var (patient, until) in _treatRetry.ToList())
             if (until <= world.Tick) _treatRetry.Remove(patient);
+        foreach (var (pair, until) in _treatPairSkip.ToList())
+            if (until <= world.Tick) _treatPairSkip.Remove(pair);
 
         var freeGuards = new List<(ulong Id, CharacterId C, Vector3 At)>();
         var freeResidents = new List<(ulong Id, CharacterId C, Vector3 At)>();
@@ -563,15 +644,20 @@ public sealed partial class FiefdomSystem
                 if (_kitTripIsRobot.Contains(id)) residentFetchingRobotKit = true;
                 else residentFetchingKit = true;
             }
-            if (_treating.ContainsKey(id) || _kitTrips.ContainsKey(id) || _corpseJobs.ContainsKey(id) || _captiveJobs.ContainsKey(id)
+            if (_treating.ContainsKey(id) || (abortedThisTick is not null && abortedThisTick.Contains(id))
+                || _kitTrips.ContainsKey(id) || _corpseJobs.ContainsKey(id) || _captiveJobs.ContainsKey(id)
                 || _executions.ContainsKey(id) || IsInPrisonerConvoy(id)) continue;
             if (guard && _pay.TryGetValue(id, out var pay) && pay.Unpaid > 0) continue;
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive
                 || table.Cold(slot) is not { Medical: { Dead: false, Incapacitated: false } } cold || cold.Faction != town.Owner) continue;
             if (cold.InCombat || cold.Inventory is not { } inv || HoldsOtherOrder(world, slot, id)) continue;
+            if (!cold.Medical.ArmWorks(left: true) && !cold.Medical.ArmWorks(left: false)) continue;
+            bool isFighter = guard || state.CiviliansJoinFights || _musterActive.ContainsKey(c) || HasRow(cold, MusterRow);
+            if (townFighting && isFighter) continue;
             var at = table.Next[slot].Position;
             if (!InTown(at, town)) continue;
+            if (ThreatNear(combatSpots, at, isFighter ? MedicCombatAbortRange : MedicCivilianDangerRange)) continue;
             bool hasAid = HasFirstAidKit(inv);
             bool hasRepair = HasRobotRepairKit(inv);
             if (hasAid)
@@ -601,11 +687,13 @@ public sealed partial class FiefdomSystem
             {
                 if (pc.LastingId.IsNone) continue;
                 ulong pid = pc.LastingId.Value;
-                if (busy.Contains(pid) || _treatRetry.ContainsKey(pid) || !InTown(table.Next[s].Position, town)) continue;
+                var pp = table.Next[s].Position;
+                if (busy.Contains(pid) || _treatRetry.ContainsKey(pid) || !InTown(pp, town)) continue;
+                if (ThreatNear(combatSpots, pp, MedicCivilianDangerRange)) continue;
                 if (FirstAidSystem.NeedsFirstAid(world, pc))
-                    patients.Add((pid, table.IdOf(s), table.Next[s].Position, pc.Name, false));
+                    patients.Add((pid, table.IdOf(s), pp, pc.Name, false));
                 else if (NeedsRobotRepair(world, pc))
-                    patients.Add((pid, table.IdOf(s), table.Next[s].Position, pc.Name, true));
+                    patients.Add((pid, table.IdOf(s), pp, pc.Name, true));
             }
             else if (pc.Medical is { Dead: false })
             {
@@ -618,6 +706,7 @@ public sealed partial class FiefdomSystem
                     && InTown(table.Next[s].Position, town);
                 if (!inTownCage && !townSlave) continue;
                 if (Condemned(pc)) continue;   // nobody bandages someone about to be executed
+                if (ThreatNear(combatSpots, table.Next[s].Position, MedicCivilianDangerRange)) continue;
                 bool needAid = FirstAidSystem.NeedsFirstAid(world, pc);
                 bool needRobot = !needAid && NeedsRobotRepair(world, pc);
                 if (!needAid && !needRobot) continue;
@@ -640,11 +729,26 @@ public sealed partial class FiefdomSystem
             var basePool = patient.Robot
                 ? (freeRobotGuards.Count > 0 ? freeRobotGuards : freeRobotResidents)
                 : (freeGuards.Count > 0 ? freeGuards : freeResidents);
-            var pool = basePool;
+            var fallbackPool = patient.Robot ? freeRobotResidents : freeResidents;
+            bool CanTakePatient(ulong medicId)
+            {
+                if (_treatPairSkip.TryGetValue((medicId, patient.Id), out long sk) && sk > world.Tick) return false;
+                var mc = world.LastingIds.Find(new LastingId(medicId));
+                bool mIsFighter = IsGuardOrCustomGuard(medicId) || state.CiviliansJoinFights
+                    || (!mc.IsNone && (_musterActive.ContainsKey(mc)
+                        || (table.TryResolveNext(mc, out int msl) && table.Cold(msl) is { } mcd && HasRow(mcd, MusterRow))));
+                float range = mIsFighter ? MedicCombatAbortRange : MedicCivilianDangerRange;
+                return !ThreatNear(combatSpots, patient.At, range);
+            }
+
+            var pool = basePool.Where(m => CanTakePatient(m.Id)).ToList();
+            if (pool.Count == 0 && !ReferenceEquals(basePool, fallbackPool))
+                pool = fallbackPool.Where(m => CanTakePatient(m.Id)).ToList();
             if (isAnimalPatient)
             {
-                var handlerPool = (patient.Robot ? freeRobotResidents : freeResidents)
-                    .Where(m => _handlers.ContainsKey(m.Id) || HasCustomDuty(m.Id, CustomDutyKind.BeastHandler)).ToList();
+                var handlerPool = fallbackPool
+                    .Where(m => (_handlers.ContainsKey(m.Id) || HasCustomDuty(m.Id, CustomDutyKind.BeastHandler))
+                        && CanTakePatient(m.Id)).ToList();
                 if (handlerPool.Count > 0) pool = handlerPool;
             }
             if (pool.Count == 0)
@@ -670,8 +774,10 @@ public sealed partial class FiefdomSystem
                 continue;
             }
 
-            // Refused: the patient waits a while, and a blocked order is cleared so it does not hold the medic.
-            _treatRetry[patient.Id] = world.Tick + TreatRetryTicks;
+            // Refused: skip this (medic, patient) pair so another reachable medic can try; delay patient briefly if none remain.
+            _treatPairSkip[(medic.Id, patient.Id)] = world.Tick + TreatPairSkipTicks;
+            bool anotherFree = pool.Count > 1;
+            if (!anotherFree) _treatRetry[patient.Id] = world.Tick + TreatRetryTicks;
             if (check.Verdict == OrderVerdict.Blocked) EnqueueOrderForChar(world, medic.C, new StopCommand([medic.C]) { Tick = world.Tick + 1 });
         }
 

@@ -52,6 +52,25 @@ public sealed partial class FiefdomSystem
             !string.IsNullOrEmpty(parentId) && CompleteChildrenByParent.TryGetValue(parentId, out var list) ? list : [];
     }
 
+    static readonly Func<BuildingRegistry, int, bool> s_isTownHibernated = BuildTownHibernatedGetter();
+
+    static Func<BuildingRegistry, int, bool> BuildTownHibernatedGetter()
+    {
+        var m = typeof(BuildingRegistry).GetMethod("IsTownHibernated", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance, [typeof(int)]);
+        if (m?.ReturnType == typeof(bool))
+        {
+            try
+            {
+                var reg = System.Linq.Expressions.Expression.Parameter(typeof(BuildingRegistry), "reg");
+                var num = System.Linq.Expressions.Expression.Parameter(typeof(int), "town");
+                return System.Linq.Expressions.Expression.Lambda<Func<BuildingRegistry, int, bool>>(
+                    System.Linq.Expressions.Expression.Call(reg, m, num), reg, num).Compile();
+            }
+            catch { }
+        }
+        return static (_, _) => false;
+    }
+
     static readonly Func<MachineRegistry, long> s_machineRevision = BuildMachineRevisionGetter();
 
     static Func<MachineRegistry, long> BuildMachineRevisionGetter()
@@ -72,6 +91,8 @@ public sealed partial class FiefdomSystem
     (World? World, long Tick, long BuildingRev, int MachineCount, long MachineRev) _worldIndexKey = (null, -1, -1, -1, -1);
     TownWorldIndex? _worldIndex;
     readonly Dictionary<int, (int Owner, Vector3 Pos, float Radius, long BuildRev)> _syncedTownRocks = [];
+    readonly HashSet<int> _repairedTownRadii = [];
+    bool _detachedAnyFoliageRock;
 
     /// <summary>
     /// Cached language-invariant English <c>BaseName</c> (falling back to <c>Name</c> for custom records with empty <c>BaseName</c>) by record id.
@@ -94,7 +115,7 @@ public sealed partial class FiefdomSystem
         && (d.Function == Meitou.Data.Gameplay.Construction.MachineData.NaturalMineFunction || (_data.Db.Find(recordId)?.GetBool("is foliage") ?? false));
 
     internal static float NaturalResourceReach(PlayerTown town) =>
-        MathF.Min(4500f, MathF.Max(town.Radius + 1500f, 2200f));
+        MathF.Min(2800f, MathF.Max(town.Radius + 900f, 1500f));
 
     internal bool NaturalRockBelongsToTown(World world, PlayerTown town, float x, float z)
     {
@@ -175,6 +196,123 @@ public sealed partial class FiefdomSystem
         bool anyChanged = false;
         long buildRev = world.Buildings.Revision;
         var nodes = EngineHooks.GetResourceNodes(_production);
+        bool repairedAnyTown = false;
+
+        // Pass A: detach zone-saved foliage rocks from BuildSite.Town and mark them with Hand.NoTown so MeitouClient's TownRefit never folds
+        // distant terrain rocks into player outpost radii (fixing radius ratchet bloat up to 4,500+ units).
+        HashSet<string>? detachedRockIds = null;
+        for (int i = 0; i < world.Buildings.All.Count; i++)
+        {
+            var site = world.Buildings.All[i];
+            if (site.Destroyed || site.WallParent is not null || !string.IsNullOrEmpty(site.Parent) || site.LevelPlacement is not null) continue;
+            if (!IsFoliageResourceRecord(site.Record)) continue;
+
+            if (site.Town != 0)
+            {
+                _repairedTownRadii.Remove(site.Town);
+                site.Town = 0;
+                anyChanged = true;
+                _detachedAnyFoliageRock = true;
+                (detachedRockIds ??= new HashSet<string>(StringComparer.Ordinal)).Add(site.Id);
+            }
+            if (site.ForeignTown is null && (site.Owner < 0 || IsHumanFaction(world, site.Owner)))
+            {
+                site.ForeignTown = Meitou.Data.Save.Hand.NoTown;
+            }
+        }
+
+        // Pass B: heal already-inflated town.Override values left by earlier Fiefdom builds (1.0.3 through 1.0.6) once per loaded world
+        // (and again whenever Pass A detached a foliage rock from that town). Mirrors MeitouClient's TownRefit.ClampInflatedOutposts.
+        HashSet<int>? shrunkTowns = null;
+        foreach (var town in world.Buildings.Towns)
+        {
+            if (town.Number <= 0 || !IsHumanFaction(world, town.Owner) || town.Twin || IsCityProperty(town)
+                || s_isTownHibernated(world.Buildings, town.Number) || town.Override <= 0f)
+                continue;
+            if (!_repairedTownRadii.Add(town.Number)) continue;
+
+            bool hasWeightedMember = false;
+            float expected = ConstructionSystem.TownRadiusStart;
+            for (int i = 0; i < world.Buildings.All.Count; i++)
+            {
+                var s = world.Buildings.All[i];
+                if (s.Destroyed || IsFoliageResourceRecord(s.Record)) continue;
+                bool isStray = (s.Town == 0 || world.Buildings.FindTown(s.Town) is null)
+                    && s.Owner == town.Owner && s.LevelPlacement is null && s.ForeignTown is null
+                    && TownLookup.KeyOf(world, s) == town.Number;
+                if (s.Town != town.Number && !isStray) continue;
+
+                bool isWall = _construction?.IsWallPiece(s.Record) == true;
+                if (!isWall && (RuleRecords.Contains(s.Record) || GateRecords.Contains(s.Record) || world.Machines.Find(s.Id) is not null))
+                    hasWeightedMember = true;
+                if (isWall) continue;
+                float dist = Vector2.Distance(new(s.Position.X, s.Position.Z), new(town.Position.X, town.Position.Z));
+                expected = MathF.Max(expected, dist + ConstructionSystem.TownRadiusMargin);
+            }
+            if (!hasWeightedMember) continue;
+
+            expected = Math.Clamp(expected, ConstructionSystem.TownRadiusMin, ConstructionSystem.TownRadiusMax);
+            if (town.Override > expected + 1f)
+            {
+                float oldRadius = town.Radius;
+                town.Override = expected;
+                anyChanged = true;
+                repairedAnyTown = true;
+                (shrunkTowns ??= []).Add(town.Number);
+                _syncedTownRocks.Remove(town.Number);
+                Log($"{town.Name}: repaired foliage-inflated town radius {oldRadius:0} -> {expected:0}");
+            }
+        }
+
+        // Pass C: release out-of-reach foliage rocks that were detached from a town or left stranded outside a shrunk Fiefdom radius,
+        // while preserving any rock with an active holder post and never touching rocks belonging to non-Fiefdom player outposts or manual claims.
+        if (repairedAnyTown || _detachedAnyFoliageRock || detachedRockIds is not null)
+        {
+            _detachedAnyFoliageRock = false;
+            HashSet<string>? heldSites = null;
+            if (_holders.Count > 0)
+            {
+                heldSites = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var h in _holders.Values)
+                    if (!string.IsNullOrEmpty(h.Site)) heldSites.Add(h.Site);
+            }
+            for (int i = 0; i < world.Buildings.All.Count; i++)
+            {
+                var site = world.Buildings.All[i];
+                if (!site.Complete || site.Destroyed || site.WallParent is not null || !string.IsNullOrEmpty(site.Parent)) continue;
+                if (!IsFoliageResourceRecord(site.Record) || site.Owner < 0 || !IsHumanFaction(world, site.Owner)) continue;
+                if (heldSites is not null && heldSites.Contains(site.Id)) continue;
+                if (shrunkTowns is null && (detachedRockIds is null || !detachedRockIds.Contains(site.Id))) continue;
+
+                bool inAnyOwnedReach = false;
+                foreach (var t in world.Buildings.Towns)
+                {
+                    if (t.Number <= 0 || t.Owner != site.Owner || IsCityProperty(t)) continue;
+                    if (!IsFiefdom(world, t))
+                    {
+                        var tc = Centre(t);
+                        float dx = site.Position.X - tc.X, dz = site.Position.Z - tc.Y;
+                        if (t.Radius > 0f && dx * dx + dz * dz <= t.Radius * t.Radius)
+                        {
+                            inAnyOwnedReach = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (NaturalRockBelongsToTown(world, t, site.Position.X, site.Position.Z))
+                    {
+                        inAnyOwnedReach = true;
+                        break;
+                    }
+                }
+                if (!inAnyOwnedReach)
+                {
+                    site.Owner = -1;
+                    site.Town = 0;
+                    anyChanged = true;
+                }
+            }
+        }
 
         foreach (var town in world.Buildings.Towns)
         {
@@ -189,6 +327,7 @@ public sealed partial class FiefdomSystem
             float reach = NaturalResourceReach(town);
 
             // 1. Claim and ensure any zone-saved foliage rock BuildSite already present in world.Buildings.All in or around this outpost.
+            // Keep site.Town == 0 and site.ForeignTown = Hand.NoTown so rocks never enter TownRefit membership or expand the settlement radius.
             foreach (var site in world.Buildings.All)
             {
                 if (!site.Complete || site.Destroyed || site.WallParent is not null || !string.IsNullOrEmpty(site.Parent)) continue;
@@ -196,12 +335,11 @@ public sealed partial class FiefdomSystem
                 if (!IsFoliageResourceRecord(site.Record)) continue;
                 if (RockBlockedByExistingTown(world, town, site.Owner, site.Town, site.Position.X, site.Position.Z)) continue;
 
-                if (site.Owner != town.Owner || site.Town != town.Number)
-                {
-                    site.Owner = town.Owner;
-                    site.Town = town.Number;
-                    anyChanged = true;
-                }
+                bool changedSite = false;
+                if (site.Owner != town.Owner) { site.Owner = town.Owner; changedSite = true; }
+                if (site.Town != 0) { site.Town = 0; changedSite = true; }
+                if (site.ForeignTown is null && site.LevelPlacement is null) site.ForeignTown = Meitou.Data.Save.Hand.NoTown;
+                if (changedSite) anyChanged = true;
                 if (world.Machines.Find(site.Id) is null && _production.Ensure(world, site) is not null)
                     anyChanged = true;
             }
@@ -336,6 +474,9 @@ public sealed partial class FiefdomSystem
             }
 
             if (!IsHumanFaction(world, site.Owner)) continue;
+            // Top-level foliage rock veins are terrain mines, never town buildings, patrol waypoints, or scavenging/threat anchors.
+            if (site.WallParent is null && string.IsNullOrEmpty(site.Parent) && IsFoliageResourceRecord(site.Record))
+                continue;
             idx.AllHumanSites.Add(site);
 
             int townNum = TownOf(world, site);
@@ -350,6 +491,7 @@ public sealed partial class FiefdomSystem
             if (CounterRecords.Contains(site.Record)) bucket.CompleteCounters.Add(site);
         }
 
+        List<PlayerTown>? rockTowns = null;
         foreach (var m in world.Machines.All)
         {
             var site = world.Buildings.Find(m.Site);
@@ -358,7 +500,46 @@ public sealed partial class FiefdomSystem
                 if (m.Data.Operable) idx.UnboundOperableMachines.Add(m);
                 continue;
             }
-            if (!site.Complete || site.Destroyed || !IsHumanFaction(world, site.Owner)) continue;
+            if (!site.Complete || site.Destroyed) continue;
+
+            if (site.WallParent is null && string.IsNullOrEmpty(site.Parent) && IsFoliageResourceRecord(site.Record))
+            {
+                if (rockTowns is null)
+                {
+                    rockTowns = [];
+                    foreach (var pt in world.Buildings.Towns)
+                        if (pt.Number > 0 && IsFiefdom(world, pt) && !IsCityProperty(pt))
+                            rockTowns.Add(pt);
+                }
+                bool matchedRockTown = false;
+                for (int ti = 0; ti < rockTowns.Count; ti++)
+                {
+                    var pt = rockTowns[ti];
+                    if (NaturalRockBelongsToTown(world, pt, site.Position.X, site.Position.Z)
+                        && !RockBlockedByExistingTown(world, pt, site.Owner, site.Town, site.Position.X, site.Position.Z)
+                        && idx.ByTown.TryGetValue(pt.Number, out var rockBucket))
+                    {
+                        rockBucket.CompleteMachines.Add((m, site));
+                        matchedRockTown = true;
+                        break;
+                    }
+                }
+                if (!matchedRockTown && _holders.Count > 0)
+                {
+                    foreach (var h in _holders.Values)
+                    {
+                        if (!string.Equals(h.Site, site.Id, StringComparison.Ordinal)) continue;
+                        if (FindTown(world, h.Town) is { } ht && !IsCityProperty(ht) && idx.ByTown.TryGetValue(ht.Number, out var heldBucket))
+                        {
+                            heldBucket.CompleteMachines.Add((m, site));
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if (!IsHumanFaction(world, site.Owner)) continue;
 
             if (m.Data.IsStorage && m.Storage is not null)
                 idx.HumanStorageMachines.Add((m, site));

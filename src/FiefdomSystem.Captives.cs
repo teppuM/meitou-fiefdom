@@ -293,10 +293,11 @@ public sealed partial class FiefdomSystem
     /// the town attacks on sight, or someone seen fighting the player's people near a town.
     /// </summary>
     bool CageableHostile(CharacterId id, CharacterCold cold, TownState state, int playerFaction) =>
-        (cold.SlaveState == 2 && cold.SlaveOwner == playerFaction)
-        || (_aggro is not null && AggroSystem.IsEnemy(_aggro.Relations, playerFaction, cold.Faction))
-        || MarkedOnSight(state, cold)
-        || _foughtTown.ContainsKey(id);
+        !HasReleaseAmnesty(cold, playerFaction)
+        && ((cold.SlaveState == 2 && cold.SlaveOwner == playerFaction)
+            || (_aggro is not null && AggroSystem.IsEnemy(_aggro.Relations, playerFaction, cold.Faction))
+            || MarkedOnSight(state, cold)
+            || _foughtTown.ContainsKey(id));
 
     /// <summary>
     /// Every second: drives the guards' captive hauls. Every three seconds: notes who is fighting the player's people near each town, and once a
@@ -385,6 +386,7 @@ public sealed partial class FiefdomSystem
                 float d2 = Vector2.DistanceSquared(new(pos.X, pos.Z), centre);
                 if (d2 > reach2) continue;
                 if (cold.SlaveState == 1 && cold.SlaveOwner == playerFaction) continue;   // the town's own enslaved workers
+                if (HasReleaseAmnesty(cold, playerFaction)) continue;
                 var id = table.IdOf(s);
 
                 if (cold.Medical is { Incapacitated: false })
@@ -626,6 +628,13 @@ public sealed partial class FiefdomSystem
         if (!table.TryResolveNext(job.Target, out int ts) || !table.Next[ts].Alive || table.Cold(ts) is not { Medical.Dead: false } target)
         {
             Log($"{TownName(world, job.Town)}: {cold.Name} stopped hauling {job.TargetName} (they died)");
+            _captiveJobs.Remove(guardId);
+            return;
+        }
+
+        if (HasReleaseAmnesty(target, cold.Faction))
+        {
+            if (cold.Carrying == job.Target) PutCaptiveDown(world, gc, slot, job.Target);
             _captiveJobs.Remove(guardId);
             return;
         }

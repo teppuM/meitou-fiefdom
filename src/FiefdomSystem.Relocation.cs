@@ -156,13 +156,6 @@ public sealed partial class FiefdomSystem
             reason = $"{destTown.Name} has no free resident beds.";
             return false;
         }
-        int maxSquad = MpBridge.MaxSquadSize(world, _data);
-        bool anySquadRoom = homes.Any(h => h.Free > 0 && (HomeSquadOf(world, h.Site.Id)?.Members.Count ?? 0) < maxSquad);
-        if (!anySquadRoom)
-        {
-            reason = $"{destTown.Name}'s home squads are full.";
-            return false;
-        }
         return true;
     }
 
@@ -178,7 +171,11 @@ public sealed partial class FiefdomSystem
     {
         string tag = $"{RelocateTag}{originKey}#{lid}";
         var existing = TaggedSquad(world, tag);
-        if (existing is not null) return existing;
+        if (existing is not null)
+        {
+            EnsureTownSquadPlayerFlags(world, existing, ownPurse: true, optionsKind: "resident");
+            return existing;
+        }
         if (_ai is null || _player is null) return null;
         var squad = MpBridge.NewSquad(world, originTown.Owner, _data.Db, at, "Fiefdom");
         if (squad is null) return null;
@@ -187,12 +184,7 @@ public sealed partial class FiefdomSystem
         List<SimCommand> ai = [new SetSquadAutonomy(squad.Id, true, Independent: true, Owner: ModId) { Tick = world.Tick }];
         if (_data.Db.Find(ResidentPackage) is not null) ai.Add(new ChangeAi(squad.Id, ResidentPackage) { Tick = world.Tick });
         SendAiForSquad(world, squad, ai);
-        _player.Inputs(world,
-        [
-            new SetSquadUncounted(squad.Id, true, ModId) { Tick = world.Tick },
-            new SetSquadPurse(squad.Id, true, ModId) { Tick = world.Tick },
-        ]);
-        GiveTownSquadOptions(world, squad, "resident");
+        EnsureTownSquadPlayerFlags(world, squad, ownPurse: true, optionsKind: "resident");
         return squad;
     }
 
@@ -378,14 +370,13 @@ public sealed partial class FiefdomSystem
         }
         else
         {
-            int maxSquad = MpBridge.MaxSquadSize(world, _data);
             var homes = Homes(world, targetTown);
-            var pickedHome = (isReturn ? homes.Find(h => h.Site.Id == res.Home && h.Free > 0 && (HomeSquadOf(world, h.Site.Id)?.Members.Count ?? 0) < maxSquad) : null)
-                ?? homes.FirstOrDefault(h => h.Free > 0 && (HomeSquadOf(world, h.Site.Id)?.Members.Count ?? 0) < maxSquad);
+            var pickedHome = (isReturn ? homes.Find(h => h.Site.Id == res.Home && h.Free > 0) : null)
+                ?? homes.FirstOrDefault(h => h.Free > 0);
             if (pickedHome is null)
             {
                 if (!isReturn) return false;
-                pickedHome = homes.FirstOrDefault(h => (HomeSquadOf(world, h.Site.Id)?.Members.Count ?? 0) < maxSquad);
+                pickedHome = homes.FirstOrDefault();
                 if (pickedHome is null) return false;
             }
             destSquad = HomeSquad(world, targetTown, pickedHome);

@@ -211,6 +211,7 @@ sealed partial class FiefdomUi : IUiExtension
     static string s_resSearch = "";
     static int s_resFilter;
     static string? s_bedPickSite;
+    static ulong s_statsLastingId;
 
     /// <summary>
     /// Policies tab state: search query for the races or factions seen near town, and which of the two lists shows.
@@ -392,6 +393,7 @@ sealed partial class FiefdomUi : IUiExtension
         s_editCaptainTitle = false;
         s_titlePlacesKey = null;
         s_titleDrafts.Clear();
+        s_statsLastingId = 0;
     }
 
     static void Open(int town)
@@ -1053,6 +1055,7 @@ sealed partial class FiefdomUi : IUiExtension
                 break;
             case "res-sub":
                 s_resSubTab = Math.Clamp(Number(value), 0, 5);
+                if (s_resSubTab != 0) s_statsLastingId = 0;
                 break;
             case "policy-kind":
                 s_policyFactions = value == "1";
@@ -1343,6 +1346,22 @@ sealed partial class FiefdomUi : IUiExtension
             case "char-title" when town is not null && Pick(town.People, Number(value)) is { } person:
                 if (!person.Id.IsNone) FiefdomSystem.OpenCustomTitleEditor(person.Id);
                 break;
+            case "char-stats":
+                s_statsLastingId = ulong.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong sid) ? sid : 0UL;
+                break;
+            case "char-stats-close":
+                s_statsLastingId = 0;
+                break;
+            case "char-stats-step" when town is not null && town.People.Count > 0:
+            {
+                int cur = -1;
+                for (int pi = 0; pi < town.People.Count; pi++)
+                    if (town.People[pi].LastingId == s_statsLastingId) { cur = pi; break; }
+                int delta = Number(value) >= 0 ? 1 : -1;
+                int next = cur < 0 ? 0 : (cur + delta + town.People.Count) % town.People.Count;
+                s_statsLastingId = town.People[next].LastingId;
+                break;
+            }
             case "enslave" when town is not null:
                 Send(new SetEnslavePolicy(town.Number, !town.EnslavePrisoners) { Tick = 0 });
                 break;

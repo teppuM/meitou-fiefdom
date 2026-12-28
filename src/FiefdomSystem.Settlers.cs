@@ -1457,7 +1457,11 @@ public sealed partial class FiefdomSystem
             if (homeSquad is null) break;
             int originFaction = cold.Faction >= 0 ? cold.Faction : p.Faction;
             StopWalk(world, slot);
-            if (!MpBridge.JoinPlayerSquad(world, _population!, _data, id, homeSquad)) continue;
+            if (!MpBridge.JoinPlayerSquad(world, _population!, _data, id, homeSquad))
+            {
+                Log($"{town.Name}: {cold.Name} could not join home squad {homeSquad.Id} ({homeSquad.Members.Count}/{MpBridge.MaxSquadSize(world, _data)}, uncounted={homeSquad.Uncounted}, heads={MpBridge.CappedHeads(world, homeSquad.Faction)}/{MpBridge.MaxFactionSize(world, homeSquad.Faction, _data)})");
+                continue;
+            }
             GiveOwnName(world, id, cold, originFaction, usedNames);
             if (!string.IsNullOrWhiteSpace(cold.Name)) usedNames.Add(cold.Name);
             CapSettlerCombatStats(world, id, cold, state);
@@ -2417,13 +2421,19 @@ public sealed partial class FiefdomSystem
             homes.Add(new Home { Site = site, Beds = bedCount });
         }
 
+        int maxSquad = MpBridge.MaxSquadSize(world, _data);
         var table = world.Characters;
         foreach (var squad in world.Squads.All)
         {
             if (squad.Dead || squad.Faction != town.Owner || !squad.ModTags.TryGetValue(ModId, out string? tag)) continue;
-            if (!tag.StartsWith(HomeTag, StringComparison.Ordinal) || homes.Find(h => h.Site.Id == tag[HomeTag.Length..]) is not { } home) continue;
-            home.Squad = squad;
-            GiveTownSquadOptions(world, squad, "resident");
+            if (ParseHomeSite(tag) is not { } siteId || homes.Find(h => h.Site.Id == siteId) is not { } home) continue;
+            if (home.Squad is null
+                || (!IsLentSquad(squad.Id)
+                    && (IsLentSquad(home.Squad.Id) || (home.Squad.Members.Count >= maxSquad && squad.Members.Count < maxSquad))))
+            {
+                home.Squad = squad;
+            }
+            GiveTownSquadOptions(world, squad, IsLentSquad(squad.Id) ? "lent resident" : "resident");
         }
         // Count living organic residents assigned to each home (including merchants temporarily living in their own shop squad) so organic beds stay reserved.
         // Robots never mark a building as their home or count against its beds.
@@ -2442,18 +2452,42 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// The squad living in a home, made when it has none: independent of the player, outside the faction's size count, with its own purse, on
-    /// the residents' package, at home there. False-y (null) when the game refuses a step.
+    /// A non-lent resident squad living in <paramref name="home"/> with room under the game's per-squad size limit, creating chunk 1
+    /// (<c>home:&lt;site&gt;</c>) or an overflow chunk (<c>home:&lt;site&gt;#2</c>, ...) when existing chunks are full: independent of the
+    /// player, outside the faction's size count, with its own purse, on the residents' package, at home there.
     /// </summary>
     Squad? HomeSquad(World world, PlayerTown town, Home home)
     {
-        if (home.Squad is { } known) return known;
         if (_ai is null || _player is null) return null;
+        int maxSquad = MpBridge.MaxSquadSize(world, _data);
+        var existing = new List<Squad>();
+        bool hasChunk1 = false;
+        int maxChunk = 1;
+        foreach (var sq in world.Squads.All)
+        {
+            if (sq.Dead || sq.Faction != town.Owner || IsLentSquad(sq.Id)) continue;
+            if (!sq.ModTags.TryGetValue(ModId, out string? tag)) continue;
+            if (ParseChunkedTag(tag, HomeTag, out int chunk) != home.Site.Id) continue;
+            existing.Add(sq);
+            if (chunk == 1) hasChunk1 = true;
+            if (chunk > maxChunk) maxChunk = chunk;
+        }
+        existing.Sort(static (a, b) => a.Id.CompareTo(b.Id));
+        for (int i = 0; i < existing.Count; i++)
+        {
+            if (existing[i].Members.Count < maxSquad)
+            {
+                EnsureTownSquadPlayerFlags(world, existing[i], ownPurse: true, optionsKind: "resident");
+                home.Squad = existing[i];
+                return existing[i];
+            }
+        }
 
+        string newTag = !hasChunk1 ? HomeTag + home.Site.Id : $"{HomeTag}{home.Site.Id}#{maxChunk + 1}";
         var squad = MpBridge.NewSquad(world, town.Owner, _data.Db, home.Site.Position, "Fiefdom");
         if (squad is null) return null;
         squad.Name = $"{town.Name} residents";
-        squad.ModTags[ModId] = HomeTag + home.Site.Id;
+        squad.ModTags[ModId] = newTag;
         List<SimCommand> ai = [new SetSquadAutonomy(squad.Id, true, Independent: true, Owner: ModId) { Tick = world.Tick }];
         if (_data.Db.Find(ResidentPackage) is not null) ai.Add(new ChangeAi(squad.Id, ResidentPackage) { Tick = world.Tick });
         else if (!s_packageLogged)
@@ -2463,16 +2497,15 @@ public sealed partial class FiefdomSystem
         }
         ai.Add(new SetSquadHome(squad.Id, home.Site.Id) { Tick = world.Tick });
         SendAiForSquad(world, squad, ai);
-        _player.Inputs(world, [new SetSquadUncounted(squad.Id, true, ModId) { Tick = world.Tick }, new SetSquadPurse(squad.Id, true, ModId) { Tick = world.Tick }]);
-        GiveTownSquadOptions(world, squad, "resident");
+        EnsureTownSquadPlayerFlags(world, squad, ownPurse: true, optionsKind: "resident");
         home.Squad = squad;
-        home.Members = 0;
         return squad;
     }
 
     /// <summary>
-    /// Every 30 seconds: each home squad runs the residents' package and each guard squad its duty's, so squads made before Fiefdom's own package
-    /// existed, or changed by something else, come back to it. Only a squad whose AI already runs a package is changed.
+    /// Every 30 seconds (and on save load): keeps every Fiefdom town squad independent, on its expected AI package, with its home building,
+    /// uncounted flag, own purse, and squad options intact, healing squads from older saves or dedicated Free Clans servers where seat-0
+    /// commands were previously dropped.
     /// </summary>
     void KeepPackages(World world)
     {
@@ -2481,13 +2514,19 @@ public sealed partial class FiefdomSystem
         {
             if (squad.Dead || !IsHumanFaction(world, squad.Faction)) continue;
             if (!squad.ModTags.TryGetValue(ModId, out string? tag)) continue;
+            string? homeSite = ParseHomeSite(tag);
+            string? guardSite = ParseGuardSite(tag);
+            bool isShop = tag.StartsWith(ShopTag, StringComparison.Ordinal);
+            bool isAnimal = ParseAnimalTown(tag) is not null;
             bool isRobotHome = ParseRobotSquadTown(tag, out bool robotIsGuard) is not null && !robotIsGuard;
             bool isRobotGuard = ParseRobotSquadTown(tag, out bool robotGuardFlag) is not null && robotGuardFlag;
             bool isRelocate = ParseRelocateSquadTown(tag) is not null;
             bool isConvoyRoad = ParseConvoyRoadTag(tag) is not null;
-            string? want = tag.StartsWith(HomeTag, StringComparison.Ordinal) || tag.StartsWith(ShopTag, StringComparison.Ordinal)
+            bool isCaravanRoad = tag.StartsWith(RoadTag, StringComparison.Ordinal);
+            bool isPatrolRoad = tag.StartsWith(PatrolRoadTag, StringComparison.Ordinal);
+            string? want = homeSite is not null || isShop
                 || isRobotHome || isRelocate || isConvoyRoad ? ResidentPackage
-                : tag.StartsWith(GuardTag, StringComparison.Ordinal) || isRobotGuard ? PatrolPackage
+                : guardSite is not null || isRobotGuard ? PatrolPackage
                 : null;
             var commands = new List<SimCommand>();
             // Guard squads made by earlier versions (or multiplayer clan squads made before 0.9.8) were led by the player;
@@ -2495,19 +2534,27 @@ public sealed partial class FiefdomSystem
             if (want is not null && !squad.Independent)
             {
                 commands.Add(new SetSquadAutonomy(squad.Id, true, Independent: true, Owner: ModId) { Tick = world.Tick });
-                if (tag.StartsWith(HomeTag, StringComparison.Ordinal))
-                    commands.Add(new SetSquadHome(squad.Id, tag[HomeTag.Length..]) { Tick = world.Tick });
-                else if (tag.StartsWith(GuardTag, StringComparison.Ordinal))
-                    commands.Add(new SetSquadHome(squad.Id, tag[GuardTag.Length..]) { Tick = world.Tick });
+                if (homeSite is not null)
+                    commands.Add(new SetSquadHome(squad.Id, homeSite) { Tick = world.Tick });
+                else if (guardSite is not null)
+                    commands.Add(new SetSquadHome(squad.Id, guardSite) { Tick = world.Tick });
                 Log($"{squad.Name}: no longer led by the player");
             }
-            if (tag.StartsWith(GuardTag, StringComparison.Ordinal) || isRobotGuard || isConvoyRoad)
+            if (guardSite is not null || isRobotGuard || isConvoyRoad)
             {
                 KeepGuardsJobsOn(world, squad);
-                GiveTownSquadOptions(world, squad, "guard");
+                EnsureTownSquadPlayerFlags(world, squad, ownPurse: true, optionsKind: IsLentSquad(squad.Id) ? "lent guard" : "guard");
             }
-            else if (tag.StartsWith(HomeTag, StringComparison.Ordinal) || isRobotHome || isRelocate) GiveTownSquadOptions(world, squad, "resident");
-            else if (tag.StartsWith(ShopTag, StringComparison.Ordinal)) GiveTownSquadOptions(world, squad, "merchant");
+            else if (homeSite is not null || isRobotHome || isRelocate)
+                EnsureTownSquadPlayerFlags(world, squad, ownPurse: true, optionsKind: IsLentSquad(squad.Id) ? "lent resident" : "resident");
+            else if (isShop)
+                EnsureTownSquadPlayerFlags(world, squad, ownPurse: true, optionsKind: "merchant");
+            else if (isAnimal)
+                EnsureTownSquadPlayerFlags(world, squad, ownPurse: false, optionsKind: "animal");
+            else if (isCaravanRoad)
+                EnsureTownSquadPlayerFlags(world, squad, ownPurse: true, optionsKind: "caravan");
+            else if (isPatrolRoad)
+                EnsureTownSquadPlayerFlags(world, squad, ownPurse: true, optionsKind: "patrol");
             if (want is not null && _data.Db.Find(want) is not null && (squad.Ai?.Current is not { } current || current.Id != want))
             {
                 commands.Add(new ChangeAi(squad.Id, want) { Tick = world.Tick });

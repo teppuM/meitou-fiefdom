@@ -183,7 +183,7 @@ public sealed partial class FiefdomSystem
             if (old.Town != convoy.OriginTown || _prisonerConvoys.ContainsKey(old.Serial)) continue;
             existing.Name = $"{town.Name} prisoner convoy {convoy.Serial}";
             existing.ModTags[ModId] = wantTag;
-            GiveTownSquadOptions(world, existing, "guard");
+            EnsureTownSquadPlayerFlags(world, existing, ownPurse: true, optionsKind: "guard");
             Log($"{town.Name}: reused road squad {existing.Id} for prisoner convoy #{convoy.Serial}");
             return existing;
         }
@@ -194,8 +194,7 @@ public sealed partial class FiefdomSystem
         List<SimCommand> ai = [new SetSquadAutonomy(squad.Id, true, Independent: true, Owner: ModId) { Tick = world.Tick }];
         if (_data.Db.Find(ResidentPackage) is not null) ai.Add(new ChangeAi(squad.Id, ResidentPackage) { Tick = world.Tick });
         SendAiForSquad(world, squad, ai);
-        _player.Inputs(world, [new SetSquadUncounted(squad.Id, true, ModId) { Tick = world.Tick }, new SetSquadPurse(squad.Id, true, ModId) { Tick = world.Tick }]);
-        GiveTownSquadOptions(world, squad, "guard");
+        EnsureTownSquadPlayerFlags(world, squad, ownPurse: true, optionsKind: "guard");
         Log($"{town.Name}: road squad {squad.Id} made for prisoner convoy #{convoy.Serial}");
         return squad;
     }
@@ -258,8 +257,7 @@ public sealed partial class FiefdomSystem
         List<SimCommand> ai = [new SetSquadAutonomy(squad.Id, true, Independent: true, Owner: ModId) { Tick = world.Tick }];
         if (_data.Db.Find(ResidentPackage) is not null) ai.Add(new ChangeAi(squad.Id, ResidentPackage) { Tick = world.Tick });
         SendAiForSquad(world, squad, ai);
-        _player.Inputs(world, [new SetSquadUncounted(squad.Id, true, ModId) { Tick = world.Tick }, new SetSquadPurse(squad.Id, true, ModId) { Tick = world.Tick }]);
-        GiveTownSquadOptions(world, squad, c is Patrol ? "patrol" : "caravan");
+        EnsureTownSquadPlayerFlags(world, squad, ownPurse: true, optionsKind: c is Patrol ? "patrol" : "caravan");
         Log($"{town.Name}: road squad {squad.Id} made for {c.Label}");
         return squad;
     }
@@ -393,31 +391,34 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Fiefdom's own resident squad (<c>home:&lt;site&gt;</c>, never <c>guards:&lt;site&gt;</c>) for a standing <c>Lives here: Residents</c> home.
+    /// Fiefdom's own resident squad (<c>home:&lt;site&gt;</c> or overflow chunk, never <c>guards:&lt;site&gt;</c>) with room for a standing
+    /// <c>Lives here: Residents</c> home.
     /// </summary>
     Squad? OwnResidentSquadOfHome(World world, PlayerTown town, string site)
     {
         if (site.Length == 0) return null;
         var homes = Homes(world, town);
         if (homes.Find(h => h.Site.Id == site) is not { } ownHome) return null;
-        string homeTag = HomeTag + site;
-        foreach (var squad in world.Squads.All)
-            if (!squad.Dead && squad.Faction == town.Owner && !_lent.ContainsKey(squad.Id)
-                && squad.ModTags.TryGetValue(ModId, out string? t) && t == homeTag) return squad;
-        if (ownHome.Squad is { } sq && _lent.ContainsKey(sq.Id)) ownHome.Squad = null;
         return HomeSquad(world, town, ownHome);
     }
 
     /// <summary>
-    /// Fiefdom's own squad of a home or guardhouse: tagged for it and not a squad another mod lends the town (lent squads carry the same tag).
+    /// Fiefdom's own squad of a home or guardhouse: tagged for it (including overflow chunks) and not a squad another mod lends the town,
+    /// preferring a chunk with room under the per-squad size limit.
     /// </summary>
     Squad? OwnSquadOfHome(World world, string site)
     {
-        string home = HomeTag + site, guards = GuardTag + site;
+        int maxSquad = MpBridge.MaxSquadSize(world, _data);
+        Squad? fallback = null;
         foreach (var squad in world.Squads.All)
-            if (!squad.Dead && IsHumanFaction(world, squad.Faction) && !_lent.ContainsKey(squad.Id)
-                && squad.ModTags.TryGetValue(ModId, out string? t) && (t == home || t == guards)) return squad;
-        return null;
+        {
+            if (squad.Dead || !IsHumanFaction(world, squad.Faction) || _lent.ContainsKey(squad.Id)) continue;
+            if (!squad.ModTags.TryGetValue(ModId, out string? t)) continue;
+            if (ParseHomeSite(t) != site && ParseGuardSite(t) != site) continue;
+            if (squad.Members.Count < maxSquad) return squad;
+            fallback ??= squad;
+        }
+        return fallback;
     }
 
     void WriteRoads(BinaryWriter w)

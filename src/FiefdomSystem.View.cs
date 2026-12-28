@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Numerics;
+using Meitou.Data.Gameplay.Bodies;
 using Meitou.Data.World;
 using Meitou.Simulation;
 using Meitou.Simulation.Construction;
@@ -564,6 +565,78 @@ public sealed record PersonLine(CharacterId Id, string Name, string Post = "", b
 
     /// <summary>Raw base name falling back to <see cref="Name"/> when empty.</summary>
     public string EffectiveRawName => RawName.Length > 0 ? RawName : Name;
+
+    /// <summary>Total cash (cats) currently accessible to this citizen (own squad purse, plus household purse for on-shift shopkeepers).</summary>
+    public long CashCats { get; init; }
+
+    /// <summary>Plain-English explanation of where <see cref="CashCats"/> is held (shared household purse, guard purse, shop purse, or unloaded).</summary>
+    public string CashNote { get; init; } = "";
+
+    /// <summary>Compact snapshot of all 33 Kenshi stats in <see cref="CitizenStatFields"/> order (empty while unloaded).</summary>
+    public short[] Stats { get; init; } = [];
+}
+
+/// <summary>
+/// Canonical ordered table of all 33 stored Kenshi character stats displayed in the Residents Citizen Stats Sheet, grouped into four columns
+/// (0 Attributes &amp; Athletic, 1 Melee &amp; Weapons, 2 Ranged &amp; Stealth, 3 Medical, Sciences &amp; Trades).
+/// </summary>
+public static class CitizenStatFields
+{
+    public readonly record struct Entry(StatsEnumerated Stat, string Label, byte Column);
+
+    public static readonly Entry[] All =
+    [
+        // Column 0: Attributes & Athletic (7)
+        new(StatsEnumerated.Strength, "Strength", 0),
+        new(StatsEnumerated.Toughness, "Toughness", 0),
+        new(StatsEnumerated.Dexterity, "Dexterity", 0),
+        new(StatsEnumerated.Perception, "Perception", 0),
+        new(StatsEnumerated.Athletics, "Athletics", 0),
+        new(StatsEnumerated.Swimming, "Swimming", 0),
+        new(StatsEnumerated.Dodge, "Dodge", 0),
+        // Column 1: Melee & Weapons (9)
+        new(StatsEnumerated.MeleeAttack, "Melee Attack", 1),
+        new(StatsEnumerated.MeleeDefence, "Melee Defense", 1),
+        new(StatsEnumerated.MartialArts, "Martial Arts", 1),
+        new(StatsEnumerated.Katanas, "Katanas", 1),
+        new(StatsEnumerated.Sabres, "Sabres", 1),
+        new(StatsEnumerated.Hackers, "Hackers", 1),
+        new(StatsEnumerated.HeavyWeapons, "Heavy Weapons", 1),
+        new(StatsEnumerated.Blunt, "Blunt", 1),
+        new(StatsEnumerated.Polearms, "Polearms", 1),
+        // Column 2: Ranged & Stealth (7)
+        new(StatsEnumerated.Turrets, "Turrets", 2),
+        new(StatsEnumerated.Crossbows, "Crossbows", 2),
+        new(StatsEnumerated.FriendlyFire, "Precision Shooting", 2),
+        new(StatsEnumerated.Stealth, "Stealth", 2),
+        new(StatsEnumerated.Lockpicking, "Lockpicking", 2),
+        new(StatsEnumerated.Thieving, "Thieving", 2),
+        new(StatsEnumerated.Assassination, "Assassination", 2),
+        // Column 3: Medical, Sciences & Trades (10)
+        new(StatsEnumerated.Medic, "Field Medic", 3),
+        new(StatsEnumerated.Robotics, "Robotics", 3),
+        new(StatsEnumerated.Science, "Science", 3),
+        new(StatsEnumerated.Engineering, "Engineering", 3),
+        new(StatsEnumerated.Farming, "Farming", 3),
+        new(StatsEnumerated.Cooking, "Cooking", 3),
+        new(StatsEnumerated.Labouring, "Labouring", 3),
+        new(StatsEnumerated.SmithingWeapon, "Weapon Smith", 3),
+        new(StatsEnumerated.SmithingArmour, "Armor Smith", 3),
+        new(StatsEnumerated.SmithingBow, "Crossbow Smith", 3),
+    ];
+
+    public static short[] Capture(Meitou.Simulation.Bodies.CharacterStats? stats)
+    {
+        if (stats is null) return [];
+        var values = new short[All.Length];
+        for (int i = 0; i < All.Length; i++)
+        {
+            float raw = stats[All[i].Stat];
+            int rounded = float.IsFinite(raw) ? (int)MathF.Round(raw) : 0;
+            values[i] = (short)Math.Clamp(rounded, -999, 999);
+        }
+        return values;
+    }
 }
 
 public sealed partial class FiefdomSystem
@@ -1904,16 +1977,65 @@ public sealed partial class FiefdomSystem
             var (tag, two, female) = ResidentTagOf(world, c);
             var status = ResidentStatusOf(world, id, state.Key);
             var (actKind, actText) = DescribeResidentActivity(world, town, state, id, c, status, stockRecords, stockBoxes);
-            bool isRobot = !c.IsNone && world.Characters.TryResolveNext(c, out int rSlot) && world.Characters.Cold(rSlot) is { } rCold && IsRobot(rCold);
+            var cold = !c.IsNone && world.Characters.TryResolveNext(c, out int rSlot) ? world.Characters.Cold(rSlot) : null;
+            bool isRobot = cold is not null && IsRobot(cold);
+            var (cashCats, cashNote) = CitizenPurseInfo(world, id, r, cold);
+            short[] statsSnapshot = CitizenStatFields.Capture(cold?.Stats);
             string relocateTo = _relocations.TryGetValue(id, out var rel)
                 ? (rel.Returning ? (FindTown(world, rel.OriginTown)?.Name ?? rel.OriginTown) : (FindTown(world, rel.DestTown)?.Name ?? rel.DestTown))
                 : "";
             people.Add(new PersonLine(c, WindowDisplayName(id, r.Name), post, r.FromPlayer, tag, two, female, id, status, actKind, actText, isRobot, relocateTo)
             {
                 RawName = r.Name,
+                CashCats = cashCats,
+                CashNote = cashNote,
+                Stats = statsSnapshot,
             });
         }
         return people;
+    }
+
+    (long CashCats, string CashNote) CitizenPurseInfo(World world, ulong id, Resident r, CharacterCold? cold)
+    {
+        if (cold is null) return (0L, FiefdomText.T("Purse unavailable while unloaded"));
+        var primary = world.Squads.Find(cold.SquadId) is { OwnPurse: true } sq ? sq : null;
+        if (primary is null) return (0L, FiefdomText.T("No personal or squad purse"));
+
+        var homeSq = MerchantHomePurseSquad(world, id, primary);
+        long primaryMoney = primary.Money > 0 ? primary.Money : 0L;
+        long homeMoney = homeSq is { Money: > 0 } ? homeSq.Money : 0L;
+        long total = primaryMoney + homeMoney;
+
+        string tag = primary.ModTags.TryGetValue(ModId, out string? t) ? t : "";
+        string note;
+        if (tag.StartsWith(ShopTag, StringComparison.Ordinal))
+        {
+            note = homeSq is not null
+                ? FiefdomText.T($"Shop counter purse: c.{FiefdomView.FormatNum(primaryMoney)} | Household purse (shared): c.{FiefdomView.FormatNum(homeMoney)}")
+                : FiefdomText.T($"Shop counter purse: c.{FiefdomView.FormatNum(primaryMoney)}");
+        }
+        else if (tag.StartsWith(GuardTag, StringComparison.Ordinal) || ParseRobotSquadTown(tag, out bool isRg) is not null && isRg)
+        {
+            note = FiefdomText.T($"Guard squad purse (shared): c.{FiefdomView.FormatNum(primaryMoney)}");
+        }
+        else if (ParseRobotSquadTown(tag, out bool isRobotGuard) is not null && !isRobotGuard)
+        {
+            note = FiefdomText.T($"Robot residents purse (shared): c.{FiefdomView.FormatNum(primaryMoney)}");
+        }
+        else if (InRoadSquad(world, primary.Id))
+        {
+            note = FiefdomText.T($"Road squad purse (shared): c.{FiefdomView.FormatNum(primaryMoney)}");
+        }
+        else if (tag.StartsWith(HomeTag, StringComparison.Ordinal))
+        {
+            string homeLabel = r.Home.Length > 0 ? NameOfSite(world, r.Home) : "home";
+            note = FiefdomText.T($"Household purse ({homeLabel}, shared): c.{FiefdomView.FormatNum(primaryMoney)}");
+        }
+        else
+        {
+            note = FiefdomText.T($"Squad purse (shared): c.{FiefdomView.FormatNum(primaryMoney)}");
+        }
+        return (total, note);
     }
 
     /// <summary>

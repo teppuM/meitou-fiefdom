@@ -235,9 +235,21 @@ public sealed partial class FiefdomSystem
     const float TownEdgeBuffer = 120f;
 
     /// <summary>
-    /// Horizontal safety margin around an outside-town ground item or animal: porters and butchers wait if an awake hostile stands within this range.
+    /// Maximum horizontal distance from an actual complete town building or gate that porters, butchers, and incinerators may scavenge.
+    /// Keeps workers anchored to the built settlement even if a far watchtower expands the outpost radius.
     /// </summary>
-    const float OutsideThreatRange = 150f;
+    const float ScavengeBuildingReach = 450f;
+
+    /// <summary>
+    /// Buffer past non-player level sites (ruins, nests, NPC towns) that outdoor scavengers avoid unless an owned building stands right beside them.
+    /// </summary>
+    const float RuinExcludeBuffer = 60f;
+    const float RuinOwnedOverrideReach = 220f;
+
+    /// <summary>
+    /// Horizontal safety margin around a ground item or animal: porters, butchers, and incinerators wait if an awake hostile stands within this range.
+    /// </summary>
+    const float OutsideThreatRange = 180f;
 
     /// <summary>
     /// Horizontal radius for scooping additional loose ground items of the same record from the same pile on one tidy trip.
@@ -257,32 +269,64 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// Whether <paramref name="at"/> lies inside <paramref name="town"/>'s radius, within <see cref="GateOuterReach"/> of any finished wall gate of
-    /// <paramref name="town"/>, or within <see cref="TownEdgeBuffer"/> past its perimeter.
+    /// Whether <paramref name="at"/> lies inside <paramref name="town"/>'s scavengeable envelope: within its town border or gate apron, anchored
+    /// within <see cref="ScavengeBuildingReach"/> of an actual non-foliage complete building/gate (when the town has any), and outside any
+    /// overlapping non-player ruin, nest, or NPC town unless a complete owned building stands right beside it.
     /// </summary>
     bool InTownOrNearGate(World world, Vector3 at, PlayerTown town)
     {
-        if (InTown(at, town)) return true;
         var pos2 = new Vector2(at.X, at.Z);
         float edgeR = town.Radius + TownEdgeBuffer;
-        if (Vector2.DistanceSquared(pos2, Centre(town)) <= edgeR * edgeR) return true;
-        float gateR2 = GateOuterReach * GateOuterReach;
-        foreach (var gate in FinishedGates(world, town))
-            if (Vector2.DistanceSquared(pos2, new(gate.Position.X, gate.Position.Z)) <= gateR2)
-                return true;
-        return false;
+        bool inRange = InTown(at, town) || Vector2.DistanceSquared(pos2, Centre(town)) <= edgeR * edgeR;
+        if (!inRange)
+        {
+            float gateR2 = GateOuterReach * GateOuterReach;
+            foreach (var gate in FinishedGates(world, town))
+                if (Vector2.DistanceSquared(pos2, new(gate.Position.X, gate.Position.Z)) <= gateR2)
+                {
+                    inRange = true;
+                    break;
+                }
+        }
+        if (!inRange) return false;
+
+        var sites = GetWorldIndex(world).ForTown(town.Number).CompleteSites;
+        if (sites.Count > 0)
+        {
+            float nearestSq = float.MaxValue;
+            for (int i = 0; i < sites.Count; i++)
+            {
+                var s = sites[i];
+                float d2 = Vector2.DistanceSquared(pos2, new(s.Position.X, s.Position.Z));
+                if (d2 < nearestSq) nearestSq = d2;
+            }
+            if (nearestSq > ScavengeBuildingReach * ScavengeBuildingReach) return false;
+
+            if (!IsCityProperty(town) && nearestSq > RuinOwnedOverrideReach * RuinOwnedOverrideReach)
+            {
+                for (int i = 0; i < _data.Sites.Count; i++)
+                {
+                    var npc = _data.Sites[i];
+                    float nr = npc.Town.Radius;
+                    if (nr <= 0f) continue;
+                    float exR = nr + RuinExcludeBuffer;
+                    if (Vector2.DistanceSquared(pos2, new(npc.Position.X, npc.Position.Z)) <= exR * exR)
+                        return false;
+                }
+            }
+        }
+        return true;
     }
 
     /// <summary>
-    /// Whether <paramref name="at"/> is safe for an unarmed townsperson (porter or butcher) to walk to: always true inside <paramref name="town"/>;
-    /// outside the town radius, requires the town not be mustered, any recent fight to have settled, and no awake hostile within
-    /// <see cref="OutsideThreatRange"/> of <paramref name="at"/>.
+    /// Whether <paramref name="at"/> is safe for an unarmed townsperson (porter, butcher, or incinerator) to walk to: blocks while the town is
+    /// mustered, blocks outside the town during a recent fight cooldown, and always checks for awake hostiles within <see cref="OutsideThreatRange"/>
+    /// of <paramref name="at"/> even inside the town radius.
     /// </summary>
     bool OutsideSpotSafe(World world, PlayerTown town, string key, Vector3 at)
     {
-        if (InTown(at, town)) return true;
         if (_mustered.ContainsKey(key)) return false;
-        if (_lastFight.TryGetValue(key, out long last) && world.Tick - last < FightOverTicks) return false;
+        if (!InTown(at, town) && _lastFight.TryGetValue(key, out long last) && world.Tick - last < FightOverTicks) return false;
         if (_aggro is null) return true;
 
         var rels = _aggro.Relations;
@@ -296,6 +340,7 @@ public sealed partial class FiefdomSystem
                 continue;
             var op = table.Next[s].Position;
             if (Vector2.DistanceSquared(pos2, new(op.X, op.Z)) > r2) continue;
+            if (HasReleaseAmnesty(other, town.Owner)) continue;
             if (Meitou.Simulation.Aggro.AggroSystem.IsEnemy(rels, town.Owner, other.Faction)
                 || MarkedOnSight(state, other)
                 || _foughtTown.ContainsKey(table.IdOf(s)))
@@ -909,10 +954,12 @@ public sealed partial class FiefdomSystem
                 }
                 else if (Vector2.Distance(new(at.X, at.Z), new(g.Position.X, g.Position.Z)) > PorterReach)
                 {
-                    if (round.WalkStarted > 0 && world.Tick - round.WalkStarted > round.WalkLimit)
+                    bool pathFailed = round.WalkStarted > 0 && cold.PathFailed && world.Tick > round.WalkStarted;
+                    if (pathFailed || (round.WalkStarted > 0 && world.Tick - round.WalkStarted > round.WalkLimit))
                     {
+                        cold.PathFailed = false;
                         _tidySkip[round.GroundId] = world.Tick + TidySkipTicks;
-                        Log($"{cold.Name}: tidy walk to ground item {round.GroundId} ({g.Item.Name}) timed out; skipping");
+                        Log($"{cold.Name}: tidy walk to ground item {round.GroundId} ({g.Item.Name}) {(pathFailed ? "failed to find path" : "timed out")}; skipping");
                         _rounds.Remove(id);
                     }
                     else
@@ -1030,9 +1077,11 @@ public sealed partial class FiefdomSystem
                 }
                 else if (!AtSiteStandSpot(world, slot, site))
                 {
-                    if (round.WalkStarted > 0 && world.Tick - round.WalkStarted > round.WalkLimit)
+                    bool pathFailed = round.WalkStarted > 0 && cold.PathFailed && world.Tick > round.WalkStarted;
+                    if (pathFailed || (round.WalkStarted > 0 && world.Tick - round.WalkStarted > round.WalkLimit))
                     {
-                        Log($"{cold.Name}: walk to town stock {supplyId} timed out; armory round dropped");
+                        cold.PathFailed = false;
+                        Log($"{cold.Name}: walk to town stock {supplyId} {(pathFailed ? "failed to find path" : "timed out")}; armory round dropped");
                         _supplySkip[id] = world.Tick + TidySkipTicks;
                         _rounds.Remove(id);
                     }
@@ -1102,10 +1151,12 @@ public sealed partial class FiefdomSystem
                 {
                     if (!AtSiteStandSpot(world, slot, site))
                     {
-                        if (round.WalkStarted > 0 && world.Tick - round.WalkStarted > round.WalkLimit)
+                        bool pathFailed = round.WalkStarted > 0 && cold.PathFailed && world.Tick > round.WalkStarted;
+                        if (pathFailed || (round.WalkStarted > 0 && world.Tick - round.WalkStarted > round.WalkLimit))
                         {
                             // A box the porter cannot get near: the goods stay in the pack, and unload rounds wait a minute before another try.
-                            Log($"{cold.Name}: walk to {site.Name} {tidyBoxId} timed out; round dropped");
+                            cold.PathFailed = false;
+                            Log($"{cold.Name}: walk to {site.Name} {tidyBoxId} {(pathFailed ? "failed to find path" : "timed out")}; round dropped");
                             _supplySkip[id] = world.Tick + TidySkipTicks;
                             _rounds.Remove(id);
                         }
@@ -1217,9 +1268,11 @@ public sealed partial class FiefdomSystem
                 }
                 else if (!AtSiteStandSpot(world, slot, site))
                 {
-                    if (round.WalkStarted > 0 && world.Tick - round.WalkStarted > round.WalkLimit)
+                    bool pathFailed = round.WalkStarted > 0 && cold.PathFailed && world.Tick > round.WalkStarted;
+                    if (pathFailed || (round.WalkStarted > 0 && world.Tick - round.WalkStarted > round.WalkLimit))
                     {
-                        Log($"{cold.Name}: walk to the food box {boxId} timed out; meal round dropped");
+                        cold.PathFailed = false;
+                        Log($"{cold.Name}: walk to the food box {boxId} {(pathFailed ? "failed to find path" : "timed out")}; meal round dropped");
                         _foodBoxSkip[boxId] = world.Tick + TidySkipTicks;
                         _rounds.Remove(id);
                     }
@@ -1280,18 +1333,22 @@ public sealed partial class FiefdomSystem
                 {
                     round.To.RemoveAt(0);
                     round.WalkStarted = 0;
+                    round.Walking = false;
                 }
                 else
                 {
                     var there = table.Next[ts].Position;
                     if (Vector2.Distance(new(at.X, at.Z), new(there.X, there.Z)) > PorterReach)
                     {
-                        if (round.WalkStarted > 0 && world.Tick - round.WalkStarted > round.WalkLimit)
+                        bool pathFailed = round.WalkStarted > 0 && cold.PathFailed && world.Tick > round.WalkStarted;
+                        if (pathFailed || (round.WalkStarted > 0 && world.Tick - round.WalkStarted > round.WalkLimit))
                         {
+                            cold.PathFailed = false;
                             _mealSkip[to] = world.Tick + MealSkipTicks;
-                            Log($"{cold.Name}: walk to bring a meal to {them.Name} timed out; skipping");
+                            Log($"{cold.Name}: walk to bring a meal to {them.Name} {(pathFailed ? "failed to find path" : "timed out")}; skipping");
                             round.To.RemoveAt(0);
                             round.WalkStarted = 0;
+                            round.Walking = false;
                         }
                         else
                         {
@@ -1521,6 +1578,7 @@ public sealed partial class FiefdomSystem
         }
         else return;
 
+        cold.PathFailed = false;
         var result = TaskStart.Start(world, slot, new TaskRequest(CharacterTask.GoTo, (TaskType)RunnerRow, TaskSource.Job)
         {
             Job = k, Point = point, Mode = (byte)Meitou.Simulation.Movement.SpeedMode.Free,

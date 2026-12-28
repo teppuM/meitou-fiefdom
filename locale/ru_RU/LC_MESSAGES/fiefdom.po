@@ -5817,3 +5817,174 @@ msgstr "Забирать предметы вроде бинтов и еды, о�
 
 msgid "take non-gear items from fallen attackers"
 msgstr "забирать обычные предметы у павших нападавших"
+
+msgid "CASH"
+msgstr "КАПИТАЛ"
+
+msgid "ACTIONS"
+msgstr "ДЕЙСТВИЯ"
+
+msgid "Stats"
+msgstr "Статы"
+
+msgid "Open full stats and cash sheet for this resident"
+msgstr "Открыть полную карточку характеристик и денег этого жителя"
+
+msgid "Move v"
+msgstr "Перев. v"
+
+msgid "Rejoin"
+msgstr "В отряд"
+
+msgid "Back to People"
+msgstr "Назад к жителям"
+
+msgid "Next >"
+msgstr "Далее >"
+
+msgid "< Prev"
+msgstr "< Назад"
+
+msgid "Cash available:"
+msgstr "Доступно денег:"
+
+msgid "Stats are unavailable while this resident's area is unloaded. Move closer or wait for their zone to load."
+msgstr "Характеристики недоступны, пока зона этого жителя не загружена. Подойдите ближе или дождитесь загрузки."
+
+msgid "ATTRIBUTES & ATHLETIC"
+msgstr "АТРИБУТЫ И АТЛЕТИКА"
+
+msgid "MELEE & WEAPONS"
+msgstr "БЛИЖНИЙ БОЙ И ОРУЖИЕ"
+
+msgid "RANGED & STEALTH"
+msgstr "ДАЛЬНИЙ БОЙ И СКРЫТНОСТЬ"
+
+msgid "MEDICAL, SCIENCE & TRADES"
+msgstr "МЕДИЦИНА, НАУКА И РЕМЁСЛА"
+
+msgid "Strength"
+msgstr "Сила"
+
+msgid "Toughness"
+msgstr "Крепость"
+
+msgid "Dexterity"
+msgstr "Ловкость"
+
+msgid "Perception"
+msgstr "Восприятие"
+
+msgid "Athletics"
+msgstr "Атлетика"
+
+msgid "Swimming"
+msgstr "Плавание"
+
+msgid "Dodge"
+msgstr "Уклонение"
+
+msgid "Melee Attack"
+msgstr "Атака в ближнем бою"
+
+msgid "Melee Defense"
+msgstr "Защита в ближнем бою"
+
+msgid "Martial Arts"
+msgstr "Боевые искусства"
+
+msgid "Katanas"
+msgstr "Катаны"
+
+msgid "Sabres"
+msgstr "Сабли"
+
+msgid "Hackers"
+msgstr "Тяжёлые клинки"
+
+msgid "Heavy Weapons"
+msgstr "Тяжёлое оружие"
+
+msgid "Blunt"
+msgstr "Дробящее оружие"
+
+msgid "Polearms"
+msgstr "Древковое оружие"
+
+msgid "Turrets"
+msgstr "Турели"
+
+msgid "Crossbows"
+msgstr "Арбалеты"
+
+msgid "Precision Shooting"
+msgstr "Точная стрельба"
+
+msgid "Stealth"
+msgstr "Скрытность"
+
+msgid "Lockpicking"
+msgstr "Взлом замков"
+
+msgid "Thieving"
+msgstr "Воровство"
+
+msgid "Assassination"
+msgstr "Убийство"
+
+msgid "Field Medic"
+msgstr "Полевая медицина"
+
+msgid "Science"
+msgstr "Наука"
+
+msgid "Engineering"
+msgstr "Инженерия"
+
+msgid "Farming"
+msgstr "Фермерство"
+
+msgid "Cooking"
+msgstr "Готовка"
+
+msgid "Labouring"
+msgstr "Труд"
+
+msgid "Weapon Smith"
+msgstr "Ковка оружия"
+
+msgid "Armor Smith"
+msgstr "Ковка брони"
+
+msgid "Crossbow Smith"
+msgstr "Изготовление арбалетов"
+
+msgid "Purse unavailable while unloaded"
+msgstr "Кошелёк недоступен, пока зона не загружена"
+
+msgid "No personal or squad purse"
+msgstr "Нет личного или отрядного кошелька"
+
+msgid "Shop counter purse: c.{1} | Household purse (shared): c.{2}"
+msgstr "Касса прилавка: c.{1} | Общая касса дома: c.{2}"
+
+msgid "Shop counter purse: c.{1}"
+msgstr "Касса прилавка: c.{1}"
+
+msgid "Guard squad purse (shared): c.{1}"
+msgstr "Касса отряда стражи (общая): c.{1}"
+
+msgid "Robot residents purse (shared): c.{1}"
+msgstr "Касса жителей-роботов (общая): c.{1}"
+
+msgid "Road squad purse (shared): c.{1}"
+msgstr "Касса дорожного отряда (общая): c.{1}"
+
+msgid "Household purse ({1}, shared): c.{2}"
+msgstr "Касса дома ({1}, общая): c.{2}"
+
+msgid "Squad purse (shared): c.{1}"
+msgstr "Касса отряда (общая): c.{1}"
+
+msgid "home"
+msgstr "дом"

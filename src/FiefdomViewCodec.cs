@@ -12,7 +12,7 @@ public sealed class FiefdomViewCodec
 {
     public const string ExtraName = "view";
     public const string ExtraKey = FiefdomSystem.ModId + ":" + ExtraName;
-    const byte WireVersion = 13;
+    const byte WireVersion = 14;
 
     readonly object _encodeLock = new();
     FiefdomView? _lastEncodedView;
@@ -67,6 +67,7 @@ public sealed class FiefdomViewCodec
             s_lastSyncedView = replicated;
             s_lastSyncedSeat = seatId;
             FiefdomSystem.View = replicated;
+            FiefdomSystem.SyncReplicaRawNames(replicated);
             FiefdomSystem.SyncReplicaTitles(replicated.CharTitles);
             FiefdomSystem.MapHiddenCharacters = replicated.MapHidden is HashSet<CharacterId> hs ? hs : [.. replicated.MapHidden];
             FiefdomSystem.MapMobileCharacters = replicated.MapMobile is Dictionary<CharacterId, int> mm ? mm : new Dictionary<CharacterId, int>(replicated.MapMobile);
@@ -98,7 +99,7 @@ public sealed class FiefdomViewCodec
     public FiefdomView Read(BinaryReader r)
     {
         byte ver = r.ReadByte();
-        if (ver != WireVersion) return FiefdomView.Empty;
+        if (ver is not (13 or WireVersion)) return FiefdomView.Empty;
 
         int n = r.ReadInt32();
         var towns = new HashSet<int>(n);
@@ -134,7 +135,7 @@ public sealed class FiefdomViewCodec
         for (int i = 0; i < n; i++)
         {
             int num = r.ReadInt32();
-            details[num] = ReadTownView(r);
+            details[num] = ReadTownView(r, ver);
         }
 
         n = r.ReadInt32();
@@ -457,7 +458,7 @@ public sealed class FiefdomViewCodec
         w.Write(t.PrisonerConvoyMinBatch); w.Write(t.ForwardAllPrisoners);
     }
 
-    static TownView ReadTownView(BinaryReader r)
+    static TownView ReadTownView(BinaryReader r, byte ver)
     {
         int number = r.ReadInt32(); string name = r.ReadString(); string region = r.ReadString();
         bool open = r.ReadBoolean(); int cap = r.ReadInt32(); var pace = (ArrivalPace)r.ReadByte();
@@ -476,10 +477,10 @@ public sealed class FiefdomViewCodec
         n = r.ReadInt32(); var posts = new List<PostLine>(n);
         for (int i = 0; i < n; i++)
             posts.Add(new PostLine(r.ReadString(), r.ReadString(), (PostKind)r.ReadByte(), r.ReadInt32(), ReadHolders(r), r.ReadBoolean(), r.ReadBoolean(), (Goods)r.ReadInt32()));
-        var unposted = ReadPeople(r);
+        var unposted = ReadPeople(r, ver);
         n = r.ReadInt32(); var lines = new List<WorkLine>(n);
         for (int i = 0; i < n; i++) lines.Add(ReadWorkLine(r));
-        var people = ReadPeople(r);
+        var people = ReadPeople(r, ver);
         long lastPaid = r.ReadInt64(); int lastUnpaid = r.ReadInt32();
         n = r.ReadInt32(); var policies = new List<PolicyLine>(n);
         for (int i = 0; i < n; i++) policies.Add(new PolicyLine(r.ReadString(), r.ReadString(), r.ReadBoolean(), r.ReadString(), r.ReadBoolean(), (DownedFate)r.ReadByte(), (SexMask)r.ReadByte(), r.ReadBoolean()));
@@ -697,17 +698,46 @@ public sealed class FiefdomViewCodec
             w.Write(p.TwoSexes); w.Write(p.Female); w.Write(p.LastingId); w.Write((byte)p.Status);
             w.Write((byte)p.ActivityKind); w.Write(p.Activity);
             w.Write(p.IsRobot); w.Write(p.RelocateTo); w.Write(p.RawName);
+            w.Write(p.CashCats); w.Write(p.CashNote);
+            int statLen = Math.Min(p.Stats.Length, byte.MaxValue);
+            w.Write((byte)statLen);
+            for (int si = 0; si < statLen; si++) w.Write(p.Stats[si]);
         }
     }
 
-    static List<PersonLine> ReadPeople(BinaryReader r)
+    static List<PersonLine> ReadPeople(BinaryReader r, byte ver)
     {
         int n = r.ReadInt32(); var list = new List<PersonLine>(n);
         for (int i = 0; i < n; i++)
-            list.Add(new PersonLine(ReadCharId(r), r.ReadString(), r.ReadString(), r.ReadBoolean(), r.ReadString(),
-                r.ReadBoolean(), r.ReadBoolean(), r.ReadUInt64(), (ResidentStatus)r.ReadByte(), (ResidentActivityKind)r.ReadByte(), r.ReadString(),
-                r.ReadBoolean(), r.ReadString())
-            { RawName = r.ReadString() });
+        {
+            var id = ReadCharId(r); string name = r.ReadString(); string post = r.ReadString();
+            bool fromPlayer = r.ReadBoolean(); string tag = r.ReadString();
+            bool twoSexes = r.ReadBoolean(); bool female = r.ReadBoolean();
+            ulong lastingId = r.ReadUInt64(); var status = (ResidentStatus)r.ReadByte();
+            var actKind = (ResidentActivityKind)r.ReadByte(); string activity = r.ReadString();
+            bool isRobot = r.ReadBoolean(); string relocateTo = r.ReadString(); string rawName = r.ReadString();
+            long cashCats = 0L;
+            string cashNote = "";
+            short[] stats = [];
+            if (ver >= 14)
+            {
+                cashCats = r.ReadInt64();
+                cashNote = r.ReadString();
+                int statLen = r.ReadByte();
+                if (statLen > 0)
+                {
+                    stats = new short[statLen];
+                    for (int si = 0; si < statLen; si++) stats[si] = r.ReadInt16();
+                }
+            }
+            list.Add(new PersonLine(id, name, post, fromPlayer, tag, twoSexes, female, lastingId, status, actKind, activity, isRobot, relocateTo)
+            {
+                RawName = rawName,
+                CashCats = cashCats,
+                CashNote = cashNote,
+                Stats = stats,
+            });
+        }
         return list;
     }
 

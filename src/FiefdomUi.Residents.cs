@@ -122,9 +122,11 @@ sealed partial class FiefdomUi
         var rhead = new UiNode(keys.Node("res-col-head")) { Placement = P(w - 6f, 22f, 3f, 3f), Style = keys.HeaderBar, Pickable = false };
         if (s_resSubTab == 0)
         {
-            rhead.Children.Add(new UiNode(keys.Node("res-ch-1"), UiNodeKind.Label) { Placement = P(new UiLength(0f, 0.30f), 20f, 8f, 1f), Style = keys.CardTitle, Text = "NAME" });
-            rhead.Children.Add(new UiNode(keys.Node("res-ch-2"), UiNodeKind.Label) { Placement = P(new UiLength(-220f, 0.70f), 20f, new UiLength(8f, 0.30f), 1f), Style = keys.CardTitle, Text = "ASSIGNED POST" });
-            rhead.Children.Add(new UiNode(keys.Node("res-ch-3"), UiNodeKind.Label) { Placement = P(180f, 20f, Right: 8f, Top: 1f), Style = keys.RightText, Text = FiefdomText.T($"{HexDim}RIGHT NOW") });
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-1"), UiNodeKind.Label) { Placement = P(new UiLength(-12f, 0.24f), 20f, 8f, 1f), Style = keys.CardTitle, Text = "NAME" });
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-2"), UiNodeKind.Label) { Placement = P(new UiLength(-8f, 0.22f), 20f, new UiLength(4f, 0.24f), 1f), Style = keys.CardTitle, Text = "ASSIGNED POST" });
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-cash"), UiNodeKind.Label) { Placement = P(new UiLength(-6f, 0.09f), 20f, new UiLength(0f, 0.46f), 1f), Style = keys.RightText, Text = FiefdomText.T($"{HexDim}CASH") });
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-3"), UiNodeKind.Label) { Placement = P(new UiLength(-96f, 0.45f), 20f, new UiLength(6f, 0.55f), 1f), Style = keys.CardTitle, Text = "RIGHT NOW" });
+            rhead.Children.Add(new UiNode(keys.Node("res-ch-act"), UiNodeKind.Label) { Placement = P(80f, 20f, Right: 8f, Top: 1f), Style = keys.RightText, Text = FiefdomText.T($"{HexDim}ACTIONS") });
         }
         else if (s_resSubTab == 1)
         {
@@ -152,6 +154,20 @@ sealed partial class FiefdomUi
             rhead.Children.Add(new UiNode(keys.Node("res-ch-2"), UiNodeKind.Label) { Placement = P(76f, 20f, Right: 8f, Top: 1f), Style = keys.RightText, Text = FiefdomText.T($"{HexDim}ACTION") });
         }
         card.Children.Add(rhead);
+
+        int statsIdx = -1;
+        if (s_resSubTab == 0 && s_statsLastingId != 0)
+        {
+            for (int si = 0; si < town.People.Count; si++)
+                if (town.People[si].LastingId == s_statsLastingId) { statsIdx = si; break; }
+            if (statsIdx < 0) s_statsLastingId = 0;
+        }
+
+        if (s_resSubTab == 0 && statsIdx >= 0)
+        {
+            BuildCitizenStatsSheet(parent, w, cardY, cardH, keys, town, statsIdx);
+            return;
+        }
 
         var scroll = new UiNode(keys.Node("res-scroll"), UiNodeKind.ScrollView)
         {
@@ -192,19 +208,25 @@ sealed partial class FiefdomUi
                     ResidentStatus.Missing => "missing",
                     _ => working ? "working" : "idle",
                 };
+                string cashText = $"c.{FiefdomView.FormatNum(p.CashCats)}";
                 if (q.Length > 0 && !p.Name.Contains(q, StringComparison.OrdinalIgnoreCase)
                     && !p.EffectiveRawName.Contains(q, StringComparison.OrdinalIgnoreCase)
                     && !p.Post.Contains(q, StringComparison.OrdinalIgnoreCase)
                     && !p.Tag.Contains(q, StringComparison.OrdinalIgnoreCase)
                     && !p.Activity.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    && !p.CashNote.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    && !cashText.Contains(q, StringComparison.OrdinalIgnoreCase)
                     && !statusWord.Contains(q, StringComparison.OrdinalIgnoreCase)) continue;
 
                 var row = new UiNode(keys.Node($"res-person-row-{i}"))
                 {
                     Placement = P(UiLength.Fill, 26f), Style = shown % 2 == 0 ? keys.RowEven : keys.RowOdd,
                 };
-                string nameFull = p.Tag.Length > 0 ? $"{p.Name} · {p.Tag}" : p.Name;
-                string fitName = FitText(nameFull, rowW * 0.30f - 14f, 0.90f);
+                string displayName = p.LastingId != 0
+                    ? FiefdomSystem.LiveWindowDisplayName(p.LastingId, p.EffectiveRawName, p.Name)
+                    : p.Name;
+                string nameFull = p.Tag.Length > 0 ? $"{displayName} · {p.Tag}" : displayName;
+                string fitName = FitText(nameFull, rowW * 0.24f - 14f, 0.90f);
                 int nameDot = fitName.IndexOf(" · ", StringComparison.Ordinal);
                 string nameColour = away ? HexBad : stalled ? HexGold : HexBright;
                 string nameStyled = nameDot >= 0
@@ -212,7 +234,7 @@ sealed partial class FiefdomUi
                     : $"{nameColour}{Esc(fitName)}";
                 row.Children.Add(new UiNode(keys.Node($"res-person-{i}"), UiNodeKind.Label)
                 {
-                    Placement = P(new UiLength(0f, 0.30f), 24f, 8f, 1f), Style = keys.Text, Text = nameStyled,
+                    Placement = P(new UiLength(-12f, 0.24f), 24f, 8f, 1f), Style = keys.Text, Text = nameStyled,
                     Tooltip = fitName != nameFull ? nameFull : "",
                 });
                 bool hasTitleHook = FiefdomSystem.HasCustomTitleEditor && !p.Id.IsNone;
@@ -220,24 +242,38 @@ sealed partial class FiefdomUi
                 bool showReclaim = p.FromPlayer && !away;
                 bool showUnassign = away && working;
                 bool showEvict = away;
-                const float evictBtnW = 56f, unassignBtnW = 72f, relocateBtnW = 86f, titleBtnW = 50f, btnGap = 4f;
-                float reclaimBtnW = Math.Clamp(ButtonW("Rejoin squad", 98f), 98f, 114f);
-                float btnArea = (showEvict ? evictBtnW + btnGap : 0f)
+                bool compactBtns = rowW < 940f;
+                float evictBtnW = compactBtns ? 48f : 56f, unassignBtnW = compactBtns ? 62f : 72f;
+                float relocateBtnW = compactBtns ? 60f : 86f, titleBtnW = compactBtns ? 42f : 50f, statsBtnW = compactBtns ? 42f : 48f, btnGap = 4f;
+                string relocateLabel = p.RelocateTo.Length > 0 ? "Moving v" : (compactBtns ? "Move v" : "Relocate v");
+                string reclaimLabel = compactBtns ? "Rejoin" : "Rejoin squad";
+                float reclaimBtnW = compactBtns ? 56f : Math.Clamp(ButtonW(reclaimLabel, 98f), 98f, 114f);
+                float btnArea = statsBtnW + btnGap
+                    + (showEvict ? evictBtnW + btnGap : 0f)
                     + (showUnassign ? unassignBtnW + btnGap : 0f)
                     + (showRelocate ? relocateBtnW + btnGap : 0f)
                     + (showReclaim ? reclaimBtnW + btnGap : 0f)
                     + (!away && hasTitleHook ? titleBtnW + btnGap : 0f);
                 float rightOffset = 8f + btnArea;
-                float statusW = away ? 84f : (rowW < 820f ? 128f : 168f);
-                float postW = Math.Max(36f, rowW * 0.70f - rightOffset - statusW - 12f);
+                float postW = Math.Max(32f, rowW * 0.22f - 10f);
                 string postPlain = working ? (away ? FiefdomText.T($"{p.Post} (reserved)") : p.Post) : "No post";
                 string fitPost = FitText(postPlain, postW, 0.90f);
                 row.Children.Add(new UiNode(keys.Node($"res-post-{i}"), UiNodeKind.Label)
                 {
-                    Placement = P(new UiLength(-(rightOffset + statusW + 12f), 0.70f), 24f, new UiLength(8f, 0.30f), 1f), Style = keys.Text,
+                    Placement = P(new UiLength(-8f, 0.22f), 24f, new UiLength(4f, 0.24f), 1f), Style = keys.Text,
                     Text = working ? $"{(away ? HexDim : HexInk)}{Esc(fitPost)}" : FiefdomText.T($"{HexDim}No post"),
                     Tooltip = working && fitPost != postPlain ? postPlain : "",
                 });
+                string cashColour = p.CashCats > 0 ? HexGold : HexDim;
+                float cashColW = Math.Max(46f, rowW * 0.09f - 6f);
+                string fitCash = FitText(cashText, cashColW - 2f, 0.88f);
+                row.Children.Add(new UiNode(keys.Node($"res-cash-{i}"), UiNodeKind.Label)
+                {
+                    Placement = P(new UiLength(-6f, 0.09f), 24f, new UiLength(0f, 0.46f), 1f), Style = keys.RightText,
+                    Text = $"{cashColour}{Esc(fitCash)}",
+                    Tooltip = Esc(p.CashNote.Length > 0 ? p.CashNote : cashText),
+                });
+                float statusW = Math.Max(36f, rowW * 0.45f - rightOffset - 10f);
                 string rawActivity = p.Activity.Length > 0 ? p.Activity : (working ? "Working" : "Idle");
                 string actColour = p.ActivityKind switch
                 {
@@ -249,9 +285,9 @@ sealed partial class FiefdomUi
                 string fitActivity = FitText(rawActivity, statusW - 4f, 0.88f);
                 string stateText = p.Status switch
                 {
-                    ResidentStatus.Enslaved => FiefdomText.T($"{HexBad}ENSLAVED"),
-                    ResidentStatus.Captured => FiefdomText.T($"{HexBad}CAPTURED"),
-                    ResidentStatus.Missing => FiefdomText.T($"{HexBad}MISSING"),
+                    ResidentStatus.Enslaved => $"{HexBad}{Esc(FitText("ENSLAVED", statusW - 4f, 0.88f))}",
+                    ResidentStatus.Captured => $"{HexBad}{Esc(FitText("CAPTURED", statusW - 4f, 0.88f))}",
+                    ResidentStatus.Missing => $"{HexBad}{Esc(FitText("MISSING", statusW - 4f, 0.88f))}",
                     _ => $"{actColour}{Esc(fitActivity)}",
                 };
                 string stateTip = p.Status switch
@@ -263,11 +299,18 @@ sealed partial class FiefdomUi
                 };
                 row.Children.Add(new UiNode(keys.Node($"res-state-{i}"), UiNodeKind.Label)
                 {
-                    Placement = P(statusW, 24f, Right: rightOffset, Top: 1f), Style = keys.RightText,
+                    Placement = P(new UiLength(-(rightOffset + 10f), 0.45f), 24f, new UiLength(6f, 0.55f), 1f), Style = keys.Text,
                     Text = stateText,
                     Tooltip = stateTip,
                 });
                 float btnRight = 4f;
+                row.Children.Add(new UiNode(keys.Node($"res-stats-{i}"), UiNodeKind.Button)
+                {
+                    Placement = P(statsBtnW, 20f, Right: btnRight, Top: 3f), Style = keys.Small, Text = "Stats",
+                    Tooltip = "Open full stats and cash sheet for this resident",
+                    Action = keys.Do, Argument = $"char-stats:{p.LastingId}",
+                });
+                btnRight += statsBtnW + btnGap;
                 if (showEvict)
                 {
                     row.Children.Add(new UiNode(keys.Node($"res-evict-{i}"), UiNodeKind.Button)
@@ -294,7 +337,7 @@ sealed partial class FiefdomUi
                     row.Children.Add(new UiNode(keys.Node($"res-relocate-{i}"), UiNodeKind.Button)
                     {
                         Placement = P(relocateBtnW, 20f, Right: btnRight, Top: 3f), Style = moving ? keys.SmallChosen : keys.Small,
-                        Text = moving ? "Moving v" : "Relocate v",
+                        Text = relocateLabel,
                         Tooltip = moving
                             ? FiefdomText.T($"Currently moving to {p.RelocateTo}. Click to redirect or cancel.")
                             : "Relocate this resident to another outpost or City Property",
@@ -306,7 +349,7 @@ sealed partial class FiefdomUi
                 {
                     row.Children.Add(new UiNode(keys.Node($"res-reclaim-{i}"), UiNodeKind.Button)
                     {
-                        Placement = P(reclaimBtnW, 20f, Right: btnRight, Top: 3f), Style = keys.Small, Text = "Rejoin squad", Action = keys.Do, Argument = $"reclaim:{i}",
+                        Placement = P(reclaimBtnW, 20f, Right: btnRight, Top: 3f), Style = keys.Small, Text = reclaimLabel, Action = keys.Do, Argument = $"reclaim:{i}",
                     });
                     btnRight += reclaimBtnW + btnGap;
                 }
@@ -731,6 +774,162 @@ sealed partial class FiefdomUi
 
         card.Children.Add(scroll);
         parent.Children.Add(card);
+    }
+
+    #endregion
+
+    #region Citizen Stats & Cash Sheet
+
+    static readonly string[] StatColumnTitles =
+    [
+        "ATTRIBUTES & ATHLETIC",
+        "MELEE & WEAPONS",
+        "RANGED & STEALTH",
+        "MEDICAL, SCIENCE & TRADES",
+    ];
+
+    static void BuildCitizenStatsSheet(UiNode parent, float w, float cardY, float cardH, Keys keys, TownView town, int index)
+    {
+        var p = town.People[index];
+        var sheet = new UiNode(keys.Node("res-stats-sheet"))
+        {
+            Placement = P(w, cardH, 0f, cardY), Style = keys.Card,
+        };
+
+        // Top header bar with Prev / Next / Back controls
+        var head = new UiNode(keys.Node("res-stats-head"))
+        {
+            Placement = P(w - 8f, 34f, 4f, 4f), Style = keys.HeaderBar,
+        };
+        const float backW = 112f, navW = 54f;
+        float navRight = 6f;
+        head.Children.Add(new UiNode(keys.Node("res-stats-close"), UiNodeKind.Button)
+        {
+            Placement = P(backW, 24f, Right: navRight, Top: 5f), Style = keys.SmallChosen, Text = "Back to People",
+            Action = keys.Do, Argument = "char-stats-close",
+        });
+        navRight += backW + 4f;
+        head.Children.Add(new UiNode(keys.Node("res-stats-next"), UiNodeKind.Button)
+        {
+            Placement = P(navW, 24f, Right: navRight, Top: 5f), Style = keys.Small, Text = "Next >",
+            Enabled = town.People.Count > 1, Action = keys.Do, Argument = "char-stats-step:1",
+        });
+        navRight += navW + 4f;
+        head.Children.Add(new UiNode(keys.Node("res-stats-prev"), UiNodeKind.Button)
+        {
+            Placement = P(navW, 24f, Right: navRight, Top: 5f), Style = keys.Small, Text = "< Prev",
+            Enabled = town.People.Count > 1, Action = keys.Do, Argument = "char-stats-step:-1",
+        });
+        navRight += navW + 10f;
+
+        string liveName = p.LastingId != 0
+            ? FiefdomSystem.LiveWindowDisplayName(p.LastingId, p.EffectiveRawName, p.Name)
+            : p.Name;
+        string namePlain = p.RawName.Length > 0 && p.RawName != liveName
+            ? $"{liveName} ({p.RawName})"
+            : liveName;
+        string metaPlain = p.Tag.Length > 0 ? $" · {p.Tag}" : "";
+        string countPlain = $"  ({index + 1}/{town.People.Count})";
+        float headTextW = Math.Max(120f, w - navRight - 28f);
+        string headLinePlain = FitText(namePlain + metaPlain + countPlain, headTextW, 0.90f);
+        string postText = p.Post.Length > 0 ? p.Post : "No post";
+        string subPlain = postText + (p.Activity.Length > 0 ? $"  ·  {p.Activity}" : "");
+        head.Children.Add(new UiNode(keys.Node("res-stats-name"), UiNodeKind.Label)
+        {
+            Placement = P(new UiLength(-navRight - 10f, 1f), 20f, 10f, 2f), Style = keys.CardTitle,
+            Text = $"{HexBright}{Esc(headLinePlain)}",
+            Tooltip = headLinePlain != namePlain + metaPlain + countPlain ? namePlain + metaPlain : "",
+        });
+        head.Children.Add(new UiNode(keys.Node("res-stats-sub"), UiNodeKind.Label)
+        {
+            Placement = P(new UiLength(-navRight - 10f, 1f), 14f, 10f, 18f), Style = keys.Note,
+            Text = $"{HexInk}{Esc(FitText(subPlain, headTextW, 0.80f))}",
+            Tooltip = subPlain,
+        });
+        sheet.Children.Add(head);
+
+        // Cash / Purse readout bar
+        var cashBar = new UiNode(keys.Node("res-stats-cashbar"))
+        {
+            Placement = P(w - 8f, 26f, 4f, 42f), Style = keys.NoticeBar, Pickable = false,
+        };
+        string cashAmount = $"c.{FiefdomView.FormatNum(p.CashCats)}";
+        cashBar.Children.Add(new UiNode(keys.Node("res-stats-cash-val"), UiNodeKind.Label)
+        {
+            Placement = P(w - 24f, 22f, 10f, 2f), Style = keys.Text,
+            Text = $"{HexBright}{FiefdomText.T("Cash available:")} {(p.CashCats > 0 ? HexGold : HexDim)}{Esc(cashAmount)}   {HexDim}{Esc(p.CashNote)}",
+        });
+        sheet.Children.Add(cashBar);
+
+        if (p.Stats.Length == 0)
+        {
+            sheet.Children.Add(new UiNode(keys.Node("res-stats-empty"), UiNodeKind.Label)
+            {
+                Placement = P(w - 24f, 28f, 12f, 82f), Style = keys.Note,
+                Text = "Stats are unavailable while this resident's area is unloaded. Move closer or wait for their zone to load.",
+            });
+            parent.Children.Add(sheet);
+            return;
+        }
+
+        // Four side-by-side stat columns (fits all 33 stats on screen with zero scrolling, scaling row pitch on compact windows)
+        float bodyY = 74f;
+        float bodyH = Math.Max(120f, cardH - bodyY - 8f);
+        float rowStep = Math.Clamp((bodyH - 28f) / 10f, 14f, 20f);
+        float rowH = Math.Max(13f, rowStep - 1f);
+        const float colGap = 6f;
+        float colW = MathF.Floor((w - 16f - colGap * 3f) / 4f);
+        int statCount = Math.Min(p.Stats.Length, CitizenStatFields.All.Length);
+
+        for (int col = 0; col < 4; col++)
+        {
+            float cx = 8f + col * (colW + colGap);
+            var colCard = new UiNode(keys.Node($"res-stat-col-{col}"))
+            {
+                Placement = P(colW, bodyH, cx, bodyY), Style = keys.RowOdd, Pickable = false,
+            };
+            var colHead = new UiNode(keys.Node($"res-stat-col-head-{col}"))
+            {
+                Placement = P(colW - 4f, 21f, 2f, 2f), Style = keys.HeaderBar, Pickable = false,
+            };
+            colHead.Children.Add(new UiNode(keys.Node($"res-stat-col-title-{col}"), UiNodeKind.Label)
+            {
+                Placement = P(colW - 14f, 19f, 7f, 1f), Style = keys.CardTitle,
+                Text = FitText(FiefdomText.T(StatColumnTitles[col]), colW - 14f, 0.80f),
+            });
+            colCard.Children.Add(colHead);
+
+            int rowIdx = 0;
+            for (int si = 0; si < statCount; si++)
+            {
+                var entry = CitizenStatFields.All[si];
+                if (entry.Column != col) continue;
+                short val = p.Stats[si];
+                string valHex = val >= 50 ? HexGold : val >= 25 ? HexGood : val <= 0 ? HexBad : HexBright;
+                float ry = 26f + rowIdx * rowStep;
+                var line = new UiNode(keys.Node($"res-stat-row-{si}"))
+                {
+                    Placement = P(colW - 8f, rowH, 4f, ry),
+                    Style = rowIdx % 2 == 0 ? keys.RowEven : keys.RowOdd,
+                    Pickable = false,
+                };
+                line.Children.Add(new UiNode(keys.Node($"res-stat-lbl-{si}"), UiNodeKind.Label)
+                {
+                    Placement = P(colW - 52f, rowH - 1f, 6f, 0f), Style = keys.Text,
+                    Text = $"{HexInk}{Esc(FitText(FiefdomText.T(entry.Label), colW - 54f, 0.82f))}",
+                });
+                line.Children.Add(new UiNode(keys.Node($"res-stat-val-{si}"), UiNodeKind.Label)
+                {
+                    Placement = P(40f, rowH - 1f, Right: 6f, Top: 0f), Style = keys.RightText,
+                    Text = $"{valHex}{val.ToString(CultureInfo.InvariantCulture)}",
+                });
+                colCard.Children.Add(line);
+                rowIdx++;
+            }
+            sheet.Children.Add(colCard);
+        }
+
+        parent.Children.Add(sheet);
     }
 
     #endregion

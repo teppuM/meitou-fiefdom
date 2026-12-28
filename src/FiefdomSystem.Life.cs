@@ -264,7 +264,8 @@ public sealed partial class FiefdomSystem
                 // on sight either. An enemy far from active town buildings/gates/turrets/machines (even inside a sprawling outpost's outer radius)
                 // counts while newly arrived or actively closing distance, and times out after LoiterTicks if it lingers without fighting our people.
                 bool held = cold.IsImprisoned || !cold.CarriedBy.IsNone || (cold.SlaveState == 1 && cold.SlaveOwner == playerFaction)
-                    || cold.InSomething == Meitou.Simulation.Locks.HeldState.Imprisoned;
+                    || cold.InSomething == Meitou.Simulation.Locks.HeldState.Imprisoned
+                    || HasReleaseAmnesty(cold, playerFaction);
                 if (!held && d2 <= r2) outsiders.Add((i, d2));
                 if (!held && state.Runaways != RunawayRule.LetGo && cold.SlaveState == 2 && cold.SlaveOwner == playerFaction
                     && cold.Medical is { Incapacitated: false } && d2 <= hunt2)
@@ -1046,6 +1047,7 @@ public sealed partial class FiefdomSystem
                 guardReach = DecideChaseRange(world, gcold.LastingId.Value, state.Key, town.Radius, reach);
             bool validTarget = table.TryResolveNext(target, out int t) && table.Next[t].Alive
                 && table.Cold(t) is { Medical.Incapacitated: false, IsImprisoned: false, CarriedBy.IsNone: true } tcold
+                && !HasReleaseAmnesty(tcold, town.Owner)
                 && ((state.Runaways != RunawayRule.LetGo && tcold.SlaveState == 2 && tcold.SlaveOwner == town.Owner)
                     || MarkedOnSight(state, tcold));
             float dist = validTarget

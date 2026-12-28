@@ -5791,3 +5791,174 @@ msgstr "Recoger objetos como vendas y comida, dejando armas y armaduras"
 
 msgid "take non-gear items from fallen attackers"
 msgstr "tomar los objetos que no son equipo de los atacantes caídos"
+
+msgid "CASH"
+msgstr "DINERO"
+
+msgid "ACTIONS"
+msgstr "ACCIONES"
+
+msgid "Stats"
+msgstr "Stats"
+
+msgid "Open full stats and cash sheet for this resident"
+msgstr "Abrir la ficha completa de estadísticas y dinero de este residente"
+
+msgid "Move v"
+msgstr "Mover v"
+
+msgid "Rejoin"
+msgstr "Unir"
+
+msgid "Back to People"
+msgstr "Volver a Gente"
+
+msgid "Next >"
+msgstr "Sig. >"
+
+msgid "< Prev"
+msgstr "< Ant."
+
+msgid "Cash available:"
+msgstr "Dinero disponible:"
+
+msgid "Stats are unavailable while this resident's area is unloaded. Move closer or wait for their zone to load."
+msgstr "Las estadísticas no están disponibles mientras la zona de este residente no esté cargada. Acércate o espera a que se cargue."
+
+msgid "ATTRIBUTES & ATHLETIC"
+msgstr "ATRIBUTOS Y ATLETISMO"
+
+msgid "MELEE & WEAPONS"
+msgstr "CUERPO A CUERPO Y ARMAS"
+
+msgid "RANGED & STEALTH"
+msgstr "A DISTANCIA Y SIGILO"
+
+msgid "MEDICAL, SCIENCE & TRADES"
+msgstr "MEDICINA, CIENCIA Y OFICIOS"
+
+msgid "Strength"
+msgstr "Fuerza"
+
+msgid "Toughness"
+msgstr "Resistencia"
+
+msgid "Dexterity"
+msgstr "Destreza"
+
+msgid "Perception"
+msgstr "Percepción"
+
+msgid "Athletics"
+msgstr "Atletismo"
+
+msgid "Swimming"
+msgstr "Natación"
+
+msgid "Dodge"
+msgstr "Esquivar"
+
+msgid "Melee Attack"
+msgstr "Ataque cuerpo a cuerpo"
+
+msgid "Melee Defense"
+msgstr "Defensa cuerpo a cuerpo"
+
+msgid "Martial Arts"
+msgstr "Artes marciales"
+
+msgid "Katanas"
+msgstr "Katanas"
+
+msgid "Sabres"
+msgstr "Sables"
+
+msgid "Hackers"
+msgstr "Cuchillas"
+
+msgid "Heavy Weapons"
+msgstr "Armas pesadas"
+
+msgid "Blunt"
+msgstr "Contundentes"
+
+msgid "Polearms"
+msgstr "Armas de asta"
+
+msgid "Turrets"
+msgstr "Torretas"
+
+msgid "Crossbows"
+msgstr "Ballestas"
+
+msgid "Precision Shooting"
+msgstr "Tiro de precisión"
+
+msgid "Stealth"
+msgstr "Sigilo"
+
+msgid "Lockpicking"
+msgstr "Cerrajería"
+
+msgid "Thieving"
+msgstr "Robo"
+
+msgid "Assassination"
+msgstr "Asesinato"
+
+msgid "Field Medic"
+msgstr "Medicina de campo"
+
+msgid "Science"
+msgstr "Ciencia"
+
+msgid "Engineering"
+msgstr "Ingeniería"
+
+msgid "Farming"
+msgstr "Agricultura"
+
+msgid "Cooking"
+msgstr "Cocina"
+
+msgid "Labouring"
+msgstr "Trabajo"
+
+msgid "Weapon Smith"
+msgstr "Herrería de armas"
+
+msgid "Armor Smith"
+msgstr "Herrería de armaduras"
+
+msgid "Crossbow Smith"
+msgstr "Fabricación de ballestas"
+
+msgid "Purse unavailable while unloaded"
+msgstr "Bolsa no disponible mientras no esté cargado"
+
+msgid "No personal or squad purse"
+msgstr "Sin bolsa personal ni de escuadrón"
+
+msgid "Shop counter purse: c.{1} | Household purse (shared): c.{2}"
+msgstr "Bolsa del mostrador: c.{1} | Bolsa del hogar (compartida): c.{2}"
+
+msgid "Shop counter purse: c.{1}"
+msgstr "Bolsa del mostrador: c.{1}"
+
+msgid "Guard squad purse (shared): c.{1}"
+msgstr "Bolsa del escuadrón de guardia (compartida): c.{1}"
+
+msgid "Robot residents purse (shared): c.{1}"
+msgstr "Bolsa de residentes robóticos (compartida): c.{1}"
+
+msgid "Road squad purse (shared): c.{1}"
+msgstr "Bolsa del escuadrón de ruta (compartida): c.{1}"
+
+msgid "Household purse ({1}, shared): c.{2}"
+msgstr "Bolsa del hogar ({1}, compartida): c.{2}"
+
+msgid "Squad purse (shared): c.{1}"
+msgstr "Bolsa del escuadrón (compartida): c.{1}"
+
+msgid "home"
+msgstr "hogar"

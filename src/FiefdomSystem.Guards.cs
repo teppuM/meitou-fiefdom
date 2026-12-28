@@ -184,8 +184,7 @@ public sealed partial class FiefdomSystem
                 if (rg && rtk == KeyOf(town)) list.Add(squad);
                 continue;
             }
-            if (!tag.StartsWith(GuardTag, StringComparison.Ordinal)) continue;
-            string siteId = tag[GuardTag.Length..];
+            if (ParseGuardSite(tag) is not { } siteId) continue;
             if (world.Buildings.Find(siteId) is not { } site || TownOf(world, site) != town.Number) continue;
             list.Add(squad);
         }
@@ -257,9 +256,10 @@ public sealed partial class FiefdomSystem
         string siteName = EngineHooks.SiteDisplayName(site);
 
         // Lent squads are anchored to their agreed building and cannot be silently moved elsewhere.
-        var homeSq = HomeSquadOf(world, site.Id);
-        bool lentHome = homeSq is not null && IsLentSquad(homeSq.Id) && LivingIn(world, homeSq) > 0;
-        bool lentGuard = GuardSquadsOf(world, site.Id).Any(s => IsLentSquad(s.Id) && LivingIn(world, s) > 0);
+        var homeSquads = HomeSquadsOf(world, site.Id);
+        var guardSquads = GuardSquadsOf(world, site.Id);
+        bool lentHome = homeSquads.Any(s => IsLentSquad(s.Id) && LivingIn(world, s) > 0);
+        bool lentGuard = guardSquads.Any(s => IsLentSquad(s.Id) && LivingIn(world, s) > 0);
         if ((lentHome && command.Living != Living.Residents)
             || (lentGuard && command.Living is not (Living.Guards or Living.Residents)))
         {
@@ -297,19 +297,23 @@ public sealed partial class FiefdomSystem
             }
         }
 
-        // Check for any non-lent living squad member still inside home:<site> or guards:<site> who is not in _residents.
-        if (command.Living != Living.Residents && homeSq is not null && !IsLentSquad(homeSq.Id))
+        // Check for any non-lent living squad member still inside home:<site> or guards:<site> (including overflow chunks) who is not in _residents.
+        var ownHomeSquads = homeSquads.Where(s => !IsLentSquad(s.Id)).ToList();
+        var ownGuardSquads = guardSquads.Where(s => !IsLentSquad(s.Id)).ToList();
+        if (command.Living != Living.Residents)
         {
-            foreach (var m in homeSq.Members)
-                if (table.TryResolveNext(m, out int ms) && table.Next[ms].Alive
-                    && (table.Cold(ms) is not { LastingId.IsNone: false } mc || !_residents.ContainsKey(mc.LastingId.Value)))
-                    unlinkedLiving++;
+            foreach (var hsq in ownHomeSquads)
+            {
+                foreach (var m in hsq.Members)
+                    if (table.TryResolveNext(m, out int ms) && table.Next[ms].Alive
+                        && (table.Cold(ms) is not { LastingId.IsNone: false } mc || !_residents.ContainsKey(mc.LastingId.Value)))
+                        unlinkedLiving++;
+            }
         }
         if (command.Living is not (Living.Guards or Living.Residents))
         {
-            foreach (var gsq in GuardSquadsOf(world, site.Id))
+            foreach (var gsq in ownGuardSquads)
             {
-                if (IsLentSquad(gsq.Id)) continue;
                 foreach (var m in gsq.Members)
                     if (table.TryResolveNext(m, out int ms) && table.Next[ms].Alive
                         && (table.Cold(ms) is not { LastingId.IsNone: false } mc || !_residents.ContainsKey(mc.LastingId.Value)))
@@ -323,17 +327,15 @@ public sealed partial class FiefdomSystem
         }
 
         // Plan relocations transactionally before mutating any state so a failed check leaves everything untouched.
-        int maxSquad = MpBridge.MaxSquadSize(world, _data);
-        var oldHomeSq = homeSq;
-        var oldGuardSq = GuardSquadOf(world, site.Id);
+        // HomeSquad and GuardSquad automatically spill into overflow squads when a chunk fills, so bed capacity governs placement.
+        var oldHomeIds = new HashSet<int>(ownHomeSquads.Select(s => s.Id));
+        var oldGuardIds = new HashSet<int>(ownGuardSquads.Select(s => s.Id));
         var otherHomes = Homes(world, town).Where(h => h.Site.Id != site.Id).ToList();
         var otherBarracks = Guardhouses(world, town).Where(h => h.Site.Id != site.Id).ToList();
         var homeFree = otherHomes.Select(h => Math.Max(0, h.Free)).ToArray();
         var homeMembers = otherHomes.Select(h => h.Members).ToArray();
-        var homeSquadSize = otherHomes.Select(h => HomeSquadOf(world, h.Site.Id)?.Members.Count ?? 0).ToArray();
         var barracksFree = otherBarracks.Select(h => Math.Max(0, h.Free)).ToArray();
         var barracksMembers = otherBarracks.Select(h => h.Members).ToArray();
-        var barracksSquadSize = otherBarracks.Select(h => GuardSquadOf(world, h.Site.Id)?.Members.Count ?? 0).ToArray();
 
         int organicResNeeded = 0, robotResNeeded = 0;
         foreach (var item in movingResidents)
@@ -345,14 +347,13 @@ public sealed partial class FiefdomSystem
         foreach (var item in movingResidents)
         {
             bool needsMove = !item.Cid.IsNone && item.Slot >= 0 && table.Cold(item.Slot) is { } rc
-                && oldHomeSq is not null && rc.SquadId == oldHomeSq.Id;
+                && oldHomeIds.Contains(rc.SquadId);
             int pick = -1;
             if (item.Robot)
             {
                 int bestMembers = int.MaxValue;
                 for (int i = 0; i < otherHomes.Count; i++)
                 {
-                    if (needsMove && homeSquadSize[i] >= maxSquad) continue;
                     if (homeMembers[i] < bestMembers) { bestMembers = homeMembers[i]; pick = i; }
                 }
             }
@@ -361,7 +362,6 @@ public sealed partial class FiefdomSystem
                 for (int i = 0; i < otherHomes.Count; i++)
                 {
                     if (homeFree[i] <= 0) continue;
-                    if (needsMove && homeSquadSize[i] >= maxSquad) continue;
                     pick = i;
                     break;
                 }
@@ -371,9 +371,7 @@ public sealed partial class FiefdomSystem
                 int totalFree = otherHomes.Sum(h => Math.Max(0, h.Free));
                 string detail = otherHomes.Count == 0
                     ? "there is no other Residents home in town"
-                    : totalFree >= organicResNeeded && organicResNeeded + robotResNeeded > 0
-                        ? $"other Residents home squads are at the {maxSquad}-member squad limit"
-                        : $"other Residents homes only have {totalFree} free bed(s)";
+                    : $"other Residents homes only have {totalFree} free bed(s)";
                 string breakdown = organicResNeeded > 0 && robotResNeeded > 0
                     ? $" ({organicResNeeded} needing beds, {robotResNeeded} robot(s))"
                     : robotResNeeded > 0 ? $" ({robotResNeeded} robot(s))"
@@ -384,7 +382,6 @@ public sealed partial class FiefdomSystem
             }
             if (!item.Robot) homeFree[pick]--;
             homeMembers[pick]++;
-            if (needsMove) homeSquadSize[pick]++;
             residentPlan.Add((item.Id, item.Res, item.Cid, item.Slot, otherHomes[pick], needsMove));
         }
 
@@ -392,8 +389,7 @@ public sealed partial class FiefdomSystem
         foreach (var item in movingGuards)
         {
             bool needsMove = !item.Cid.IsNone && item.Slot >= 0 && table.Cold(item.Slot) is { } gc
-                && ((oldGuardSq is not null && gc.SquadId == oldGuardSq.Id)
-                    || (oldHomeSq is not null && gc.SquadId == oldHomeSq.Id));
+                && (oldGuardIds.Contains(gc.SquadId) || oldHomeIds.Contains(gc.SquadId));
             BuildSite? destSite = null;
             Home? destHome = null;
             bool isBarracks = false;
@@ -402,13 +398,11 @@ public sealed partial class FiefdomSystem
                 int bPick = -1, bestM = int.MaxValue;
                 for (int i = 0; i < otherBarracks.Count; i++)
                 {
-                    if (needsMove && barracksSquadSize[i] >= maxSquad) continue;
                     if (barracksMembers[i] < bestM) { bestM = barracksMembers[i]; bPick = i; }
                 }
                 if (bPick >= 0)
                 {
                     barracksMembers[bPick]++;
-                    if (needsMove) barracksSquadSize[bPick]++;
                     destSite = otherBarracks[bPick].Site;
                     isBarracks = true;
                 }
@@ -417,13 +411,11 @@ public sealed partial class FiefdomSystem
                     int hPick = -1; bestM = int.MaxValue;
                     for (int i = 0; i < otherHomes.Count; i++)
                     {
-                        if (needsMove && homeSquadSize[i] >= maxSquad) continue;
                         if (homeMembers[i] < bestM) { bestM = homeMembers[i]; hPick = i; }
                     }
                     if (hPick >= 0)
                     {
                         homeMembers[hPick]++;
-                        if (needsMove) homeSquadSize[hPick]++;
                         destSite = otherHomes[hPick].Site;
                         destHome = otherHomes[hPick];
                     }
@@ -434,10 +426,8 @@ public sealed partial class FiefdomSystem
                 for (int i = 0; i < otherBarracks.Count; i++)
                 {
                     if (barracksFree[i] <= 0) continue;
-                    if (needsMove && barracksSquadSize[i] >= maxSquad) continue;
                     barracksFree[i]--;
                     barracksMembers[i]++;
-                    if (needsMove) barracksSquadSize[i]++;
                     destSite = otherBarracks[i].Site;
                     isBarracks = true;
                     break;
@@ -447,10 +437,8 @@ public sealed partial class FiefdomSystem
                     for (int i = 0; i < otherHomes.Count; i++)
                     {
                         if (homeFree[i] <= 0) continue;
-                        if (needsMove && homeSquadSize[i] >= maxSquad) continue;
                         homeFree[i]--;
                         homeMembers[i]++;
-                        if (needsMove) homeSquadSize[i]++;
                         destSite = otherHomes[i].Site;
                         destHome = otherHomes[i];
                         break;
@@ -524,16 +512,28 @@ public sealed partial class FiefdomSystem
             return;
         }
 
-        // Transfer any accumulated money off emptied home/guard squads so wages are not stranded on abandoned squads.
-        if (oldHomeSq is not null && oldHomeSq.Money > 0 && LivingIn(world, oldHomeSq) == 0 && firstDestHomeSq is not null && firstDestHomeSq.Id != oldHomeSq.Id)
+        // Transfer any accumulated money off emptied home/guard squads (including overflow chunks) so wages are not stranded.
+        if (firstDestHomeSq is not null)
         {
-            firstDestHomeSq.Money += oldHomeSq.Money;
-            oldHomeSq.Money = 0;
+            foreach (var oldHomeSq in ownHomeSquads)
+            {
+                if (oldHomeSq.Money > 0 && LivingIn(world, oldHomeSq) == 0 && firstDestHomeSq.Id != oldHomeSq.Id)
+                {
+                    firstDestHomeSq.Money += oldHomeSq.Money;
+                    oldHomeSq.Money = 0;
+                }
+            }
         }
-        if (oldGuardSq is not null && oldGuardSq.Money > 0 && LivingIn(world, oldGuardSq) == 0 && firstDestGuardSq is not null && firstDestGuardSq.Id != oldGuardSq.Id)
+        if (firstDestGuardSq is not null)
         {
-            firstDestGuardSq.Money += oldGuardSq.Money;
-            oldGuardSq.Money = 0;
+            foreach (var oldGuardSq in ownGuardSquads)
+            {
+                if (oldGuardSq.Money > 0 && LivingIn(world, oldGuardSq) == 0 && firstDestGuardSq.Id != oldGuardSq.Id)
+                {
+                    firstDestGuardSq.Money += oldGuardSq.Money;
+                    oldGuardSq.Money = 0;
+                }
+            }
         }
 
         // Wake relocated people and any other town sleeper using or heading to a bed inside this building when its rule excludes them.
@@ -644,19 +644,36 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// The squad the mod made for a home, if any.
+    /// Every living resident squad housed in a home (Fiefdom's own chunks plus any lent resident squads), sorted deterministically by squad id.
     /// </summary>
-    static Squad? HomeSquadOf(World world, string site) => TaggedSquad(world, HomeTag + site);
+    static List<Squad> HomeSquadsOf(World world, string site)
+    {
+        var list = new List<Squad>();
+        foreach (var squad in world.Squads.All)
+            if (!squad.Dead && IsHumanFaction(world, squad.Faction) && squad.ModTags.TryGetValue(ModId, out string? t) && ParseHomeSite(t) == site)
+                list.Add(squad);
+        list.Sort(static (a, b) => a.Id.CompareTo(b.Id));
+        return list;
+    }
 
     /// <summary>
-    /// Every living guard squad housed in a guardhouse (Fiefdom's own plus any lent guard squads), sorted deterministically by squad id.
+    /// The first living resident squad made for a home, if any (preferring non-lent squads).
+    /// </summary>
+    Squad? HomeSquadOf(World world, string site)
+    {
+        var list = HomeSquadsOf(world, site);
+        return list.FirstOrDefault(s => !IsLentSquad(s.Id)) ?? list.FirstOrDefault();
+    }
+
+    /// <summary>
+    /// Every living guard squad housed in a guardhouse (Fiefdom's own chunks plus any lent guard squads), sorted deterministically by squad id.
     /// </summary>
     static List<Squad> GuardSquadsOf(World world, string site)
     {
-        string tag = GuardTag + site;
         var list = new List<Squad>();
         foreach (var squad in world.Squads.All)
-            if (!squad.Dead && IsHumanFaction(world, squad.Faction) && squad.ModTags.TryGetValue(ModId, out string? t) && t == tag) list.Add(squad);
+            if (!squad.Dead && IsHumanFaction(world, squad.Faction) && squad.ModTags.TryGetValue(ModId, out string? t) && ParseGuardSite(t) == site)
+                list.Add(squad);
         list.Sort(static (a, b) => a.Id.CompareTo(b.Id));
         return list;
     }
@@ -731,10 +748,11 @@ public sealed partial class FiefdomSystem
     void GiveTownSquadOptions(World world, Squad squad, string kind)
     {
         bool allowDitch = kind is "resident" or "lent resident";
-        if (_player is null || !GuardOptions.NeedsUpdate(squad, allowDitch) || !_squadOptionsSent.Add(squad.Id)) return;
+        if (_player is null || !GuardOptions.NeedsUpdate(squad, allowDitch)) return;
+        if (!_squadOptionsSent.Add(squad.Id)) return;
         if (GuardOptions.Command(squad.Id, ModId, world.Tick, allowDitch) is not { } command) return;
 
-        _player.Inputs(world, [command]);
+        SendPlayerForSquad(world, squad, command);
         Log($"{kind} squad {squad.Id}: given its own squad options (no sitting, no sleeping in other beds, {(allowDitch ? "ditching to town stock on" : "no ditching to storage")})");
     }
 
@@ -751,26 +769,49 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// The guard squad homed at <paramref name="homeSite"/> (a <c>Guards</c> barracks or a <c>Residents</c> house), made when it has none:
-    /// not led by the player, run by the AI on the patrol guard package, outside the faction's size count and squad limit, with its own purse.
+    /// A non-lent guard squad homed at <paramref name="homeSite"/> (a <c>Guards</c> barracks or a <c>Residents</c> house) with room under
+    /// the game's per-squad size limit, creating chunk 1 (<c>guards:&lt;site&gt;</c>) or an overflow chunk (<c>guards:&lt;site&gt;#2</c>, ...)
+    /// when existing chunks are full: not led by the player, run by the AI on the patrol guard package, outside the faction's size count,
+    /// with its own purse.
     /// </summary>
     Squad? GuardSquad(World world, PlayerTown town, BuildSite homeSite)
     {
-        if (GuardSquadOf(world, homeSite.Id) is { } known) return known;
         if (_ai is null || _player is null) return null;
+        int maxSquad = MpBridge.MaxSquadSize(world, _data);
+        var existing = new List<Squad>();
+        bool hasChunk1 = false;
+        int maxChunk = 1;
+        foreach (var sq in world.Squads.All)
+        {
+            if (sq.Dead || sq.Faction != town.Owner || IsLentSquad(sq.Id)) continue;
+            if (!sq.ModTags.TryGetValue(ModId, out string? tag)) continue;
+            if (ParseChunkedTag(tag, GuardTag, out int chunk) != homeSite.Id) continue;
+            existing.Add(sq);
+            if (chunk == 1) hasChunk1 = true;
+            if (chunk > maxChunk) maxChunk = chunk;
+        }
+        existing.Sort(static (a, b) => a.Id.CompareTo(b.Id));
+        for (int i = 0; i < existing.Count; i++)
+        {
+            if (existing[i].Members.Count < maxSquad)
+            {
+                EnsureTownSquadPlayerFlags(world, existing[i], ownPurse: true, optionsKind: "guard");
+                return existing[i];
+            }
+        }
 
+        string newTag = !hasChunk1 ? GuardTag + homeSite.Id : $"{GuardTag}{homeSite.Id}#{maxChunk + 1}";
         var squad = MpBridge.NewSquad(world, town.Owner, _data.Db, homeSite.Position, "Fiefdom");
         if (squad is null) return null;
         squad.Name = $"{town.Name} guards";
-        squad.ModTags[ModId] = GuardTag + homeSite.Id;
+        squad.ModTags[ModId] = newTag;
         string package = PatrolPackage;
         List<SimCommand> ai = [new SetSquadAutonomy(squad.Id, true, Independent: true, Owner: ModId) { Tick = world.Tick }];
         if (_data.Db.Find(package) is not null) ai.Add(new ChangeAi(squad.Id, package) { Tick = world.Tick });
         else Log($"the guards' package {package} is not in the game data; guards get none");
         ai.Add(new SetSquadHome(squad.Id, homeSite.Id) { Tick = world.Tick });
         SendAiForSquad(world, squad, ai);
-        _player.Inputs(world, [new SetSquadUncounted(squad.Id, true, ModId) { Tick = world.Tick }, new SetSquadPurse(squad.Id, true, ModId) { Tick = world.Tick }]);
-        GiveTownSquadOptions(world, squad, "guard");
+        EnsureTownSquadPlayerFlags(world, squad, ownPurse: true, optionsKind: "guard");
         Log($"{town.Name}: guard squad {squad.Id} made for the {homeSite.Name} ({homeSite.Id})");
         return squad;
     }
@@ -866,13 +907,21 @@ public sealed partial class FiefdomSystem
                 return true;
             case RemoveWorker remove when remove.Line.StartsWith(GuardLine, StringComparison.Ordinal):
                 if (world.Buildings.FindTown(remove.Town) is not { } rt || !IsFiefdom(world, rt)) return true;
-                if (GuardSquadOf(world, remove.Line[GuardLine.Length..]) is not { } squad) return true;
                 var table = world.Characters;
-                for (int i = squad.Members.Count - 1; i >= 0; i--)
+                var gSquads = GuardSquadsOf(world, remove.Line[GuardLine.Length..]);
+                for (int si = gSquads.Count - 1; si >= 0; si--)
                 {
-                    if (!table.TryResolveNext(squad.Members[i], out int slot) || !table.Next[slot].Alive || table.Cold(slot) is not { LastingId.IsNone: false } cold) continue;
-                    if (_residents.ContainsKey(cold.LastingId.Value)) Release(world, rt, cold.LastingId.Value);
-                    break;
+                    var squad = gSquads[si];
+                    if (IsLentSquad(squad.Id)) continue;
+                    for (int i = squad.Members.Count - 1; i >= 0; i--)
+                    {
+                        if (!table.TryResolveNext(squad.Members[i], out int slot) || !table.Next[slot].Alive || table.Cold(slot) is not { LastingId.IsNone: false } cold) continue;
+                        if (_residents.ContainsKey(cold.LastingId.Value))
+                        {
+                            Release(world, rt, cold.LastingId.Value);
+                            return true;
+                        }
+                    }
                 }
                 return true;
         }
@@ -896,9 +945,17 @@ public sealed partial class FiefdomSystem
         bool robot = world.Characters.TryResolveNext(c, out int slot) && world.Characters.Cold(slot) is { } cold && IsRobot(cold);
         BuildSite? homeSite = null;
         Squad? squad;
+        Squad? currentSquad = world.Characters.TryResolveNext(c, out int curCheckSlot)
+            && world.Characters.Cold(curCheckSlot) is { } curCheckCold
+            ? world.Squads.Find(curCheckCold.SquadId)
+            : null;
         if (robot)
         {
-            squad = RobotGuardSquad(world, town, key);
+            squad = currentSquad is { Dead: false } && !IsLentSquad(currentSquad.Id)
+                && currentSquad.ModTags.TryGetValue(ModId, out string? rtag)
+                && ParseRobotSquadTown(rtag, out bool rg) == key && rg
+                ? currentSquad
+                : RobotGuardSquad(world, town, key);
         }
         else
         {
@@ -908,7 +965,11 @@ public sealed partial class FiefdomSystem
                 PostFactionMessage(world, town.Owner, $"No home or guardhouse bed available for {r.Name}.");
                 return;
             }
-            squad = GuardSquad(world, town, homeSite);
+            squad = currentSquad is { Dead: false } && !IsLentSquad(currentSquad.Id)
+                && currentSquad.ModTags.TryGetValue(ModId, out string? gtag)
+                && ParseGuardSite(gtag) == homeSite.Id
+                ? currentSquad
+                : GuardSquad(world, town, homeSite);
         }
         if (squad is null) return;
 
@@ -1543,11 +1604,206 @@ public sealed partial class FiefdomSystem
             }
             if (d2 > threatR2) continue;
             if (c.SlaveState == 1 && c.SlaveOwner == town.Owner) continue;
+            if (HasReleaseAmnesty(c, town.Owner)) continue;
             var cid = table.IdOf(s);
             if (IsLiveEnemy(town.Owner, c.Faction) || MarkedOnSight(state, c) || _foughtTown.ContainsKey(cid))
                 return true;
         }
         return false;
+    }
+
+    /// <summary>
+    /// Guards whose navmesh path repeatedly failed at the same spot (checked every 150 ticks in <see cref="StepGuardPatrols"/>). Not saved.
+    /// </summary>
+    readonly Dictionary<ulong, (Vector3 Pos, int Count)> _stuckNavChecks = [];
+
+    /// <summary>
+    /// Whether <paramref name="cold"/> takes unsheltered lethal weather harm (acid rain, burning, poison gas, or barefoot acid ground) at
+    /// <paramref name="checkPos"/>. Queries <see cref="World.Weather"/> directly so guards already sheltered indoors stay inside until the storm clears.
+    /// </summary>
+    internal static bool TakesUnshelteredWeatherHarm(World world, CharacterCold cold, Vector3 checkPos)
+    {
+        if (IsRobot(cold) || cold.Race is not { } race || cold.Medical is null) return false;
+
+        if (world.Weather is { } source)
+        {
+            if (source.At(checkPos.X, checkPos.Z) is { } here)
+            {
+                if (here.Affect == Meitou.Data.World.WeatherAffecting.Acid
+                    && here.Strength > 0.05f
+                    && !race.ImmuneTo(Meitou.Data.World.WeatherAffecting.Acid)
+                    && Meitou.Simulation.Weather.WeatherSystem.Protection(cold, Meitou.Data.World.WeatherAffecting.Acid) < 0.99f)
+                {
+                    return true;
+                }
+                if (here.AcidicGround > 0.05f
+                    && !race.ImmuneTo(Meitou.Data.World.WeatherAffecting.Acid)
+                    && !race.NoShoes
+                    && (cold.Inventory is null || !cold.Inventory.Items.Exists(static it => it.Section == "boots")))
+                {
+                    return true;
+                }
+            }
+
+            var zones = source.Zones;
+            for (int i = 0; i < zones.Count; i++)
+            {
+                var z = zones[i];
+                if (z.Affect is not (Meitou.Data.World.WeatherAffecting.Burning or Meitou.Data.World.WeatherAffecting.Gas)) continue;
+                if (z.Strength <= 0.05f || race.ImmuneTo(z.Affect)) continue;
+                if (Vector3.DistanceSquared(z.Position, checkPos) > z.Radius * z.Radius) continue;
+                if (Meitou.Simulation.Weather.WeatherSystem.Protection(cold, z.Affect) < 0.99f)
+                    return true;
+            }
+        }
+
+        return cold.Weather is Meitou.Data.World.WeatherAffecting.Acid
+            or Meitou.Data.World.WeatherAffecting.Burning
+            or Meitou.Data.World.WeatherAffecting.Gas
+            && cold.WeatherStrength > 0.05f
+            && cold.WeatherProtection < 0.99f;
+    }
+
+    /// <summary>
+    /// Picks the preferred indoor building (barracks/home first, else nearest complete non-ruined shell building) for sheltering a guard from lethal weather.
+    /// </summary>
+    BuildSite? FindTownWeatherShelter(World world, PlayerTown town, string preferredHomeId, Vector3 fromPos)
+    {
+        if (!string.IsNullOrEmpty(preferredHomeId)
+            && world.Buildings.Find(preferredHomeId) is { Complete: true, Destroyed: false, Ruined: false } pref
+            && RuleRecords.Contains(pref.Record) && !GateRecords.Contains(pref.Record)
+            && TownOf(world, pref) == town.Number
+            && !world.Fixtures.AllDoorsLocked(pref.Id))
+        {
+            return pref;
+        }
+
+        BuildSite? best = null;
+        float bestD2 = float.MaxValue;
+        var pos2 = new Vector2(fromPos.X, fromPos.Z);
+        foreach (var site in GetWorldIndex(world).ForTown(town.Number).CompleteSites)
+        {
+            if (site.Ruined || !string.IsNullOrEmpty(site.Parent)) continue;
+            if (!RuleRecords.Contains(site.Record) || GateRecords.Contains(site.Record)) continue;
+            if (world.Fixtures.AllDoorsLocked(site.Id)) continue;
+            float d2 = Vector2.DistanceSquared(pos2, new(site.Position.X, site.Position.Z));
+            if (d2 < bestD2 || (d2 == bestD2 && StringComparer.Ordinal.Compare(site.Id, best?.Id) < 0))
+            {
+                best = site;
+                bestD2 = d2;
+            }
+        }
+        return best;
+    }
+
+    /// <summary>
+    /// Keeps an unprotected guard indoors during peacetime acid rain, burning, or gas weather, releasing them immediately on active combat or muster.
+    /// </summary>
+    bool HandleGuardWeatherShelter(World world, PlayerTown town, TownState state, ulong id, CharacterId m, int slot, CharacterCold cold,
+        string homeId, ref bool? activeFight, bool isGateGuard)
+    {
+        if (_mustered.ContainsKey(state.Key) || (activeFight ??= TownInActiveFight(world, town, state)))
+        {
+            // Clear any in-progress shelter walk so combat/muster/patrol immediately takes over.
+            if (_patrolWalks.TryGetValue(id, out var sLeg) && cold.OrderQueue.Front is { IsMove: true } sm
+                && Vector2.DistanceSquared(new(sm.Point.X, sm.Point.Z), new(sLeg.X, sLeg.Z)) <= 25f)
+            {
+                cold.OrderQueue.Clear();
+                _patrolWalks.Remove(id);
+            }
+            return false;
+        }
+        var pos = world.Characters.Next[slot].Position;
+        if (!TakesUnshelteredWeatherHarm(world, cold, pos)) return false;
+        if (FindTownWeatherShelter(world, town, homeId, pos) is not { } shelter) return false;
+
+        if (isGateGuard)
+        {
+            _gatePostActive.Remove(id);
+            if (cold.Running is { Row: (TaskType)GateGuardRow }) TaskStart.End(world, slot, TaskEnd.Stopped);
+        }
+
+        if (!world.Sight.Inside(slot))
+        {
+            bool alreadyHeading = _patrolWalks.TryGetValue(id, out var curLeg)
+                && Vector2.DistanceSquared(new(curLeg.X, curLeg.Z), new(shelter.Position.X, shelter.Position.Z)) <= 64f
+                && PlayerOrders.Holds(world, slot);
+            if (!alreadyHeading && world.GiveOrder(m, TaskType.MoveCusOrdered, point: shelter.Position).Verdict == OrderVerdict.Run)
+                _patrolWalks[id] = shelter.Position;
+        }
+        else if (world.Characters.Next[slot].Task == (byte)CharacterTask.GoTo && cold.Running is { Row: TaskType.PatrolTown })
+        {
+            TaskStart.End(world, slot, TaskEnd.Stopped);
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Detects an outdoor guard actively stuck repeatedly failing navmesh steps at the same spot (15+ seconds) and nudges them onto a validated
+    /// walkable outdoor town recovery point. Never interrupts player orders, carriers, or indoor/upper-floor characters.
+    /// </summary>
+    bool TryUnstuckGuard(World world, PlayerTown town, ulong id, CharacterId m, int slot, CharacterCold cold, string homeId, string? gateId = null)
+    {
+        var table = world.Characters;
+        byte task = table.Next[slot].Task;
+        bool tryingToMove = task == (byte)CharacterTask.GoTo
+            || (_patrolWalks.ContainsKey(id) && task == (byte)CharacterTask.Idle)
+            || (_gatePostActive.TryGetValue(id, out var gpost) && task == (byte)CharacterTask.Idle
+                && Vector2.DistanceSquared(new(table.Next[slot].Position.X, table.Next[slot].Position.Z), new(gpost.Spot.X, gpost.Spot.Z)) > 256f);
+        if (!cold.PathFailed || !tryingToMove || cold.InCombat || cold.InSomething != HeldState.None
+            || !cold.CarriedBy.IsNone || !cold.Carrying.IsNone || world.Sight.Inside(slot)
+            || (PlayerOrders.Holds(world, slot) && !_patrolWalks.ContainsKey(id)))
+        {
+            _stuckNavChecks.Remove(id);
+            return false;
+        }
+
+        var pos = table.Next[slot].Position;
+        if (_stuckNavChecks.TryGetValue(id, out var prev)
+            && Vector2.DistanceSquared(new(prev.Pos.X, prev.Pos.Z), new(pos.X, pos.Z)) <= 9f)
+        {
+            int nextCount = prev.Count + 1;
+            if (nextCount < 3)
+            {
+                _stuckNavChecks[id] = (prev.Pos, nextCount);
+                return false;
+            }
+        }
+        else
+        {
+            _stuckNavChecks[id] = (pos, 1);
+            return false;
+        }
+
+        Vector3 candidate = town.Position;
+        if (!string.IsNullOrEmpty(gateId) && world.Buildings.Find(gateId) is { Complete: true, Destroyed: false } gateSite)
+            candidate = GateRallyPoint(world, town, gateSite);
+        else if (!string.IsNullOrEmpty(homeId) && world.Buildings.Find(homeId) is { Complete: true, Destroyed: false } homeSite)
+            candidate = homeSite.Position;
+        else
+        {
+            var waypoints = CollectPatrolWaypoints(world, town);
+            if (waypoints.Count > 0) candidate = waypoints[(int)(id % (ulong)waypoints.Count)].Pos;
+        }
+
+        var walk = world.Walkability;
+        if (!walk.TryStand(candidate.X, candidate.Z, candidate.Y, out float sy) || !walk.IsOnSurface(candidate.X, candidate.Z, sy))
+        {
+            _stuckNavChecks.Remove(id);
+            return false;
+        }
+        var safeSpot = new Vector3(candidate.X, sy, candidate.Z);
+
+        cold.OrderQueue.Clear();
+        cold.PathFailed = false;
+        _patrolWalks.Remove(id);
+        _stuckNavChecks.Remove(id);
+        if (task == (byte)CharacterTask.GoTo)
+            TaskStart.End(world, slot, TaskEnd.Stopped);
+        table.Next[slot].Position = safeSpot;
+        DecisionSystem.Request(world, slot);
+        Log($"{town.Name}: unstuck {cold.Name} from blocked navmesh spot ({pos.X:0},{pos.Y:0},{pos.Z:0}) -> ({safeSpot.X:0},{safeSpot.Y:0},{safeSpot.Z:0})");
+        return true;
     }
 
     void StepGuardPatrols(World world)
@@ -1598,6 +1854,8 @@ public sealed partial class FiefdomSystem
                 }
 
                 WakeForDuty(world, m, slot, cold, id, clearPatrolWalk: false);
+                if (TryUnstuckGuard(world, town, id, m, slot, cold, res.Home)) continue;
+                if (HandleGuardWeatherShelter(world, town, state, id, m, slot, cold, res.Home, ref activeFight, isGateGuard: false)) continue;
                 // When the guard's AI package weighs PatrolTown (4-Fiefdom.mod), let Patrol hometown walk them smoothly rather than competing with
                 // running MoveCusOrdered legs. Fall back to building waypoints only when no PatrolTown goal is active.
                 StepUnifiedPatrolWalk(world, town, id, m, slot, useStepCounter: true);
@@ -1659,6 +1917,8 @@ public sealed partial class FiefdomSystem
                     }
 
                     bool woke = WakeForDuty(world, m, slot, cold, id, clearPatrolWalk: true);
+                    if (TryUnstuckGuard(world, town, id, m, slot, cold, res.Home, gate.Id)) continue;
+                    if (HandleGuardWeatherShelter(world, town, state, id, m, slot, cold, res.Home, ref activeFight, isGateGuard: true)) continue;
                     var target = spots[onShiftSlot++ % GuardsPerGate];
                     StepUnifiedGateGuardPost(world, id, slot, cold, gate.Id, target, outYaw, insertAtTop: true, woke: woke);
                 }

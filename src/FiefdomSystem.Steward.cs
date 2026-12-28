@@ -539,7 +539,7 @@ public sealed partial class FiefdomSystem
         switch (ruling.Sentence)
         {
             case Sentence.Free:
-                sentenced = world.Fixtures.Release(world, cid, town.Owner, jailer: true);
+                sentenced = ReleasePrisonerWithSafePassage(world, town, state, cid);
                 if (sentenced)
                 {
                     state.Tell(world.GameHours, ruling.Bribe > 0, $"steward {cold.Name} let {pc.Name} go", $"steward {cold.Name} let {pc.Name} go free");
@@ -603,7 +603,7 @@ public sealed partial class FiefdomSystem
             case Sentence.Free:
                 _sentences.Remove(lid);
                 _policySentences.Remove(lid);
-                if (world.Fixtures.Release(world, set.Character, town.Owner, jailer: true))
+                if (ReleasePrisonerWithSafePassage(world, town, state, set.Character))
                 {
                     state.Tell(world.GameHours, $"{cold.Name} was let go");
                     EmitTownEvent(world, FiefdomTownEventKind.PrisonerReleased, state.Key, town.Name, targetLastingId: lid);

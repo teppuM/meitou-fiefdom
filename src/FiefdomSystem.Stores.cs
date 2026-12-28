@@ -450,9 +450,8 @@ public sealed partial class FiefdomSystem : IStorageFilter, IStoragePriority, ID
         foreach (var squad in world.Squads.All)
         {
             if (squad.Dead || !IsHumanFaction(world, squad.Faction) || !squad.ModTags.TryGetValue(ModId, out string? tag)) continue;
-            if (tag.StartsWith(AnimalTag, StringComparison.Ordinal))
+            if (ParseAnimalTown(tag) is { } townKey)
             {
-                string townKey = tag[AnimalTag.Length..];
                 towns[squad.Id] = FindTown(world, townKey) is { } animalTown ? animalTown.Number : TownStores.NoTown;
                 continue;
             }
@@ -481,10 +480,10 @@ public sealed partial class FiefdomSystem : IStorageFilter, IStoragePriority, ID
     /// <summary>
     /// The building id in a squad's tag (home, guardhouse or merchant shop), or null for another tag.
     /// </summary>
-    static string? SiteOfTag(string tag)
+    internal static string? SiteOfTag(string tag)
     {
-        if (tag.StartsWith(HomeTag, StringComparison.Ordinal)) return tag[HomeTag.Length..];
-        if (tag.StartsWith(GuardTag, StringComparison.Ordinal)) return tag[GuardTag.Length..];
+        if (ParseHomeSite(tag) is { } home) return home;
+        if (ParseGuardSite(tag) is { } guard) return guard;
         if (tag.StartsWith(ShopTag, StringComparison.Ordinal)) return tag[ShopTag.Length..];
         return null;
     }

@@ -311,7 +311,7 @@ public sealed partial class FiefdomSystem
     /// Frees an enslaved town worker: releases them from their cage if caged, clears slave work jobs, breaks their shackles, and removes them
     /// from Fiefdom's slave roster.
     /// </summary>
-    void ApplyFreeSlave(World world, FreeTownSlave cmd)
+    void ApplyFreeSlave(World world, FreeTownSlave cmd, bool grantExitAmnesty = true)
     {
         var table = world.Characters;
         if (!table.TryResolveNext(cmd.Character, out int slot) || table.Cold(slot) is not { } cold) return;
@@ -340,6 +340,9 @@ public sealed partial class FiefdomSystem
         if (ownedByPlayer)
             FixtureRegistry.FreeSlave(world, slot, cold);
         RestoreReleasedSlaveAi(world, cold);
+
+        if (grantExitAmnesty && townKey is not null && FindTown(world, townKey) is { } freeTown)
+            GrantReleaseAmnesty(world, freeTown, TownOf(townKey), cmd.Character, slot, cold);
 
         if (townKey is not null)
         {
@@ -1296,6 +1299,7 @@ public sealed partial class FiefdomSystem
             if (cold.Medical is not { Dead: false, Incapacitated: true }) continue;
             if (SquadRegistry.IsAnimal(cold)) continue;
             if (cold.SlaveState == 1 && cold.SlaveOwner == playerFaction) continue;   // the town's own enslaved workers
+            if (HasReleaseAmnesty(cold, playerFaction)) continue;
 
             var pos = table.Next[s].Position;
             float d2 = (pos.X - centre.X) * (pos.X - centre.X) + (pos.Z - centre.Y) * (pos.Z - centre.Y);
@@ -1544,8 +1548,7 @@ public sealed partial class FiefdomSystem
 
         var homes = Homes(world, town);
         if (homes.Count == 0) { blockReason = "no resident home"; return false; }
-        int maxSquad = MpBridge.MaxSquadSize(world, _data);
-        targetHome = homes.FirstOrDefault(h => h.Free > 0 && (HomeSquadOf(world, h.Site.Id)?.Members.Count ?? 0) < maxSquad);
+        targetHome = homes.FirstOrDefault(h => h.Free > 0);
         if (targetHome is null)
         {
             blockReason = "no free bed";
@@ -1694,6 +1697,12 @@ public sealed partial class FiefdomSystem
         switch (round.Task)
         {
             case JailorTask.CageHostile:
+                if (HasReleaseAmnesty(targetCold, town.Owner))
+                {
+                    DropJailorCaptiveIfCarried(world, c, slot, cold, round);
+                    FinishJailorRound(world, id, slot);
+                    return;
+                }
                 if (targetCold.IsImprisoned)
                 {
                     state.Tell(world.GameHours, $"{cold.Name} locked {targetCold.Name} in a cage");

@@ -284,13 +284,12 @@ public sealed partial class FiefdomSystem : IChooserOwner
             if (_data.Db.Find(ResidentPackage) is not null) ai.Add(new ChangeAi(squad.Id, ResidentPackage) { Tick = world.Tick });
             if (homeId.Length > 0) ai.Add(new SetSquadHome(squad.Id, homeId) { Tick = world.Tick });
             SendAiForSquad(world, squad, ai);
-            _player.Inputs(world,
-            [
-                new SetSquadUncounted(squad.Id, true, ModId) { Tick = world.Tick },
-                new SetSquadPurse(squad.Id, true, ModId) { Tick = world.Tick },
-            ]);
-            GiveTownSquadOptions(world, squad, "merchant");
+            EnsureTownSquadPlayerFlags(world, squad, ownPurse: true, optionsKind: "merchant");
             Log($"{town.Name}: merchant squad {squad.Id} made for counter {counter.Id}");
+        }
+        else
+        {
+            EnsureTownSquadPlayerFlags(world, squad, ownPurse: true, optionsKind: "merchant");
         }
 
         if (squad.Shop is null)

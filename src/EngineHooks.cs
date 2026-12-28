@@ -142,6 +142,33 @@ public static class EngineHooks
 
     static readonly Action<CharacterCold, string, float>? s_setSpeedCap = BindSetSpeedCap();
     static readonly Action<CharacterCold, string>? s_removeSpeedCap = BindRemoveSpeedCap();
+    static readonly Action<CharacterCold, double>? s_setAccessPassUntil = BindSetAccessPassUntil();
+
+    static Action<CharacterCold, double>? BindSetAccessPassUntil()
+    {
+        try
+        {
+            var prop = typeof(CharacterCold).GetProperty("AccessPassUntil", BindingFlags.Public | BindingFlags.Instance);
+            if (prop is null || prop.PropertyType != typeof(double) || prop.SetMethod is not { IsPublic: true }) return null;
+            var cold = Expression.Parameter(typeof(CharacterCold), "cold");
+            var val = Expression.Parameter(typeof(double), "until");
+            var assign = Expression.Assign(Expression.Property(cold, prop), val);
+            return Expression.Lambda<Action<CharacterCold, double>>(assign, cold, val).Compile();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Sets <c>CharacterCold.AccessPassUntil</c> on MeitouClient builds that expose it (no-op on 0.27.0).
+    /// </summary>
+    internal static void SetAccessPassUntil(CharacterCold cold, double untilGameHours)
+    {
+        if (s_setAccessPassUntil is not null)
+            s_setAccessPassUntil(cold, untilGameHours);
+    }
 
     static Action<CharacterCold, string, float>? BindSetSpeedCap()
     {
