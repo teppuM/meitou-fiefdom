@@ -46,10 +46,12 @@ public sealed partial class FiefdomSystem : IBedFilter
 
     sealed record BedFilterSnapshot(
         HashSet<string> Forbidden,
+        HashSet<string> Refused,
         Dictionary<string, HashSet<ulong>> Owners,
         HashSet<ulong> Residents)
     {
         public static readonly BedFilterSnapshot Empty = new(
+            new HashSet<string>(StringComparer.Ordinal),
             new HashSet<string>(StringComparer.Ordinal),
             new Dictionary<string, HashSet<ulong>>(StringComparer.Ordinal),
             []);
@@ -68,36 +70,42 @@ public sealed partial class FiefdomSystem : IBedFilter
     /// </summary>
     void RebuildBedFilter()
     {
-        if (_forbiddenBeds.Count == 0 && _bedOwners.Count == 0)
+        if (_forbiddenBeds.Count == 0 && _refusedBeds.Count == 0 && _bedOwners.Count == 0)
         {
             _bedFilter = BedFilterSnapshot.Empty;
             return;
         }
         var forbidden = new HashSet<string>(_forbiddenBeds, StringComparer.Ordinal);
+        var refused = new HashSet<string>(_refusedBeds, StringComparer.Ordinal);
         var owners = new Dictionary<string, HashSet<ulong>>(_bedOwners.Count, StringComparer.Ordinal);
         foreach (var (bedSiteId, list) in _bedOwners)
             if (list.Count > 0) owners[bedSiteId] = new HashSet<ulong>(list);
         var residents = new HashSet<ulong>(_residents.Keys);
-        _bedFilter = new BedFilterSnapshot(forbidden, owners, residents);
+        _bedFilter = new BedFilterSnapshot(forbidden, refused, owners, residents);
     }
 
     /// <summary>
     /// Parallel-safe bed filter (<see cref="IBedFilter"/>): refuses forbidden beds and beds assigned to other residents during the game's bed
-    /// search so townsfolk, guards, and visitors never claim them in the first place, while leaving player-controlled squad members free.
+    /// search so townsfolk, guards, and visitors never claim them in the first place, while leaving player-controlled squad members free. Beds
+    /// another mod's filter refuses are closed to residents only: who else sleeps there is that mod's business.
     /// </summary>
     public bool Allows(World world, in BedAsk ask)
     {
         var snap = _bedFilter;
-        if (snap.Forbidden.Count == 0 && snap.Owners.Count == 0) return ask.Allowed;
+        if (snap.Forbidden.Count == 0 && snap.Refused.Count == 0 && snap.Owners.Count == 0) return ask.Allowed;
         if (!ask.Allowed) return false;
 
         bool forbidden = snap.Forbidden.Contains(ask.Building);
         bool hasOwners = snap.Owners.TryGetValue(ask.Building, out var owners);
-        if (!forbidden && !hasOwners) return true;
+        bool refused = snap.Refused.Contains(ask.Building);
+        if (!forbidden && !refused && !hasOwners) return true;
 
         var table = world.Characters;
         if (!table.IsAlive(ask.Sleeper) || table.Cold(ask.Sleeper.Slot) is not { } cold) return true;
         ulong lid = cold.LastingId.IsNone ? 0 : cold.LastingId.Value;
+
+        if (refused && lid != 0 && snap.Residents.Contains(lid)) return false;
+        if (!forbidden && !hasOwners) return true;
 
         // Player-controlled squad members of the bed's owning faction (not Fiefdom residents) remain free to use forbidden or assigned beds.
         int bedOwner = world.Buildings.Find(ask.Building)?.Owner ?? -1;
@@ -111,6 +119,12 @@ public sealed partial class FiefdomSystem : IBedFilter
     /// Bed building site IDs forbidden from Fiefdom use (residents, guards, visitors, and bed-healing).
     /// </summary>
     readonly SortedSet<string> _forbiddenBeds = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Bed building site IDs another mod's bed filter refuses now (<see cref="FiefdomApi.RegisterBedFilter"/>); asked afresh every tick, so
+    /// neither saved nor hashed.
+    /// </summary>
+    readonly HashSet<string> _refusedBeds = new(StringComparer.Ordinal);
 
     /// <summary>
     /// Regular bed building site IDs mapped to their assigned non-robot, non-animal resident lasting IDs (sorted).
@@ -127,9 +141,39 @@ public sealed partial class FiefdomSystem : IBedFilter
     #region Bed rules
 
     /// <summary>
-    /// Whether the bed at <paramref name="bedSiteId"/> is forbidden for Fiefdom use.
+    /// Whether the bed at <paramref name="bedSiteId"/> is forbidden for Fiefdom use, by the player or by another mod's bed filter.
     /// </summary>
-    bool IsBedForbidden(string bedSiteId) => _forbiddenBeds.Contains(bedSiteId);
+    bool IsBedForbidden(string bedSiteId) => _forbiddenBeds.Contains(bedSiteId) || _refusedBeds.Contains(bedSiteId);
+
+    /// <summary>
+    /// Asks the bed filters about every bed of the players', and gets residents out of the refused ones. Fast no-op when none is registered.
+    /// </summary>
+    void RefreshRefusedBeds(World world)
+    {
+        if (!FiefdomApi.HasBedFilters && _refusedBeds.Count == 0) return;
+        var refused = new HashSet<string>(StringComparer.Ordinal);
+        List<Fixture>? sleptIn = null;
+        if (FiefdomApi.HasBedFilters)
+            foreach (var f in world.Fixtures.All)
+            {
+                if (f.Kind != FixtureKind.Bed || !IsHumanFaction(world, f.Owner)) continue;
+                if (FiltersAllow(world, f.Building, FiefdomApi.BedFilters, _brokenBedFilters, "bed")) continue;
+                refused.Add(f.Building);
+                if (!f.Occupant.IsNone && world.Characters.TryResolveNext(f.Occupant, out int slot)
+                    && world.Characters.Cold(slot) is { LastingId.IsNone: false } cold && _residents.ContainsKey(cold.LastingId.Value))
+                    (sleptIn ??= []).Add(f);
+            }
+        if (!_refusedBeds.SetEquals(refused))
+        {
+            _refusedBeds.Clear();
+            _refusedBeds.UnionWith(refused);
+            RebuildBedFilter();
+            _dirty = true;
+        }
+        if (sleptIn is null) return;
+        sleptIn.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Id, b.Id));
+        foreach (var bed in sleptIn) EvictTownSleeperFromBed(world, bed);
+    }
 
     /// <summary>
     /// Whether the bed at <paramref name="bedSiteId"/> has one or more specific resident assignments.
@@ -141,7 +185,7 @@ public sealed partial class FiefdomSystem : IBedFilter
     /// </summary>
     bool IsBedAllowedFor(string bedSiteId, ulong residentId)
     {
-        if (_forbiddenBeds.Contains(bedSiteId)) return false;
+        if (IsBedForbidden(bedSiteId)) return false;
         if (_bedOwners.TryGetValue(bedSiteId, out var owners) && owners.Count > 0)
             return residentId != 0 && owners.Contains(residentId);
         return true;
@@ -152,7 +196,7 @@ public sealed partial class FiefdomSystem : IBedFilter
     /// </summary>
     bool IsBedAssignedTo(string bedSiteId, ulong residentId)
         => residentId != 0
-           && !_forbiddenBeds.Contains(bedSiteId)
+           && !IsBedForbidden(bedSiteId)
            && _bedOwners.TryGetValue(bedSiteId, out var owners)
            && owners.Contains(residentId);
 
@@ -160,7 +204,7 @@ public sealed partial class FiefdomSystem : IBedFilter
     /// Whether a visiting traveller may rent the bed at <paramref name="bedSiteId"/> (neither forbidden nor assigned to residents).
     /// </summary>
     bool IsBedAllowedForVisitor(string bedSiteId)
-        => !_forbiddenBeds.Contains(bedSiteId) && !HasBedOwners(bedSiteId);
+        => !IsBedForbidden(bedSiteId) && !HasBedOwners(bedSiteId);
 
     /// <summary>
     /// Finds a free, non-forbidden, non-repair bed specifically assigned to <paramref name="residentId"/> (deterministic by bed ID).
@@ -171,7 +215,7 @@ public sealed partial class FiefdomSystem : IBedFilter
         Fixture? best = null;
         foreach (var (bedSiteId, owners) in _bedOwners)
         {
-            if (_forbiddenBeds.Contains(bedSiteId) || !owners.Contains(residentId)) continue;
+            if (IsBedForbidden(bedSiteId) || !owners.Contains(residentId)) continue;
             if (world.Buildings.Find(bedSiteId) is not { Complete: true, Destroyed: false, Ruined: false }) continue;
             if (world.Fixtures.Find(bedSiteId + "@bed0") is not { Kind: FixtureKind.Bed, Occupant.IsNone: true } bed) continue;
             if (bed.Bed.Function == TownBuildings.SkeletonBedFunction) continue;
@@ -359,7 +403,7 @@ public sealed partial class FiefdomSystem : IBedFilter
     /// </summary>
     void StepBeds(World world)
     {
-        bool hasRules = _forbiddenBeds.Count > 0 || _bedOwners.Count > 0;
+        bool hasRules = _forbiddenBeds.Count > 0 || _refusedBeds.Count > 0 || _bedOwners.Count > 0;
         if (!hasRules && _bedRedirected.Count == 0) return;
 
         if (hasRules && world.Tick % 300 == 0) PruneBedOwners(world);

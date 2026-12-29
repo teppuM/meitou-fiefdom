@@ -275,9 +275,11 @@ public sealed partial class FiefdomSystem
     /// </summary>
     bool InTownOrNearGate(World world, Vector3 at, PlayerTown town)
     {
+        var area = AskTownArea(world, at, town);
+        if (area == false) return false;
         var pos2 = new Vector2(at.X, at.Z);
         float edgeR = town.Radius + TownEdgeBuffer;
-        bool inRange = InTown(at, town) || Vector2.DistanceSquared(pos2, Centre(town)) <= edgeR * edgeR;
+        bool inRange = area == true || Vector2.DistanceSquared(pos2, Centre(town)) <= edgeR * edgeR;
         if (!inRange)
         {
             float gateR2 = GateOuterReach * GateOuterReach;
@@ -326,7 +328,7 @@ public sealed partial class FiefdomSystem
     bool OutsideSpotSafe(World world, PlayerTown town, string key, Vector3 at)
     {
         if (_mustered.ContainsKey(key)) return false;
-        if (!InTown(at, town) && _lastFight.TryGetValue(key, out long last) && world.Tick - last < FightOverTicks) return false;
+        if (!InTown(world, at, town) && _lastFight.TryGetValue(key, out long last) && world.Tick - last < FightOverTicks) return false;
         if (_aggro is null) return true;
 
         var rels = _aggro.Relations;
@@ -487,8 +489,6 @@ public sealed partial class FiefdomSystem
     {
         var entries = new List<(ulong Id, float Hunger)>();
         var table = world.Characters;
-        var centre = Centre(town);
-        float r2 = town.Radius * town.Radius;
         foreach (var (id, r) in _residents)
         {
             if (r.Town != key || served.Contains(id)) continue;
@@ -507,7 +507,7 @@ public sealed partial class FiefdomSystem
                 : foodUnits == 0 && medical.Hunger < BringFoodBelow;
             if (!needsMeal) continue;
             var at = table.Next[slot].Position;
-            if (Vector2.DistanceSquared(new(at.X, at.Z), centre) > r2) continue;
+            if (!InTown(world, at, town)) continue;
             entries.Add((id, medical.Hunger));
         }
 

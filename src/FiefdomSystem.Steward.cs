@@ -295,7 +295,7 @@ public sealed partial class FiefdomSystem
         var pay = PayOf(id);
         bool hungry = TooHungry(cold, pay, cold.Name);
         bool threat = Threatened(world, state.Key);
-        bool able = !hungry && !StoppedUnpaid(id, pay.Unpaid) && OnShiftFor(world, id, shift, world.GameHours, !hungry) && InTown(pos, town)
+        bool able = !hungry && !StoppedUnpaid(id, pay.Unpaid) && OnShiftFor(world, id, shift, world.GameHours, !hungry) && InTown(world, pos, town)
             && cold is { Medical.Incapacitated: false, IsImprisoned: false, SlaveState: 0, InCombat: false } && cold.CarriedBy.IsNone;
         var duty = able ? PickStewardDuty(world, town, state, id, pos) : null;
         if (duty is null)
@@ -432,7 +432,7 @@ public sealed partial class FiefdomSystem
         if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) return null;
         if (table.Cold(slot) is not { Medical.Incapacitated: false, IsImprisoned: false } cold || cold.Faction != town.Owner || IsLentSquad(cold.SquadId)) return null;
         var at = table.Next[slot].Position;
-        return InTown(at, town) ? at : null;
+        return InTown(world, at, town) ? at : null;
     }
 
     /// <summary>

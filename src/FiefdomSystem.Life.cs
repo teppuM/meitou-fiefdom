@@ -248,8 +248,9 @@ public sealed partial class FiefdomSystem
             {
                 if (!table.Next[i].Alive || table.Cold(i) is not { } cold || cold.Medical is { Dead: true }) continue;
                 var at = table.Next[i].Position;
-                float d2 = Vector2.DistanceSquared(new(at.X, at.Z), centre);
-                if (d2 > scan2) continue;
+                float flat2 = Vector2.DistanceSquared(new(at.X, at.Z), centre);
+                float d2 = TownDist2(world, at, town);
+                if (d2 > scan2 && flat2 > scan2) continue;
                 if (d2 <= near2 && cold.Race?.StringId is { } race && (!state.Seen.TryGetValue(race, out double last) || world.GameHours - last > 1))
                     state.Seen[race] = world.GameHours;
                 if (d2 <= near2 && cold.Faction != playerFaction && FactionKey(cold.Faction) is { } faction
@@ -268,8 +269,8 @@ public sealed partial class FiefdomSystem
                     || HasReleaseAmnesty(cold, playerFaction);
                 if (!held && d2 <= r2) outsiders.Add((i, d2));
                 if (!held && state.Runaways != RunawayRule.LetGo && cold.SlaveState == 2 && cold.SlaveOwner == playerFaction
-                    && cold.Medical is { Incapacitated: false } && d2 <= hunt2)
-                    runaways.Add((i, d2));
+                    && cold.Medical is { Incapacitated: false } && flat2 <= hunt2)
+                    runaways.Add((i, flat2));
                 if (d2 <= near2 && _aggro is not null && cold.Medical is { Incapacitated: false } && !held)
                 {
                     bool enemy = AggroSystem.IsEnemy(_aggro.Relations, playerFaction, cold.Faction);
@@ -395,7 +396,7 @@ public sealed partial class FiefdomSystem
             var c = world.LastingIds.Find(new LastingId(state.Captain));
             if (!c.IsNone && table.TryResolveNext(c, out int slot) && table.Next[slot].Alive
                 && table.Cold(slot) is { Medical: { Dead: false, Incapacitated: false } } cold && cold.Faction == town.Owner
-                && InTown(table.Next[slot].Position, town))
+                && InTown(world, table.Next[slot].Position, town))
                 return (c, cold.Name);
         }
         foreach (var (rid, _) in _customJobHolders)
@@ -405,7 +406,7 @@ public sealed partial class FiefdomSystem
             var c = world.LastingIds.Find(new LastingId(rid));
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) continue;
             if (table.Cold(slot) is not { Medical: { Dead: false, Incapacitated: false } } cold || cold.Faction != town.Owner) continue;
-            if (InTown(table.Next[slot].Position, town)) return (c, cold.Name);
+            if (InTown(world, table.Next[slot].Position, town)) return (c, cold.Name);
         }
         return null;
     }
@@ -793,7 +794,7 @@ public sealed partial class FiefdomSystem
                 if (rcid.IsNone || !charTable.TryResolveNext(rcid, out int rs) || !charTable.Next[rs].Alive) continue;
                 if (charTable.Cold(rs) is not { Medical: { Dead: false, Incapacitated: false }, InCombat: false, IsImprisoned: false } rcold || rcold.Faction != town.Owner) continue;
                 if (_bedHealing.ContainsKey(rlid) && TooHurtToMuster(rcold)) continue;
-                if (!InTown(charTable.Next[rs].Position, town)) continue;
+                if (!InTown(world, charTable.Next[rs].Position, town)) continue;
                 if (answer == MusterAnswer.Join)
                 {
                     var spot = ComputeMusterSpot(world, town, gate, rally, outDir, nextSlot++);

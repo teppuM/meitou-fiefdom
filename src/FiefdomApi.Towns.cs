@@ -89,7 +89,18 @@ public static partial class FiefdomApi
     }
 
     /// <summary>
-    /// Whether a point in the world lies inside the town <paramref name="townKey"/>.
+    /// Makes the player's outpost <paramref name="townNumber"/> (<see cref="PlayerTown.Number"/>) a Fiefdom town, or stops it being one, on
+    /// the simulation thread: what the <see cref="Fiefdom.SetTown"/> command does, at once. Returns false when refused (no such outpost, or it is not
+    /// a player's); true when the outpost is as asked afterwards. Like any change to the world, do the same on server and clients.
+    /// </summary>
+    public static bool SetTown(World world, int townNumber, bool on)
+    {
+        ArgumentNullException.ThrowIfNull(world);
+        return SystemOf(world) is { } sys && sys.SetTownApi(world, townNumber, on);
+    }
+
+    /// <summary>
+    /// Whether a point in the world lies inside the town <paramref name="townKey"/> (its radius, or what a town area of another mod says).
     /// </summary>
     public static bool IsInTown(World world, string townKey, Vector3 at)
     {

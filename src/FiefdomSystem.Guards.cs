@@ -1222,8 +1222,8 @@ public sealed partial class FiefdomSystem
         var table = world.Characters;
         if (!table.TryResolveNext(character, out int slot) || !table.Next[slot].Alive
             || table.Cold(slot) is not { Medical.Dead: false, LastingId.IsNone: false } cold || cold.Faction != town.Owner) return;
-        if (SquadRegistry.IsAnimal(cold)) return;
-        if (!InTown(table.Next[slot].Position, town)) return;
+        if (SquadRegistry.IsAnimal(cold) || !PersonAllowed(world, cold.LastingId.Value)) return;
+        if (!InTown(world, table.Next[slot].Position, town)) return;
         state.Captain = cold.LastingId.Value;
         state.Tell(now, $"{cold.Name} became guard captain");
         Log($"{town.Name}: {cold.Name} appointed guard captain");
@@ -1588,7 +1588,6 @@ public sealed partial class FiefdomSystem
         if (_mustered.ContainsKey(state.Key)) return true;
         if (_lastFight.TryGetValue(state.Key, out long lf) && world.Tick - lf < FightOverTicks) return true;
         var table = world.Characters;
-        var centre = Centre(town);
         float r2 = town.Radius * town.Radius;
         float threatR = town.Radius + 150f;
         float threatR2 = threatR * threatR;
@@ -1596,7 +1595,7 @@ public sealed partial class FiefdomSystem
         {
             if (!table.Next[s].Alive || table.Cold(s) is not { Medical: { Dead: false, Incapacitated: false }, IsImprisoned: false, CarriedBy.IsNone: true } c) continue;
             var pos = table.Next[s].Position;
-            float d2 = Vector2.DistanceSquared(new(pos.X, pos.Z), centre);
+            float d2 = TownDist2(world, pos, town);
             if (c.Faction == town.Owner)
             {
                 if (c.InCombat && d2 <= r2) return true;
@@ -2144,7 +2143,7 @@ public sealed partial class FiefdomSystem
 
             // If this guard lives in a general Residents house and a dedicated Guards barracks has a free bed, prefer the barracks.
             if ((homeRules & BuildingRule.Guards) == 0 && !IsLentSquad(cold.SquadId) && !cold.InCombat
-                && cold.Medical is { Incapacitated: false } && InTown(table.Next[slot].Position, town))
+                && cold.Medical is { Incapacitated: false } && InTown(world, table.Next[slot].Position, town))
             {
                 var barracks = Guardhouses(world, town);
                 var picked = robot ? barracks.OrderBy(h => h.Members).FirstOrDefault() : barracks.FirstOrDefault(h => h.Free > 0);
@@ -2416,7 +2415,6 @@ public sealed partial class FiefdomSystem
             if (_mustered.ContainsKey(state.Key)) continue;
 
             var centre = Centre(town);
-            float r2 = town.Radius * town.Radius;
 
             // Find a complete player-owned Corpse Furnace in this town, if one exists.
             string? furnaceId = null;
@@ -2497,7 +2495,7 @@ public sealed partial class FiefdomSystem
                 var pos = table.Next[s].Position;
                 if (claimed.Contains(cid) || _corpseRetry.ContainsKey(cid) || ReachGivenUp(cid, pos) || CorpseCarryGivenUp(cid, pos)) continue;
                 if (furnaceId is null && (_dumpedCorpses.Contains(cid) || IsOutsideGate(world, town, pos))) continue;
-                if (Vector2.DistanceSquared(new(pos.X, pos.Z), centre) > r2) continue;
+                if (!InTown(world, pos, town)) continue;
                 if (SquadRegistry.IsAnimal(body))
                 {
                     if (_butcherRounds.Values.Any(r => r.Target == cid)) continue;
@@ -2538,7 +2536,7 @@ public sealed partial class FiefdomSystem
                 if (cold.InCombat || !cold.Carrying.IsNone || table.Next[slot].Task == (byte)CharacterTask.Sleep) continue;
                 if (HoldsOtherOrder(world, slot, id)) continue;
                 var at = table.Next[slot].Position;
-                if (!InTown(at, town)) continue;
+                if (!InTown(world, at, town)) continue;
                 workers.Add((id, c, at));
             }
             if (workers.Count == 0) continue;

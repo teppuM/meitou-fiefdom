@@ -336,7 +336,7 @@ public sealed partial class FiefdomSystem
                 if (!(medical.Dead || medical.Incapacitated) || !cold.CarriedBy.IsNone || SquadRegistry.IsAnimal(cold)) continue;
                 if (cold.SlaveState != 0 && cold.SlaveOwner == town.Owner) continue;
                 var pos = table.Next[s].Position;
-                if (!InTown(pos, town)) continue;
+                if (!InTown(world, pos, town)) continue;
                 var id = table.IdOf(s);
                 if (!CageableHostile(id, cold, state, town.Owner)) continue;
                 int taken = 0;
@@ -541,7 +541,7 @@ public sealed partial class FiefdomSystem
             || table.Cold(slot) is not { Medical: { Dead: false }, IsImprisoned: false, SlaveState: 0 } cold) return false;
         int player = town.Owner, faction = cold.Faction;
         if (faction >= 0 && (_aggro.Relations.IsHostile(faction, player) || _aggro.Relations.AtWar(faction, player))) return false;
-        if (IsSettlerBlocked(state, cold)) return false;
+        if (IsSettlerBlocked(state, cold) || !PersonAllowed(world, cold)) return false;
         if (ResidentsOf(state.Key) >= state.Cap) return false;
         bool robot = IsRobot(cold);
         Home? home = null;
@@ -593,7 +593,6 @@ public sealed partial class FiefdomSystem
             bool quiet = !_mustered.ContainsKey(state.Key)
                 && !(_lastFight.TryGetValue(state.Key, out long last) && world.Tick - last < FightOverTicks);
             bool fates = (state.RaceFates.Count > 0 || state.FactionFates.Count > 0) && AutoCagingAllowed(state);
-            var centre = Centre(town);
             float reach = town.Radius + CaptiveReach, reach2 = reach * reach;
             List<(CharacterId Id, Vector3 Pos, string Name, bool Caged)>? condemned = null;
 
@@ -613,7 +612,7 @@ public sealed partial class FiefdomSystem
                     continue;
                 }
                 if (!fates || !quiet || !medical.Incapacitated || !cold.CarriedBy.IsNone || SquadRegistry.IsAnimal(cold)) continue;
-                if (Vector2.DistanceSquared(new(pos.X, pos.Z), centre) > reach2) continue;
+                if (TownDist2(world, pos, town) > reach2) continue;
                 if (cold.SlaveState != 0 && cold.SlaveOwner == town.Owner) continue;
                 if (!ExecutedWhenDown(state, cold) || CaptiveClaimed(id) || IsClaimedByOtherJailor(id)) continue;
                 (condemned ??= []).Add((id, pos, cold.Name, false));
@@ -654,7 +653,7 @@ public sealed partial class FiefdomSystem
             bool onShift = ResidentOnShiftNow(world, id, state.Key);
             if (table.Next[slot].Task == (byte)CharacterTask.Sleep || !onShift) continue;
             var at = table.Next[slot].Position;
-            if (!InTown(at, town)) continue;
+            if (!InTown(world, at, town)) continue;
             list.Add((id, c, slot, at));
         }
         return list;

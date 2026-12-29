@@ -348,7 +348,7 @@ public sealed partial class FiefdomSystem
                 if (!needsAidKit && !needsRobotKit && !needsBolts) continue;
                 if (cold.Medical is not { Incapacitated: false } || cold.InCombat
                     || table.Next[slot].Task == (byte)CharacterTask.Sleep || _pay.TryGetValue(id, out var pay) && pay.Unpaid > 0) continue;
-                if (!InTown(table.Next[slot].Position, town)) continue;
+                if (!InTown(world, table.Next[slot].Position, town)) continue;
 
                 bool missingAid = needsAidKit && !HasFirstAidKit(inv);
                 bool missingRobot = needsRobotKit && !HasRobotRepairKit(inv);
@@ -656,7 +656,7 @@ public sealed partial class FiefdomSystem
             bool isFighter = guard || state.CiviliansJoinFights || _musterActive.ContainsKey(c) || HasRow(cold, MusterRow);
             if (townFighting && isFighter) continue;
             var at = table.Next[slot].Position;
-            if (!InTown(at, town)) continue;
+            if (!InTown(world, at, town)) continue;
             if (ThreatNear(combatSpots, at, isFighter ? MedicCombatAbortRange : MedicCivilianDangerRange)) continue;
             bool hasAid = HasFirstAidKit(inv);
             bool hasRepair = HasRobotRepairKit(inv);
@@ -688,7 +688,7 @@ public sealed partial class FiefdomSystem
                 if (pc.LastingId.IsNone) continue;
                 ulong pid = pc.LastingId.Value;
                 var pp = table.Next[s].Position;
-                if (busy.Contains(pid) || _treatRetry.ContainsKey(pid) || !InTown(pp, town)) continue;
+                if (busy.Contains(pid) || _treatRetry.ContainsKey(pid) || !InTown(world, pp, town)) continue;
                 if (ThreatNear(combatSpots, pp, MedicCivilianDangerRange)) continue;
                 if (FirstAidSystem.NeedsFirstAid(world, pc))
                     patients.Add((pid, table.IdOf(s), pp, pc.Name, false));
@@ -703,7 +703,7 @@ public sealed partial class FiefdomSystem
                     && cageSite.Owner == town.Owner && TownOf(world, cageSite) == town.Number;
                 bool townSlave = !inTownCage && pc.SlaveState == 1 && pc.SlaveOwner == town.Owner
                     && !pc.LastingId.IsNone && _slaves.TryGetValue(pc.LastingId.Value, out var sr) && sr.Town == key
-                    && InTown(table.Next[s].Position, town);
+                    && InTown(world, table.Next[s].Position, town);
                 if (!inTownCage && !townSlave) continue;
                 if (Condemned(pc)) continue;   // nobody bandages someone about to be executed
                 if (ThreatNear(combatSpots, table.Next[s].Position, MedicCivilianDangerRange)) continue;
@@ -879,10 +879,9 @@ public sealed partial class FiefdomSystem
             && (front.IsMove || front.Row is TaskType.FirstAidOrder or TaskType.FirstAidRobot);
 
     /// <summary>
-    /// Whether a point lies inside a town's radius.
+    /// Whether a point lies inside a town: its radius, unless another mod's town area answers for it (<see cref="TownDist2"/>).
     /// </summary>
-    static bool InTown(Vector3 at, PlayerTown town) =>
-        Vector2.DistanceSquared(new(at.X, at.Z), Centre(town)) <= town.Radius * town.Radius;
+    bool InTown(World world, Vector3 at, PlayerTown town) => TownDist2(world, at, town) <= town.Radius * town.Radius;
 
     /// <summary>
     /// Ends a guard's kit trip and its walk, and asks the decision step for what comes next.
@@ -1087,7 +1086,7 @@ public sealed partial class FiefdomSystem
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) continue;
             if (table.Cold(slot) is not { Medical: { Dead: false, Incapacitated: false }, InCombat: false, IsImprisoned: false, CarriedBy.IsNone: true, Carrying.IsNone: true } cold || cold.Faction != town.Owner) continue;
-            if (!InTown(table.Next[slot].Position, town)) continue;
+            if (!InTown(world, table.Next[slot].Position, town)) continue;
             if (_treating.ContainsKey(id) || _kitTrips.ContainsKey(id) || _hunts.ContainsKey(c) || _traderTrips.ContainsKey(id)
                 || _captiveJobs.ContainsKey(id) || _corpseJobs.ContainsKey(id) || _executions.ContainsKey(id) || IsInPrisonerConvoy(id)) continue;
             if (_caravanGuards.ContainsKey(id) && _traderTrips.Values.Any(t => t.Town == r.Town && t.Stage == TraderStage.Loading)) continue;

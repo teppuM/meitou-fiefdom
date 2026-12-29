@@ -407,7 +407,7 @@ public sealed partial class FiefdomSystem
             for (float extra = 0f; extra <= 450f; extra += 150f)
             {
                 var cand = doorPos + new Vector3(gateOut.X, 0f, gateOut.Y) * (forward + extra);
-                if (!InAnyTown(cand, live))
+                if (!InAnyTown(world, cand, live))
                     return SnapReleasePoint(world, cand, from.Y);
             }
             return SnapReleasePoint(world, doorPos + new Vector3(gateOut.X, 0f, gateOut.Y) * forward, from.Y);
@@ -425,7 +425,7 @@ public sealed partial class FiefdomSystem
         for (float dist = minCentreDist; dist <= minCentreDist + 450f; dist += 150f)
         {
             var cand = new Vector3(centre.X + dir.X * dist, from.Y, centre.Y + dir.Y * dist);
-            if (!InAnyTown(cand, live))
+            if (!InAnyTown(world, cand, live))
                 return SnapReleasePoint(world, cand, from.Y);
         }
         return SnapReleasePoint(world, new Vector3(centre.X + dir.X * minCentreDist, from.Y, centre.Y + dir.Y * minCentreDist), from.Y);

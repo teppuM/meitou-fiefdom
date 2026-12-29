@@ -171,10 +171,9 @@ public sealed partial class FiefdomSystem
             if (towns.Count == 0) return;
 
             var pos = table.Next[slot].Position;
-            var at2 = new Vector2(pos.X, pos.Z);
             foreach (var (town, state) in towns)
             {
-                if (Vector2.DistanceSquared(at2, Centre(town)) > town.Radius * town.Radius) continue;
+                if (!InTown(world, pos, town)) continue;
                 if (_aggro.Relations.IsHostile(squad.Faction, town.Owner) || _aggro.Relations.AtWar(squad.Faction, town.Owner)
                     || _aggro.Relations.Get(squad.Faction, town.Owner) < 0) continue;
                 CaravanTrade(world, town, state, squad, lid);

@@ -532,7 +532,8 @@ public sealed partial class FiefdomSystem
 
     /// <summary>Whether resident <paramref name="residentId"/> is eligible to hold <paramref name="line"/> in town <paramref name="townKey"/>.</summary>
     bool EligibleForLine(World world, string townKey, string line, ulong residentId) =>
-        !IsResidentAwayCaptured(world, residentId, townKey) && MatchesWorkSexRule(world, residentId, LineSexRuleOf(townKey, line));
+        !IsResidentAwayCaptured(world, residentId, townKey) && MatchesWorkSexRule(world, residentId, LineSexRuleOf(townKey, line))
+        && PersonAllowed(world, residentId);
 
     /// <summary>The first idle resident of <paramref name="townKey"/> eligible for <paramref name="line"/>, or 0 when none qualifies.</summary>
     ulong FirstEligibleIdle(World world, string townKey, string line)

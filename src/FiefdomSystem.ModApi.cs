@@ -90,6 +90,8 @@ public sealed partial class FiefdomSystem
         if (world.Squads.Find(squadId) is not { Dead: false } squad || !IsHumanFaction(world, squad.Faction)) return false;
         if (FindTownByNumber(world, townNumber) is not { } town || !IsFiefdom(world, town) || squad.Faction != town.Owner || KeyOf(town) is not { } key) return false;
         if (IsCityProperty(town) && role != LendRole.Residents) return false;
+        foreach (var m in squad.Members)
+            if (world.Characters.TryResolveNext(m, out int ms) && world.Characters.Cold(ms) is { } mcold && !PersonAllowed(world, mcold)) return false;
 
         BuildSite? homeSite = null;
         if (role == LendRole.Guards)

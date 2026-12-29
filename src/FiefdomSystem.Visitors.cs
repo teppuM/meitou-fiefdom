@@ -1319,7 +1319,7 @@ public sealed partial class FiefdomSystem
                 continue;
 
             var pos = table.Next[s].Position;
-            if (!InTown(pos, town)) continue;
+            if (!InTown(world, pos, town)) continue;
             float d2 = Vector2.DistanceSquared(new(pos.X, pos.Z), counterPos2);
             if (d2 > maxSearchDistSq) continue;
 
@@ -1865,7 +1865,7 @@ public sealed partial class FiefdomSystem
                 continue;
 
             var pos = table.Next[s].Position;
-            if (!InTown(pos, town)) continue;
+            if (!InTown(world, pos, town)) continue;
             float d2 = Vector2.DistanceSquared(new(pos.X, pos.Z), innPos2);
             if (d2 > maxSearchDistSq) continue;
 

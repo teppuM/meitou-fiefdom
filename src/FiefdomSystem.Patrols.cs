@@ -615,7 +615,7 @@ public sealed partial class FiefdomSystem
         {
             if (m == 0) continue;
             var c = world.LastingIds.Find(new LastingId(m));
-            if (!c.IsNone && table.TryResolveNext(c, out int slot) && table.Next[slot].Alive && !InTown(table.Next[slot].Position, town)) return true;
+            if (!c.IsNone && table.TryResolveNext(c, out int slot) && table.Next[slot].Alive && !InTown(world, table.Next[slot].Position, town)) return true;
         }
         return false;
     }
@@ -801,7 +801,7 @@ public sealed partial class FiefdomSystem
         if (!table.Next[slot].Alive || cold.Medical is { Dead: true }) return;
         var state = TownOf(p.Town);
         var pos = table.Next[slot].Position;
-        bool inTown = InTown(pos, town);
+        bool inTown = InTown(world, pos, town);
         var pay = PayOf(p.Leader);
         bool hungry = TooHungry(cold, pay, cold.Name);
         var shift = PatrolShiftAt(PatrolHours(p.Town), world.GameHours);
@@ -1090,7 +1090,7 @@ public sealed partial class FiefdomSystem
         if (pay.Unpaid > 0) return "leader unpaid";
         if (hungry) return "leader eating";
         var table = world.Characters;
-        if (!Standing(table, slot, cold) || cold.InCombat || !InTown(pos, town) || _bedHealing.ContainsKey(p.Leader))
+        if (!Standing(table, slot, cold) || cold.InCombat || !InTown(world, pos, town) || _bedHealing.ContainsKey(p.Leader))
             return "leader not ready";
         // Ready: a Road guard in town fit to go, or one walking with the patrol still (a few steps behind its leader as it comes home).
         int road = _patrolSquads.TryGetValue(p, out int squadId) ? squadId : -1;
@@ -1100,7 +1100,7 @@ public sealed partial class FiefdomSystem
             if (mc.IsNone || !table.TryResolveNext(mc, out int ms) || table.Cold(ms) is not { } mcold) continue;
             if (!Standing(table, ms, mcold) || _bedHealing.ContainsKey(m)) continue;
             var mpos = table.Next[ms].Position;
-            if (InTown(mpos, town) && RoadGuardFit(m, mcold)) return "";
+            if (InTown(world, mpos, town) && RoadGuardFit(m, mcold)) return "";
             if (mcold.SquadId == road && Vector2.Distance(new Vector2(mpos.X, mpos.Z), new Vector2(pos.X, pos.Z)) <= RoadJoinRange) return "";
         }
         return p.Members.Count == 0 ? "no road patrol guards" : "no road patrol guard ready";
@@ -1453,7 +1453,7 @@ public sealed partial class FiefdomSystem
             if (mc.IsNone || !table.TryResolveNext(mc, out int ms) || !table.Next[ms].Alive) continue;
             if (table.Cold(ms) is not { Medical: { Dead: false, Incapacitated: true }, CarriedBy.IsNone: true, IsImprisoned: false }) continue;
             var mpos = table.Next[ms].Position;
-            if (InTown(mpos, town)) continue;
+            if (InTown(world, mpos, town)) continue;
             float d = Vector3.DistanceSquared(from, mpos);
             if (d < best)
             {
@@ -1510,7 +1510,7 @@ public sealed partial class FiefdomSystem
             var pos = table.Next[slot].Position;
             TooHungry(cold, PayOf(id), r.Name);
 
-            if (_bedHealing.ContainsKey(id) && InTown(pos, town))
+            if (_bedHealing.ContainsKey(id) && InTown(world, pos, town))
             {
                 ClearCaravanBodyguardJob(world, id);
                 continue;
@@ -1522,7 +1522,7 @@ public sealed partial class FiefdomSystem
                 && (_patrolLeaders.ContainsKey(carriedCold.LastingId.Value) || _roadGuards.ContainsKey(carriedCold.LastingId.Value)))
             {
                 ClearCaravanBodyguardJob(world, id);
-                if (InTown(pos, town))
+                if (InTown(world, pos, town))
                 {
                     if (table.Next[slot].Task != (byte)CharacterTask.PutDown && !PlayerOrders.Holds(world, slot)
                         && world.GiveOrder(c, TaskType.PutDownObject, target: cold.Carrying).Verdict == OrderVerdict.Run)
@@ -1553,7 +1553,7 @@ public sealed partial class FiefdomSystem
             if (lcold is null || p is null)
             {
                 ClearCaravanBodyguardJob(world, id);
-                if (!InTown(pos, town)) OrderStrandedCaravanMemberHome(world, town, id, c, slot, cold, pos);
+                if (!InTown(world, pos, town)) OrderStrandedCaravanMemberHome(world, town, id, c, slot, cold, pos);
                 else _caravanReturnWalk.Remove(id);
                 continue;
             }
@@ -1610,7 +1610,7 @@ public sealed partial class FiefdomSystem
         if (dc.IsNone || !table.TryResolveNext(dc, out int ds) || !table.Next[ds].Alive) return false;
         if (table.Cold(ds) is not { Medical: { Dead: false, Incapacitated: true }, CarriedBy.IsNone: true, IsImprisoned: false } dcold) return false;
         var dpos = table.Next[ds].Position;
-        if (InTown(dpos, town) || Vector3.DistanceSquared(pos, dpos) > 1200f * 1200f || dcold.InCombat) return false;
+        if (InTown(world, dpos, town) || Vector3.DistanceSquared(pos, dpos) > 1200f * 1200f || dcold.InCombat) return false;
         bool needsAid = Meitou.Simulation.FirstAid.FirstAidSystem.NeedsFirstAid(world, dcold);
         if (needsAid && !_treatRetry.ContainsKey(downed) && !_kitTrips.ContainsKey(id) && Vector3.DistanceSquared(pos, dpos) <= 450f * 450f
             && cold.Inventory is { } inv && HasFirstAidKit(inv)) return true;   // bandaged first (StepCaravanFirstAid)

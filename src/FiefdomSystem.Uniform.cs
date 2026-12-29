@@ -328,7 +328,7 @@ public sealed partial class FiefdomSystem
             PostFactionMessage(world, town.Owner, "Select a living character wearing the outfit you want to copy.");
             return;
         }
-        if (requireInTown && !InTown(table.Next[slot].Position, town)) return;
+        if (requireInTown && !InTown(world, table.Next[slot].Position, town)) return;
 
         var entries = new List<string>();
         foreach (var item in inv.Items)
@@ -428,7 +428,7 @@ public sealed partial class FiefdomSystem
                         if (!CanWear(cold, id, slotName, record)) continue;
 
                         var pos = table.Next[slot].Position;
-                        bool near = InTown(pos, town);
+                        bool near = InTown(world, pos, town);
                         // Awake and free: never changed while fighting, down, asleep, in a bed, held, or captured/unassigned from guards.
                         bool free = !cold.InCombat && cold.Medical is { Incapacitated: false } && cold.InSomething == HeldState.None
                             && table.Next[slot].Task != (byte)CharacterTask.Sleep
@@ -766,7 +766,7 @@ public sealed partial class FiefdomSystem
                 if (cold.InCombat || cold.Medical.Incapacitated || cold.InSomething != HeldState.None
                     || table.Next[slot].Task == (byte)CharacterTask.Sleep
                     || IsResidentAwayCaptured(world, id, state.Key)) continue;
-                if (!InTown(table.Next[slot].Position, town)) continue;
+                if (!InTown(world, table.Next[slot].Position, town)) continue;
 
                 foreach (var (slotName, record) in UniformEntries(entries))
                 {
@@ -789,7 +789,7 @@ public sealed partial class FiefdomSystem
                     if (table.Cold(slot) is not { Medical.Dead: false, Inventory: { } inv } cold || cold.Faction == town.Owner) continue;
                     if (cold.SlaveState != 1 || cold.SlaveOwner != town.Owner) continue;
                     if (cold.InCombat || cold.Medical.Incapacitated || table.Next[slot].Task == (byte)CharacterTask.Sleep) continue;
-                    if (!InTown(table.Next[slot].Position, town)) continue;
+                    if (!InTown(world, table.Next[slot].Position, town)) continue;
 
                     foreach (var (slotName, record) in UniformEntries(slaveEntries))
                     {

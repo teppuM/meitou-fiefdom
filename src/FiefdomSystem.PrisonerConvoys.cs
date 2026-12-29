@@ -709,7 +709,7 @@ public sealed partial class FiefdomSystem
                     || acold.Faction != originTown.Owner)
                     continue;
                 var apos = table.Next[aslot].Position;
-                if (!InTown(apos, originTown)) continue;
+                if (!InTown(world, apos, originTown)) continue;
                 float d2 = Vector2.DistanceSquared(new(apos.X, apos.Z), new(origin.X, origin.Z));
                 if (d2 <= bestD2 && (bestAnimal == 0 || d2 < bestD2 || (d2 == bestD2 && aid < bestAnimal)))
                 {
@@ -831,7 +831,7 @@ public sealed partial class FiefdomSystem
             var c = world.LastingIds.Find(new LastingId(id));
             if (c.IsNone || !table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) return false;
             if (table.Cold(slot) is not { Medical: { Dead: false, Incapacitated: false, Crawling: false } } cold || cold.Faction != originTown.Owner) return false;
-            if (!InTown(table.Next[slot].Position, originTown)) return false;
+            if (!InTown(world, table.Next[slot].Position, originTown)) return false;
             if (_caravanGuards.ContainsKey(id) && CaravanOfGuard(id) is { } cv && CaravanAway(world, cv, originTown)) return false;
             if (cold.InCombat || cold.Fleeing || cold.IsImprisoned || cold.SlaveState != 0 || !cold.CarriedBy.IsNone || !cold.Carrying.IsNone
                 || Orders.Holding(cold) || _mustered.ContainsKey(originKey) || _musterActive.ContainsKey(c) || _hunts.ContainsKey(c)
@@ -879,7 +879,7 @@ public sealed partial class FiefdomSystem
                 && world.LastingIds.Find(new LastingId(jid)) is { IsNone: false } jc
                 && table.TryResolveNext(jc, out int jslot) && table.Next[jslot].Alive
                 && table.Cold(jslot) is { Medical: { Dead: false, Incapacitated: false }, IsImprisoned: false, SlaveState: 0 }
-                && InTown(table.Next[jslot].Position, originTown));
+                && InTown(world, table.Next[jslot].Position, originTown));
             if (keepOneJailorHome && !hasCustomJailorAtHome)
             {
                 if (eligibleJailors.Count > 1)
@@ -1526,21 +1526,22 @@ public sealed partial class FiefdomSystem
                 var destPoint = new Vector3(destCentre.X, destTown!.Position.Y, destCentre.Y);
                 float arriveRadius = MathF.Max(destTown.Radius, 220f);
                 float distToDest = Vector2.Distance(new(lead.Pos.X, lead.Pos.Z), destCentre);
+                bool leadArrived = TownDist(world, lead.Pos, destTown) <= arriveRadius;
 
                 // Require all surviving escorts, marching slaves (including knocked-out survivors recovering after an ambush), and any carrier beast
                 // to be near the destination camp before switching to Delivering.
                 bool allMarchersNearDest = downedMemberPos is null
-                    || Vector2.Distance(new(downedMemberPos.Value.X, downedMemberPos.Value.Z), destCentre) <= arriveRadius + 140f;
+                    || TownDist(world, downedMemberPos.Value, destTown) <= arriveRadius + 140f;
                 for (int i = 1; i < standingEscorts.Count && allMarchersNearDest; i++)
                 {
                     var se = standingEscorts[i];
-                    if (Vector2.Distance(new(se.Pos.X, se.Pos.Z), destCentre) > arriveRadius + 140f)
+                    if (TownDist(world, se.Pos, destTown) > arriveRadius + 140f)
                         allMarchersNearDest = false;
                 }
                 for (int i = 0; i < marchingSlaves.Count && allMarchersNearDest; i++)
                 {
                     var ms = marchingSlaves[i];
-                    if (Vector2.Distance(new(ms.Pos.X, ms.Pos.Z), destCentre) > arriveRadius + 140f)
+                    if (TownDist(world, ms.Pos, destTown) > arriveRadius + 140f)
                         allMarchersNearDest = false;
                 }
                 if (allMarchersNearDest && convoy.CarrierAnimalId != 0)
@@ -1550,12 +1551,12 @@ public sealed partial class FiefdomSystem
                         && table.Cold(aslot) is { Medical.Dead: false })
                     {
                         var apos = table.Next[aslot].Position;
-                        if (Vector2.Distance(new(apos.X, apos.Z), destCentre) > arriveRadius + 140f)
+                        if (TownDist(world, apos, destTown) > arriveRadius + 140f)
                             allMarchersNearDest = false;
                     }
                 }
 
-                if (distToDest <= arriveRadius && allMarchersNearDest && combatRallyPos is null && downedMemberPos is null)
+                if (leadArrived && allMarchersNearDest && combatRallyPos is null && downedMemberPos is null)
                 {
                     convoy.Stage = PrisonerConvoyStage.Delivering;
                     convoy.ExpectedArrive = world.GameHours + 8.0;
@@ -1673,7 +1674,7 @@ public sealed partial class FiefdomSystem
                 if (leadNeedsOrder || retryDue)
                 {
                     if (retryDue && lead.Cold.WalkEnd is WalkEnd.Failed or WalkEnd.Finished && leadNeedsOrder
-                        && convoy.LastWalkTick != 0 && distToDest > arriveRadius)
+                        && convoy.LastWalkTick != 0 && !leadArrived)
                     {
                         convoy.PathRetries++;
                         if (convoy.PathRetries >= 10)
@@ -1870,6 +1871,7 @@ public sealed partial class FiefdomSystem
                 var homePoint = new Vector3(homeCentre.X, originTown.Position.Y, homeCentre.Y);
                 float homeRadius = MathF.Max(originTown.Radius, 200f);
                 float leadHomeDist = Vector2.Distance(new(lead.Pos.X, lead.Pos.Z), homeCentre);
+                bool leadHome = TownDist(world, lead.Pos, originTown) <= homeRadius;
                 var lead2 = new Vector2(lead.Pos.X, lead.Pos.Z);
 
                 var returningSlaves = new List<(ulong Id, CharacterId Cid, int Slot, CharacterCold Cold, Vector3 Pos)>();
@@ -2076,7 +2078,7 @@ public sealed partial class FiefdomSystem
                     ? UnstuckStep(lead.Pos, homePoint, lead.Id, convoy.PathRetries)
                     : homePoint;
                 bool retryDue = world.Tick - convoy.LastWalkTick >= 150;
-                if (retryDue && convoy.LastWalkTick != 0 && leadHomeDist > homeRadius
+                if (retryDue && convoy.LastWalkTick != 0 && !leadHome
                     && lead.Cold.WalkEnd is WalkEnd.Failed or WalkEnd.Finished
                     && !IsOrderedWalkToward(world, table, lead.Slot, leadStep, 85f))
                 {
@@ -2085,18 +2087,18 @@ public sealed partial class FiefdomSystem
                         ? UnstuckStep(lead.Pos, homePoint, lead.Id, convoy.PathRetries)
                         : homePoint;
                 }
-                bool allHome = retDownedPos is null && leadHomeDist <= homeRadius;
+                bool allHome = retDownedPos is null && leadHome;
                 for (int i = 0; i < returningSlaves.Count; i++)
                 {
                     var ms = returningSlaves[i];
-                    if (Vector2.Distance(new(ms.Pos.X, ms.Pos.Z), homeCentre) > homeRadius + 140f)
+                    if (TownDist(world, ms.Pos, originTown) > homeRadius + 140f)
                         allHome = false;
                     OrderConvoyFollowerStep(world, table, ms.Cid, ms.Slot, ms.Pos, lead.Pos, leadStep, homeCentre, leadHomeDist, 85f);
                 }
                 for (int i = 1; i < standingEscorts.Count; i++)
                 {
                     var esc = standingEscorts[i];
-                    float d = Vector2.Distance(new(esc.Pos.X, esc.Pos.Z), homeCentre);
+                    float d = TownDist(world, esc.Pos, originTown);
                     if (d > homeRadius)
                     {
                         allHome = false;
@@ -2111,7 +2113,7 @@ public sealed partial class FiefdomSystem
                         && table.Cold(aslot) is { Medical.Dead: false } acold)
                     {
                         var apos = table.Next[aslot].Position;
-                        float ad = Vector2.Distance(new(apos.X, apos.Z), homeCentre);
+                        float ad = TownDist(world, apos, originTown);
                         if (ad > homeRadius)
                         {
                             allHome = false;
@@ -2120,7 +2122,7 @@ public sealed partial class FiefdomSystem
                         }
                     }
                 }
-                if ((leadHomeDist > homeRadius || !allHome)
+                if ((!leadHome || !allHome)
                     && !lead.Cold.InCombat && table.Next[lead.Slot].Task != (byte)CharacterTask.Treat
                     && Vector2.Distance(lead2, new(leadStep.X, leadStep.Z)) > 65f
                     && !IsOrderedWalkToward(world, table, lead.Slot, leadStep, 85f))
@@ -2244,7 +2246,7 @@ public sealed partial class FiefdomSystem
                 {
                     srec.WorkSite = "";
                     if (originTown is not null && !ccold.IsImprisoned && ccold.CarriedBy.IsNone
-                        && Vector2.Distance(new(table.Next[cslot].Position.X, table.Next[cslot].Position.Z), Centre(originTown)) <= MathF.Max(originTown.Radius, 200f) + 200f)
+                        && TownDist(world, table.Next[cslot].Position, originTown) <= MathF.Max(originTown.Radius, 200f) + 200f)
                     {
                         foreach (var homeCage in TownCages(world, originTown.Number, originTown.Owner))
                         {
@@ -2288,7 +2290,7 @@ public sealed partial class FiefdomSystem
             {
                 bool cagedHome = false;
                 if (originTown is not null
-                    && Vector2.Distance(new(carrier.Pos.X, carrier.Pos.Z), Centre(originTown)) <= MathF.Max(originTown.Radius, 200f) + 200f)
+                    && TownDist(world, carrier.Pos, originTown) <= MathF.Max(originTown.Radius, 200f) + 200f)
                 {
                     foreach (var homeCage in TownCages(world, originTown.Number, originTown.Owner))
                     {

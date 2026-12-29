@@ -269,13 +269,13 @@ public sealed partial class FiefdomSystem
         {
             if (m == 0) continue;
             var c = world.LastingIds.Find(new LastingId(m));
-            if (!c.IsNone && table.TryResolveNext(c, out int slot) && table.Next[slot].Alive && !InTown(table.Next[slot].Position, town)) return true;
+            if (!c.IsNone && table.TryResolveNext(c, out int slot) && table.Next[slot].Alive && !InTown(world, table.Next[slot].Position, town)) return true;
         }
         foreach (ulong a in caravan.Animals)
         {
             var c = world.LastingIds.Find(new LastingId(a));
             if (!c.IsNone && table.TryResolveNext(c, out int slot) && table.Cold(slot) is { } cold && Standing(table, slot, cold)
-                && !InTown(table.Next[slot].Position, town)) return true;
+                && !InTown(world, table.Next[slot].Position, town)) return true;
         }
         return false;
     }

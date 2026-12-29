@@ -87,7 +87,7 @@ public sealed partial class FiefdomSystem
         if (FindTown(world, r.Town) is not { } town || !IsFiefdom(world, town)) refused = "no town";
         else if (cid.IsNone || !table.TryResolveNext(cid, out int slot) || !table.Next[slot].Alive
             || table.Cold(slot) is not { Medical.Incapacitated: false, InCombat: false, IsImprisoned: false }) refused = "unable";
-        else if (!InTown(table.Next[slot].Position, town)) refused = "away";
+        else if (!InTown(world, table.Next[slot].Position, town)) refused = "away";
         else if (AtWorkBySchedule(world, cmd.Character, r.Town)) refused = "at work";
         else if (FindSiteOrShell(world, cmd.Site) is not { Complete: true, Destroyed: false } site || TownOf(world, site) != town.Number) refused = "no building";
         if (refused.Length > 0)

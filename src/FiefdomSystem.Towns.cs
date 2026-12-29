@@ -33,7 +33,7 @@ public sealed partial class FiefdomSystem
     /// Whether <paramref name="at"/> lies inside the town <paramref name="townKey"/>.
     /// </summary>
     internal bool IsInTownApi(World world, string townKey, Vector3 at) =>
-        !string.IsNullOrEmpty(townKey) && FindTown(world, townKey) is { } town && IsFiefdom(world, town) && InTown(at, town);
+        !string.IsNullOrEmpty(townKey) && FindTown(world, townKey) is { } town && IsFiefdom(world, town) && InTown(world, at, town);
 
     /// <summary>
     /// The building ids of the town's stock boxes.
@@ -168,7 +168,7 @@ public sealed partial class FiefdomSystem
         if (cid.IsNone || !table.TryResolveNext(cid, out int slot) || !table.Next[slot].Alive) return false;
         if (table.Cold(slot) is not { Medical: { Dead: false, Incapacitated: false }, InCombat: false, IsImprisoned: false, Inventory: { } inv } cold || cold.Faction != town.Owner)
             return false;
-        if (!InTown(table.Next[slot].Position, town)) return false;
+        if (!InTown(world, table.Next[slot].Position, town)) return false;
         if (world.Squads.Find(cold.SquadId) is not { OwnPurse: true, Money: > 0 } buyerSquad) return false;
         int cutPercent = Math.Clamp(FiefdomSettings.Current.PlayerSalesCutPercent, 0, 100);
         long limit = Math.Min(maxPrice, buyerSquad.Money / 2);

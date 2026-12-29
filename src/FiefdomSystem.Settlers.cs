@@ -498,7 +498,7 @@ public sealed partial class FiefdomSystem
             state.Tell(now, $"{cold.Name} cannot be steward: the steward must be one of the town's own people");
             return;
         }
-        if (state.Steward == id) return;
+        if (state.Steward == id || !PersonAllowed(world, id)) return;
         if (RefusesJobForLowWage(world, state.Key, id, isGuard: false, isMerchant: false, automatic: false, out string? stewardWhy))
         {
             if (stewardWhy is not null) PostFactionMessage(world, town.Owner, stewardWhy);
@@ -682,10 +682,10 @@ public sealed partial class FiefdomSystem
         if (world.Squads.Find(cold.SquadId) is not { Independent: false, Dead: false } fromSquad || fromSquad.Faction != town.Owner) return;
 
         ulong id = world.LastingIds.GetOrGive(character).Value;
-        if (_residents.ContainsKey(id)) return;
+        if (_residents.ContainsKey(id) || !PersonAllowed(world, id)) return;
 
         var at = table.Next[slot].Position;
-        if (Vector2.Distance(new Vector2(at.X, at.Z), Centre(town)) > town.Radius) return;
+        if (TownDist(world, at, town) > town.Radius) return;
 
         int controllable = 0;
         for (int i = 0; i < table.HighWater; i++)
@@ -1218,7 +1218,7 @@ public sealed partial class FiefdomSystem
     /// <summary>
     /// Whether the squad has at least one applying member allowed by the town's settler race-and-sex rules.
     /// </summary>
-    static bool HasAllowedApplicant(World world, TownState state, Platoon p, Squad squad)
+    bool HasAllowedApplicant(World world, TownState state, Platoon p, Squad squad)
     {
         var members = Applying(world, p, squad);
         if (members.Count == 0) return false;
@@ -1343,16 +1343,17 @@ public sealed partial class FiefdomSystem
     }
 
     /// <summary>
-    /// The group's members who would move in: alive, of the group's own faction (not its slaves or prisoners), not caged.
+    /// The group's members who would move in: alive, of the group's own faction (not its slaves or prisoners), not caged, not refused by another
+    /// mod's resident filter.
     /// </summary>
-    static List<CharacterId> Applying(World world, Platoon p, Squad squad)
+    List<CharacterId> Applying(World world, Platoon p, Squad squad)
     {
         var table = world.Characters;
         var list = new List<CharacterId>();
         foreach (var id in squad.Members)
         {
             if (!table.TryResolveNext(id, out int slot) || !table.Next[slot].Alive) continue;
-            if (table.Cold(slot) is { DiedTick: < 0, IsImprisoned: false } cold && cold.Faction == p.Faction) list.Add(id);
+            if (table.Cold(slot) is { DiedTick: < 0, IsImprisoned: false } cold && cold.Faction == p.Faction && PersonAllowed(world, cold)) list.Add(id);
         }
         return list;
     }
@@ -2649,7 +2650,7 @@ public sealed partial class FiefdomSystem
         if (table.Cold(slot) is not { DiedTick: < 0, Medical.Incapacitated: false } scold || scold.Faction != town.Owner) return null;
 
         var at = table.Next[slot].Position;
-        return Vector2.Distance(new Vector2(at.X, at.Z), Centre(town)) <= town.Radius ? slot : null;
+        return TownDist(world, at, town) <= town.Radius ? slot : null;
     }
 
     /// <summary>
@@ -2836,7 +2837,6 @@ public sealed partial class FiefdomSystem
     internal int Defenders(World world, PlayerTown town, TownState state)
     {
         var table = world.Characters;
-        var centre = Centre(town);
         float r2 = town.Radius * town.Radius;
         float perimeterR = town.Radius + DefenderPerimeterMargin;
         float perimeterR2 = perimeterR * perimeterR;
@@ -2847,7 +2847,7 @@ public sealed partial class FiefdomSystem
                 || table.Cold(i) is not { DiedTick: < 0, Medical.Incapacitated: false, IsImprisoned: false, CarriedBy.IsNone: true } cold
                 || cold.Faction != town.Owner) continue;
             var at = table.Next[i].Position;
-            float d2 = Vector2.DistanceSquared(new Vector2(at.X, at.Z), centre);
+            float d2 = TownDist2(world, at, town);
             if (d2 > perimeterR2) continue;
 
             bool inTown = d2 <= r2;
