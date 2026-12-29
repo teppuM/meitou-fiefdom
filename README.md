@@ -1,3 +1,5 @@
+> **Moved:** Fiefdom now lives in the shared [Kenshi Mods by Jame](https://github.com/teppuM/Kenshi-Mods-by-Jame/tree/main/fiefdom) repository. Please report new issues on the [shared issue tracker](https://github.com/teppuM/Kenshi-Mods-by-Jame/issues) and find future releases on the [shared releases page](https://github.com/teppuM/Kenshi-Mods-by-Jame/releases).
+
 # Fiefdom
 
 <img src="art/fiefdom-icon.png" alt="Fiefdom" width="320">
