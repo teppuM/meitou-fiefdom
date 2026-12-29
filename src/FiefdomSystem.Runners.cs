@@ -304,7 +304,7 @@ public sealed partial class FiefdomSystem
             }
             if (nearestSq > ScavengeBuildingReach * ScavengeBuildingReach) return false;
 
-            if (!IsCityProperty(town) && nearestSq > RuinOwnedOverrideReach * RuinOwnedOverrideReach)
+            if (!IsCityProperty(town) && area != true && nearestSq > RuinOwnedOverrideReach * RuinOwnedOverrideReach)
             {
                 for (int i = 0; i < _data.Sites.Count; i++)
                 {
@@ -335,6 +335,7 @@ public sealed partial class FiefdomSystem
         var table = world.Characters;
         var pos2 = new Vector2(at.X, at.Z);
         float r2 = OutsideThreatRange * OutsideThreatRange;
+        bool spotInsideArea = AskTownArea(world, at, town) == true;
         var state = TownOf(key);
         for (int s = 0; s < table.HighWater; s++)
         {
@@ -342,6 +343,7 @@ public sealed partial class FiefdomSystem
                 continue;
             var op = table.Next[s].Position;
             if (Vector2.DistanceSquared(pos2, new(op.X, op.Z)) > r2) continue;
+            if (spotInsideArea && AskTownArea(world, op, town) == false) continue;
             if (HasReleaseAmnesty(other, town.Owner)) continue;
             if (Meitou.Simulation.Aggro.AggroSystem.IsEnemy(rels, town.Owner, other.Faction)
                 || MarkedOnSight(state, other)

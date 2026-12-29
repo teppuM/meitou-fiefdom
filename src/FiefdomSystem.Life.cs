@@ -268,9 +268,10 @@ public sealed partial class FiefdomSystem
                     || cold.InSomething == Meitou.Simulation.Locks.HeldState.Imprisoned
                     || HasReleaseAmnesty(cold, playerFaction);
                 if (!held && d2 <= r2) outsiders.Add((i, d2));
+                float runawayDist2 = MathF.Min(d2, flat2);
                 if (!held && state.Runaways != RunawayRule.LetGo && cold.SlaveState == 2 && cold.SlaveOwner == playerFaction
-                    && cold.Medical is { Incapacitated: false } && flat2 <= hunt2)
-                    runaways.Add((i, flat2));
+                    && cold.Medical is { Incapacitated: false } && runawayDist2 <= hunt2)
+                    runaways.Add((i, runawayDist2));
                 if (d2 <= near2 && _aggro is not null && cold.Medical is { Incapacitated: false } && !held)
                 {
                     bool enemy = AggroSystem.IsEnemy(_aggro.Relations, playerFaction, cold.Faction);
@@ -936,7 +937,10 @@ public sealed partial class FiefdomSystem
         }
         if (target is not { } slot) return;
         var id = table.IdOf(slot);
-        float targetDist = Vector2.Distance(new(table.Next[slot].Position.X, table.Next[slot].Position.Z), Centre(town));
+        var targetPos = table.Next[slot].Position;
+        float flatTargetDist = Vector2.Distance(new(targetPos.X, targetPos.Z), Centre(town));
+        float townTargetDist = TownDist(world, targetPos, town);
+        float targetDist = isRunaway ? MathF.Min(flatTargetDist, townTargetDist) : townTargetDist;
         float defaultReach = town.Radius + HuntBeyond;
 
         var guards = new List<CharacterId>();
@@ -1046,14 +1050,24 @@ public sealed partial class FiefdomSystem
             float guardReach = reach;
             if (FiefdomApi.DecisionHooks.Length > 0 && !gcold.LastingId.IsNone)
                 guardReach = DecideChaseRange(world, gcold.LastingId.Value, state.Key, town.Radius, reach);
+            CharacterCold? tcold = null;
             bool validTarget = table.TryResolveNext(target, out int t) && table.Next[t].Alive
-                && table.Cold(t) is { Medical.Incapacitated: false, IsImprisoned: false, CarriedBy.IsNone: true } tcold
+                && (tcold = table.Cold(t)) is { Medical.Incapacitated: false, IsImprisoned: false, CarriedBy.IsNone: true }
                 && !HasReleaseAmnesty(tcold, town.Owner)
                 && ((state.Runaways != RunawayRule.LetGo && tcold.SlaveState == 2 && tcold.SlaveOwner == town.Owner)
                     || MarkedOnSight(state, tcold));
-            float dist = validTarget
-                ? Vector2.Distance(new(table.Next[t].Position.X, table.Next[t].Position.Z), centre)
-                : float.MaxValue;
+            float dist;
+            if (!validTarget)
+            {
+                dist = float.MaxValue;
+            }
+            else
+            {
+                var tpos = table.Next[t].Position;
+                bool isRunawayTarget = state.Runaways != RunawayRule.LetGo && tcold!.SlaveState == 2 && tcold.SlaveOwner == town.Owner;
+                float townD = TownDist(world, tpos, town);
+                dist = isRunawayTarget ? MathF.Min(Vector2.Distance(new(tpos.X, tpos.Z), centre), townD) : townD;
+            }
             if (dist <= guardReach)
             {
                 continue;

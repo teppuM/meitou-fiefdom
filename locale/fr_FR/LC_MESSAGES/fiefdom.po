@@ -5962,3 +5962,6 @@ msgstr "Bourse de l'escouade (partagée) : c.{1}"
 
 msgid "home"
 msgstr "foyer"
+
+msgid "kept by another mod"
+msgstr "retenu par un autre mod"

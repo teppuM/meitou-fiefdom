@@ -953,8 +953,10 @@ public sealed partial class FiefdomSystem
                 float d = Vector2.Distance(new Vector2(pos.X, pos.Z), new Vector2(dest.X, dest.Z));
                 float arriveRadius = PatrolArriveRadius;
                 float finishedArriveRadius = PatrolArriveRadius + 300f;
-                if (IsPlayerTownDestination(p.Road, out string outDestKey) && FindTown(world, outDestKey) is { } outDestTown)
+                PlayerTown? outDestTown = null;
+                if (IsPlayerTownDestination(p.Road, out string outDestKey) && FindTown(world, outDestKey) is { } foundDestTown)
                 {
+                    outDestTown = foundDestTown;
                     if (IsCityProperty(outDestTown))
                     {
                         arriveRadius = 280f;
@@ -966,7 +968,8 @@ public sealed partial class FiefdomSystem
                         finishedArriveRadius = MathF.Max(PatrolArriveRadius + 300f, outDestTown.Radius + 250f);
                     }
                 }
-                if (d <= arriveRadius || (cold.WalkEnd == WalkEnd.Finished && d <= finishedArriveRadius))
+                bool? destArea = outDestTown is not null ? AskTownArea(world, pos, outDestTown) : null;
+                if (destArea != false && (destArea == true || d <= arriveRadius || (cold.WalkEnd == WalkEnd.Finished && d <= finishedArriveRadius)))
                 {
                     MeasureLeg(world, p);
                     if (MayWalk(p, shift))

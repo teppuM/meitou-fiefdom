@@ -2080,3 +2080,4 @@ turned back: city property turned off ¦ повернули назад: горо
 Items only ¦ Только предметы ¦ Objets uniquement ¦ Solo objetos ¦ 仅限物品
 Strip items like bandages and food; leave weapons and armor ¦ Забирать предметы вроде бинтов и еды, оставляя оружие и броню ¦ Récupérer les objets comme les bandages et la nourriture, sans toucher aux armes ni aux armures ¦ Recoger objetos como vendas y comida, dejando armas y armaduras ¦ 只拿走绷带和食物等物品，留下武器与护甲
 take non-gear items from fallen attackers ¦ забирать обычные предметы у павших нападавших ¦ prendre les objets hors équipement sur les assaillants tombés ¦ tomar los objetos que no son equipo de los atacantes caídos ¦ 拿走倒下袭击者身上的非装备物品
+kept by another mod ¦ удерживается другим модом ¦ retenu par un autre mod ¦ retenido por otro mod ¦ 由其他模组管理

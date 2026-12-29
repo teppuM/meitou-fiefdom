@@ -5936,3 +5936,6 @@ msgstr "小队钱袋（共用）：c.{1}"
 
 msgid "home"
 msgstr "住所"
+
+msgid "kept by another mod"
+msgstr "由其他模组管理"

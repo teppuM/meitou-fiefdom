@@ -1926,8 +1926,8 @@ public sealed partial class FiefdomSystem
                         BeginTraderReturn(world, town, slot, cold, trip);
                         return;
                     }
-                    if ((distToDest <= MathF.Max(destTown.Radius, 280f) || (cold.WalkEnd == WalkEnd.Finished && distToDest <= destTown.Radius + 250f))
-                        && AskTownArea(world, pos, destTown) != false)
+                    var destArea = AskTownArea(world, pos, destTown);
+                    if (destArea != false && (destArea == true || distToDest <= MathF.Max(destTown.Radius, 280f) || (cold.WalkEnd == WalkEnd.Finished && distToDest <= destTown.Radius + 250f)))
                     {
                         trip.Stage = trip.EmptyPullRun && trip.ReturnGoods != Goods.None
                             ? TraderStage.LoadingReturnAtPlayerTown
@@ -2278,8 +2278,8 @@ public sealed partial class FiefdomSystem
             case TraderStage.Returning:
                 var home = Centre(town);
                 float distHome = Vector2.Distance(new Vector2(pos.X, pos.Z), home);
-                if ((distHome <= MathF.Max(town.Radius, 180f) || (cold.WalkEnd == WalkEnd.Finished && distHome <= MathF.Max(town.Radius + 150f, 350f)))
-                    && AskTownArea(world, pos, town) != false)
+                var homeArea = AskTownArea(world, pos, town);
+                if (homeArea != false && (homeArea == true || distHome <= MathF.Max(town.Radius, 180f) || (cold.WalkEnd == WalkEnd.Finished && distHome <= MathF.Max(town.Radius + 150f, 350f))))
                 {
                     if (trip.IsSupplyRoute && (trip.CarryingReturnCargo || trip.Manifest.Count > 0
                         || FindNearbyPackAnimalWithManifest(world, trip.Town, id, pos, trip.RelayedAnimals, 2500f) is not null))

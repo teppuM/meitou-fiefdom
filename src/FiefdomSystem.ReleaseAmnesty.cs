@@ -406,9 +406,9 @@ public sealed partial class FiefdomSystem
             float forward = MathF.Max(ReleaseFarDistance, minCentreDist - distFromCentreToDoor + 80f);
             for (float extra = 0f; extra <= 450f; extra += 150f)
             {
-                var cand = doorPos + new Vector3(gateOut.X, 0f, gateOut.Y) * (forward + extra);
-                if (!InAnyTown(world, cand, live))
-                    return SnapReleasePoint(world, cand, from.Y);
+                var snapped = SnapReleasePoint(world, doorPos + new Vector3(gateOut.X, 0f, gateOut.Y) * (forward + extra), from.Y);
+                if (!InAnyTown(world, snapped, live))
+                    return snapped;
             }
             return SnapReleasePoint(world, doorPos + new Vector3(gateOut.X, 0f, gateOut.Y) * forward, from.Y);
         }
@@ -424,9 +424,9 @@ public sealed partial class FiefdomSystem
 
         for (float dist = minCentreDist; dist <= minCentreDist + 450f; dist += 150f)
         {
-            var cand = new Vector3(centre.X + dir.X * dist, from.Y, centre.Y + dir.Y * dist);
-            if (!InAnyTown(world, cand, live))
-                return SnapReleasePoint(world, cand, from.Y);
+            var snapped = SnapReleasePoint(world, new Vector3(centre.X + dir.X * dist, from.Y, centre.Y + dir.Y * dist), from.Y);
+            if (!InAnyTown(world, snapped, live))
+                return snapped;
         }
         return SnapReleasePoint(world, new Vector3(centre.X + dir.X * minCentreDist, from.Y, centre.Y + dir.Y * minCentreDist), from.Y);
     }
@@ -509,10 +509,11 @@ public sealed partial class FiefdomSystem
 
             var pos = table.Next[slot].Position;
             var centre = Centre(town);
-            float dist = Vector2.Distance(new(pos.X, pos.Z), centre);
-            bool insideTown = dist <= town.Radius;
+            float flatDist = Vector2.Distance(new(pos.X, pos.Z), centre);
+            float townDist = TownDist(world, pos, town);
+            bool insideTown = townDist <= town.Radius;
 
-            bool clearedTown = dist >= town.Radius + ReleaseClearMargin;
+            bool clearedTown = townDist >= town.Radius + ReleaseClearMargin;
             if (!a.LeftTown && clearedTown)
             {
                 a.LeftTown = true;
@@ -532,7 +533,7 @@ public sealed partial class FiefdomSystem
                     Log($"{town.Name}: ended release amnesty for {cold.Name} (re-entered town)");
                     continue;
                 }
-                if ((double.IsFinite(a.ClearAtHours) && now >= a.ClearAtHours) || dist >= town.Radius + ReleaseDropMargin)
+                if ((double.IsFinite(a.ClearAtHours) && now >= a.ClearAtHours) || flatDist >= town.Radius + ReleaseDropMargin)
                 {
                     _releaseAmnesty.Remove(lid);
                     changed = true;
@@ -572,7 +573,7 @@ public sealed partial class FiefdomSystem
                     // Push the exit point further away so they never stop and loiter right outside the gate during post-exit amnesty.
                     var away = new Vector2(pos.X - centre.X, pos.Z - centre.Y);
                     away = away.LengthSquared() < 1f ? new Vector2(1f, 0f) : Vector2.Normalize(away);
-                    float pushDist = MathF.Max(dist + 200f, town.Radius + ReleaseFarDistance + 120f);
+                    float pushDist = MathF.Max(flatDist + 200f, town.Radius + ReleaseFarDistance + 120f);
                     a.ExitTarget = SnapReleasePoint(world, new Vector3(centre.X + away.X * pushDist, pos.Y, centre.Y + away.Y * pushDist), pos.Y);
                     a.LastMoveTick = 0;
                     _dirty = true;

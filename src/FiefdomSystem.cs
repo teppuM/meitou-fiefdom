@@ -417,8 +417,10 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     /// </summary>
     void TurnTown(World world, PlayerTown town, bool on, string actor)
     {
-        string key = KeyOf(town) ?? NewKey();
         bool was = IsFiefdom(world, town);
+        string? existingKey = KeyOf(town);
+        if (on == was && existingKey is not null) return;
+        string key = existingKey ?? NewKey();
         town.ModTags[ModId] = (on ? OnPrefix : OffPrefix) + key;
         if (!on && was)
         {
@@ -610,9 +612,15 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
     {
         _hookWorld = world;
         Interlocked.CompareExchange(ref s_uiSystem, this, null);
-        RefreshRefusedBeds(world);
         long phase = world.Tick % SettlerEvery;
         bool settle = phase == 0;
+        int bedFilterVer = FiefdomApi.BedFilterVersion;
+        if ((FiefdomApi.HasBedFilters || _refusedBeds.Count > 0)
+            && (settle || world.Buildings.Revision != _seenRevision || _seenBedFilterVersion != bedFilterVer))
+        {
+            _seenBedFilterVersion = bedFilterVer;
+            RefreshRefusedBeds(world);
+        }
         if (_pendingVanillaReleases.Count > 0) DrainPendingVanillaReleases(world);
         if (_captiveJobs.Count > 0) CatchCaptivePickups(world);
         if (_corpseJobs.Count > 0) CatchCorpsePickups(world);
@@ -779,6 +787,7 @@ public sealed partial class FiefdomSystem : ITickSystem, IPausedCommandHandler, 
         _reattach = true;
         Interlocked.Exchange(ref s_viewRequested, 0);
         ResetStoreCache();
+        _seenBedFilterVersion = FiefdomApi.BedFilterVersion;
         RefreshRefusedBeds(world);
         ReattachLent(world);
         EnsureTownNaturalResourceMachines(world);

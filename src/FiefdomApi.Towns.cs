@@ -101,6 +101,7 @@ public static partial class FiefdomApi
 
     /// <summary>
     /// Whether a point in the world lies inside the town <paramref name="townKey"/> (its radius, or what a town area of another mod says).
+    /// Call on the simulation thread.
     /// </summary>
     public static bool IsInTown(World world, string townKey, Vector3 at)
     {

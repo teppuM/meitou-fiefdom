@@ -681,11 +681,14 @@ public sealed partial class FiefdomSystem
         }
         if (world.Squads.Find(cold.SquadId) is not { Independent: false, Dead: false } fromSquad || fromSquad.Faction != town.Owner) return;
 
-        ulong id = world.LastingIds.GetOrGive(character).Value;
-        if (_residents.ContainsKey(id) || !PersonAllowed(world, id)) return;
+        if (!cold.LastingId.IsNone && _residents.ContainsKey(cold.LastingId.Value)) return;
+        if (!PersonAllowed(world, cold)) return;
 
         var at = table.Next[slot].Position;
         if (TownDist(world, at, town) > town.Radius) return;
+
+        ulong id = world.LastingIds.GetOrGive(character).Value;
+        if (_residents.ContainsKey(id)) return;
 
         int controllable = 0;
         for (int i = 0; i < table.HighWater; i++)
@@ -1113,8 +1116,9 @@ public sealed partial class FiefdomSystem
 
         var centre = to ?? Centre(town);
         var at = world.Characters.Next[slot].Position;
+        var area = to is null ? AskTownArea(world, at, town) : null;
         float d = Vector2.Distance(new Vector2(at.X, at.Z), centre);
-        if (d <= (reach > 0 ? reach : Math.Min(800, town.Radius))) return true;
+        if (area != false && (area == true || d <= (reach > 0 ? reach : Math.Min(800, town.Radius)))) return true;
         if (OnOurWalk(world, slot)) return false;
         if (!_lastDistance.TryGetValue(group.Serial, out float last) || d < last - Progress)
         {
@@ -1123,7 +1127,7 @@ public sealed partial class FiefdomSystem
         }
         if (group.Walks >= MaxWalks)
         {
-            if (d <= town.Radius) return true;
+            if (area != false && (area == true || d <= town.Radius)) return true;
             Release(world, group, TownOf(group.Town), "could not find a way to the town");
             return false;
         }
@@ -1138,7 +1142,8 @@ public sealed partial class FiefdomSystem
         }
 
         var id = table.IdOf(slot);
-        var result = world.GiveOrder(id, TaskType.MoveCusOrdered, point: new Vector3(centre.X, at.Y, centre.Y));
+        float walkY = to is null && area == false ? town.Position.Y : at.Y;
+        var result = world.GiveOrder(id, TaskType.MoveCusOrdered, point: new Vector3(centre.X, walkY, centre.Y));
         _walking.Add(id);
         group.Walks++;
         Log($"group {group.Serial}: walk {group.Walks} from {at.X:0} {at.Y:0} {at.Z:0}, {d:0} from {town.Name}: {result}");

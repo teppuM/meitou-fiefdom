@@ -803,6 +803,7 @@ public sealed partial class FiefdomSystem
                 if (!table.TryResolveNext(c, out int slot) || !table.Next[slot].Alive) continue;
                 if (table.Cold(slot) is not { DiedTick: < 0, IsImprisoned: false } cold || cold.Faction != squad.Faction) continue;
                 if (!cold.LastingId.IsNone && (_residents.ContainsKey(cold.LastingId.Value) || _animals.ContainsKey(cold.LastingId.Value))) continue;
+                if (!SquadRegistry.IsAnimal(cold) && !PersonAllowed(world, cold)) continue;
                 ids.Add(c);
             }
         }

@@ -671,10 +671,12 @@ public static partial class FiefdomApi
     static volatile (string Id, Func<World, string, Vector3, bool?> Contains)[] s_townAreas = [];
     static volatile (string Id, Func<World, string, bool> Allows)[] s_bedFilters = [];
     static volatile (string Id, Func<World, ulong, bool> Allows)[] s_residentFilters = [];
+    static int s_bedFilterVersion;
 
     internal static bool HasTownAreas => s_townAreas.Length > 0;
     internal static bool HasBedFilters => s_bedFilters.Length > 0;
     internal static bool HasResidentFilters => s_residentFilters.Length > 0;
+    internal static int BedFilterVersion => Volatile.Read(ref s_bedFilterVersion);
     internal static (string Id, Func<World, string, Vector3, bool?> Contains)[] TownAreas => s_townAreas;
     internal static (string Id, Func<World, string, bool> Allows)[] BedFilters => s_bedFilters;
     internal static (string Id, Func<World, ulong, bool> Allows)[] ResidentFilters => s_residentFilters;
@@ -709,15 +711,19 @@ public static partial class FiefdomApi
     /// <summary>
     /// Registers a filter deciding whether Fiefdom may use a bed (<paramref name="allows"/> receives the world and the bed's building site id;
     /// returning false keeps the bed out of a home's count and keeps Fiefdom's residents, guards, patients and guests out of it, while the
-    /// player's own setting for the bed stays as it is). Asked for every bed of the player's on every simulation tick, so it must be quick,
-    /// change nothing, and answer from the world's state alone so server and clients agree. Safe to call via reflection with no compile-time
-    /// reference to Fiefdom.
+    /// player's own setting for the bed stays as it is). Asked periodically on the simulation thread (and immediately when filters or buildings
+    /// change), so it must be quick, change nothing, and answer from the world's state alone so server and clients agree. Safe to call via
+    /// reflection with no compile-time reference to Fiefdom.
     /// </summary>
     public static void RegisterBedFilter(string id, Func<World, string, bool> allows)
     {
         if (string.IsNullOrWhiteSpace(id)) throw new ArgumentException("Filter id is required.", nameof(id));
         ArgumentNullException.ThrowIfNull(allows);
-        lock (s_gate) s_bedFilters = WithFilter(s_bedFilters, id, allows);
+        lock (s_gate)
+        {
+            s_bedFilters = WithFilter(s_bedFilters, id, allows);
+            Interlocked.Increment(ref s_bedFilterVersion);
+        }
     }
 
     /// <summary>
@@ -729,7 +735,12 @@ public static partial class FiefdomApi
         {
             int had = s_bedFilters.Length;
             s_bedFilters = WithoutFilter(s_bedFilters, id);
-            return s_bedFilters.Length < had;
+            if (s_bedFilters.Length < had)
+            {
+                Interlocked.Increment(ref s_bedFilterVersion);
+                return true;
+            }
+            return false;
         }
     }
 

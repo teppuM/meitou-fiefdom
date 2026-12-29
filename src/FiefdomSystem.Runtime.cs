@@ -28,6 +28,8 @@ public sealed partial class FiefdomSystem
         _brokenBedFilters.Clear();
         _brokenResidentFilters.Clear();
         _refusedBeds.Clear();
+        _refusedBedsScratch.Clear();
+        _seenBedFilterVersion = -1;
         _brokenExecutions.Clear();
         _testingThieves.Clear();
         _reportedRoles.Clear();

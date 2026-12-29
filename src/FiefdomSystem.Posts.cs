@@ -2804,11 +2804,11 @@ public sealed partial class FiefdomSystem
             || !float.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float y)
             || !float.TryParse(parts[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float z))
             return false;
-        if (!NaturalRockBelongsToTown(world, town, x, z)) return false;
+        if (!NaturalRockBelongsToTown(world, town, x, z, y)) return false;
 
         if (_production is not null && EngineHooks.ResolveNaturalSite(_production, siteId) is { } resolved)
         {
-            if (RockBlockedByExistingTown(world, town, resolved.Owner, resolved.Town, x, z)) return false;
+            if (RockBlockedByExistingTown(world, town, resolved.Owner, resolved.Town, x, z, y)) return false;
             site = resolved;
             return true;
         }

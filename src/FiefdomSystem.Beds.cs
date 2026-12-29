@@ -48,12 +48,14 @@ public sealed partial class FiefdomSystem : IBedFilter
         HashSet<string> Forbidden,
         HashSet<string> Refused,
         Dictionary<string, HashSet<ulong>> Owners,
-        HashSet<ulong> Residents)
+        HashSet<ulong> Residents,
+        HashSet<int> VisitorSquads)
     {
         public static readonly BedFilterSnapshot Empty = new(
             new HashSet<string>(StringComparer.Ordinal),
             new HashSet<string>(StringComparer.Ordinal),
             new Dictionary<string, HashSet<ulong>>(StringComparer.Ordinal),
+            [],
             []);
     }
 
@@ -81,13 +83,18 @@ public sealed partial class FiefdomSystem : IBedFilter
         foreach (var (bedSiteId, list) in _bedOwners)
             if (list.Count > 0) owners[bedSiteId] = new HashSet<ulong>(list);
         var residents = new HashSet<ulong>(_residents.Keys);
-        _bedFilter = new BedFilterSnapshot(forbidden, refused, owners, residents);
+        var visitorSquads = new HashSet<int>();
+        if (refused.Count > 0 && _hookWorld is { } w && _groups.Count > 0)
+            foreach (var g in _groups.Values)
+                if (g.Visiting && PlatoonOf(w, g) is { State: PlatoonState.Loaded } p && p.SquadId >= 0)
+                    visitorSquads.Add(p.SquadId);
+        _bedFilter = new BedFilterSnapshot(forbidden, refused, owners, residents, visitorSquads);
     }
 
     /// <summary>
     /// Parallel-safe bed filter (<see cref="IBedFilter"/>): refuses forbidden beds and beds assigned to other residents during the game's bed
     /// search so townsfolk, guards, and visitors never claim them in the first place, while leaving player-controlled squad members free. Beds
-    /// another mod's filter refuses are closed to residents only: who else sleeps there is that mod's business.
+    /// another mod's filter refuses are closed to Fiefdom's residents and visiting groups only: who else sleeps there is that mod's business.
     /// </summary>
     public bool Allows(World world, in BedAsk ask)
     {
@@ -104,7 +111,8 @@ public sealed partial class FiefdomSystem : IBedFilter
         if (!table.IsAlive(ask.Sleeper) || table.Cold(ask.Sleeper.Slot) is not { } cold) return true;
         ulong lid = cold.LastingId.IsNone ? 0 : cold.LastingId.Value;
 
-        if (refused && lid != 0 && snap.Residents.Contains(lid)) return false;
+        if (refused && ((lid != 0 && snap.Residents.Contains(lid)) || (cold.SquadId >= 0 && snap.VisitorSquads.Contains(cold.SquadId))))
+            return false;
         if (!forbidden && !hasOwners) return true;
 
         // Player-controlled squad members of the bed's owning faction (not Fiefdom residents) remain free to use forbidden or assigned beds.
@@ -121,10 +129,12 @@ public sealed partial class FiefdomSystem : IBedFilter
     readonly SortedSet<string> _forbiddenBeds = new(StringComparer.Ordinal);
 
     /// <summary>
-    /// Bed building site IDs another mod's bed filter refuses now (<see cref="FiefdomApi.RegisterBedFilter"/>); asked afresh every tick, so
-    /// neither saved nor hashed.
+    /// Bed building site IDs another mod's bed filter refuses now (<see cref="FiefdomApi.RegisterBedFilter"/>); refreshed on the simulation thread,
+    /// so neither saved nor hashed.
     /// </summary>
     readonly HashSet<string> _refusedBeds = new(StringComparer.Ordinal);
+    readonly HashSet<string> _refusedBedsScratch = new(StringComparer.Ordinal);
+    int _seenBedFilterVersion = -1;
 
     /// <summary>
     /// Regular bed building site IDs mapped to their assigned non-robot, non-animal resident lasting IDs (sorted).
@@ -145,34 +155,78 @@ public sealed partial class FiefdomSystem : IBedFilter
     /// </summary>
     bool IsBedForbidden(string bedSiteId) => _forbiddenBeds.Contains(bedSiteId) || _refusedBeds.Contains(bedSiteId);
 
+    bool IsFiefdomVisitorSquad(World world, int squadId)
+    {
+        if (squadId < 0 || _groups.Count == 0) return false;
+        foreach (var g in _groups.Values)
+        {
+            if (!g.Visiting) continue;
+            if (PlatoonOf(world, g) is { State: PlatoonState.Loaded } p && p.SquadId == squadId) return true;
+        }
+        return false;
+    }
+
     /// <summary>
-    /// Asks the bed filters about every bed of the players', and gets residents out of the refused ones. Fast no-op when none is registered.
+    /// Asks the bed filters about every bed of the players', and gets Fiefdom's own residents and guests out of the refused ones (without
+    /// disturbing non-Fiefdom sleepers managed by another mod). Fast no-op when none is registered.
     /// </summary>
     void RefreshRefusedBeds(World world)
     {
         if (!FiefdomApi.HasBedFilters && _refusedBeds.Count == 0) return;
-        var refused = new HashSet<string>(StringComparer.Ordinal);
+        _refusedBedsScratch.Clear();
         List<Fixture>? sleptIn = null;
         if (FiefdomApi.HasBedFilters)
             foreach (var f in world.Fixtures.All)
             {
                 if (f.Kind != FixtureKind.Bed || !IsHumanFaction(world, f.Owner)) continue;
                 if (FiltersAllow(world, f.Building, FiefdomApi.BedFilters, _brokenBedFilters, "bed")) continue;
-                refused.Add(f.Building);
+                _refusedBedsScratch.Add(f.Building);
                 if (!f.Occupant.IsNone && world.Characters.TryResolveNext(f.Occupant, out int slot)
-                    && world.Characters.Cold(slot) is { LastingId.IsNone: false } cold && _residents.ContainsKey(cold.LastingId.Value))
-                    (sleptIn ??= []).Add(f);
+                    && world.Characters.Cold(slot) is { } cold)
+                {
+                    bool isResident = !cold.LastingId.IsNone && _residents.ContainsKey(cold.LastingId.Value);
+                    bool isFiefdomGuest = !isResident && (_cityInnStays.ContainsKey(f.Occupant) || IsFiefdomVisitorSquad(world, cold.SquadId));
+                    if (isResident || isFiefdomGuest)
+                        (sleptIn ??= []).Add(f);
+                }
             }
-        if (!_refusedBeds.SetEquals(refused))
+        if (!_refusedBeds.SetEquals(_refusedBedsScratch))
         {
+            List<string>? newlyRefused = null;
+            if (_cityInnStays.Count > 0)
+                foreach (string b in _refusedBedsScratch)
+                    if (!_refusedBeds.Contains(b))
+                        (newlyRefused ??= []).Add(b);
             _refusedBeds.Clear();
-            _refusedBeds.UnionWith(refused);
+            _refusedBeds.UnionWith(_refusedBedsScratch);
             RebuildBedFilter();
             _dirty = true;
+            if (newlyRefused is not null)
+            {
+                newlyRefused.Sort(StringComparer.Ordinal);
+                foreach (string b in newlyRefused) WakeCityInnGuestsIn(world, bedSiteId: b);
+            }
+        }
+        else if (_refusedBeds.Count > 0 && VisitorSquadsChanged(world))
+        {
+            RebuildBedFilter();
         }
         if (sleptIn is null) return;
         sleptIn.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Id, b.Id));
         foreach (var bed in sleptIn) EvictTownSleeperFromBed(world, bed);
+    }
+
+    bool VisitorSquadsChanged(World world)
+    {
+        var current = _bedFilter.VisitorSquads;
+        int count = 0;
+        foreach (var g in _groups.Values)
+        {
+            if (!g.Visiting || PlatoonOf(world, g) is not { State: PlatoonState.Loaded } p || p.SquadId < 0) continue;
+            if (!current.Contains(p.SquadId)) return true;
+            count++;
+        }
+        return count != current.Count;
     }
 
     /// <summary>
@@ -377,7 +431,9 @@ public sealed partial class FiefdomSystem : IBedFilter
         ulong lid = cold.LastingId.IsNone ? 0 : cold.LastingId.Value;
         bool isResident = lid != 0 && _residents.ContainsKey(lid);
         int bedOwner = FindSiteOrShell(world, bed.Building)?.Owner ?? -1;
-        bool isVisitor = !isResident && (bedOwner < 0 || cold.Faction != bedOwner);
+        bool isVisitor = !isResident && (_refusedBeds.Contains(bed.Building)
+            ? (_cityInnStays.ContainsKey(occ) || IsFiefdomVisitorSquad(world, cold.SquadId))
+            : (bedOwner < 0 || cold.Faction != bedOwner));
         if (!isResident && !isVisitor) return;
         bool orderMatchesBed = cold.OrderQueue.Front is { Row: TaskType.UseBed, Site: var os } && os == bed.Id;
         bool holdingOtherOrder = PlayerOrders.Holds(world, slot) && !orderMatchesBed;

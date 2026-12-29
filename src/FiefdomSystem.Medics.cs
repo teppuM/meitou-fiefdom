@@ -544,7 +544,6 @@ public sealed partial class FiefdomSystem
 
         // Collect active threat/combat positions near this town once so both abort checks and dispatch checks stay symmetric and O(medics * nearby threats).
         List<Vector3>? combatSpots = null;
-        var centre = Centre(town);
         float scanR = town.Radius + 500f;
         float scanR2 = scanR * scanR;
         for (int s = 0; s < table.HighWater; s++)
@@ -552,7 +551,7 @@ public sealed partial class FiefdomSystem
             if (!table.Next[s].Alive || table.Cold(s) is not { IsImprisoned: false, CarriedBy.IsNone: true, Medical: { Dead: false, Incapacitated: false } } tc)
                 continue;
             var tp = table.Next[s].Position;
-            if (Vector2.DistanceSquared(new(tp.X, tp.Z), centre) > scanR2) continue;
+            if (TownDist2(world, tp, town) > scanR2) continue;
             bool isThreat = tc.Faction == town.Owner
                 ? tc.InCombat
                 : (tc.SlaveState != 1 || tc.SlaveOwner != town.Owner)

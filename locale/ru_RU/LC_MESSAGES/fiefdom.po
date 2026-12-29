@@ -5988,3 +5988,6 @@ msgstr "Касса отряда (общая): c.{1}"
 
 msgid "home"
 msgstr "дом"
+
+msgid "kept by another mod"
+msgstr "удерживается другим модом"

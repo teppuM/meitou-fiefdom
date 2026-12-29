@@ -117,9 +117,10 @@ public sealed partial class FiefdomSystem
     internal static float NaturalResourceReach(PlayerTown town) =>
         MathF.Min(2800f, MathF.Max(town.Radius + 900f, 1500f));
 
-    internal bool NaturalRockBelongsToTown(World world, PlayerTown town, float x, float z)
+    internal bool NaturalRockBelongsToTown(World world, PlayerTown town, float x, float z, float y = 0f)
     {
         if (town.Number <= 0 || IsCityProperty(town)) return false;
+        if (AskTownArea(world, new Vector3(x, y, z), town) == false) return false;
         var centre = Centre(town);
         float dx = x - centre.X, dz = z - centre.Y;
         float d2 = dx * dx + dz * dz;
@@ -144,6 +145,7 @@ public sealed partial class FiefdomSystem
         foreach (var other in world.Buildings.Towns)
         {
             if (other.Number == town.Number || other.Number <= 0 || !IsHumanFaction(world, other.Owner)) continue;
+            if (AskTownArea(world, new Vector3(x, y, z), other) == false) continue;
             float oreach = other.Owner == town.Owner && !IsFiefdom(world, other) ? other.Radius : NaturalResourceReach(other);
             if (oreach <= 0f) continue;
             var oc = Centre(other);
@@ -156,7 +158,7 @@ public sealed partial class FiefdomSystem
         return true;
     }
 
-    internal bool RockBlockedByExistingTown(World world, PlayerTown claimingTown, int existingOwner, int existingTownNum, float x, float z)
+    internal bool RockBlockedByExistingTown(World world, PlayerTown claimingTown, int existingOwner, int existingTownNum, float x, float z, float y = 0f)
     {
         if (existingOwner >= 0 && existingOwner != claimingTown.Owner) return true;
         if (existingTownNum <= 0 || existingTownNum == claimingTown.Number) return false;
@@ -168,7 +170,7 @@ public sealed partial class FiefdomSystem
             float pdx = x - pc.X, pdz = z - pc.Y;
             return prevTown.Radius > 0f && pdx * pdx + pdz * pdz <= prevTown.Radius * prevTown.Radius;
         }
-        return NaturalRockBelongsToTown(world, prevTown, x, z);
+        return NaturalRockBelongsToTown(world, prevTown, x, z, y);
     }
 
     /// <summary>
@@ -299,7 +301,7 @@ public sealed partial class FiefdomSystem
                         }
                         continue;
                     }
-                    if (NaturalRockBelongsToTown(world, t, site.Position.X, site.Position.Z))
+                    if (NaturalRockBelongsToTown(world, t, site.Position.X, site.Position.Z, site.Position.Y))
                     {
                         inAnyOwnedReach = true;
                         break;
@@ -331,9 +333,9 @@ public sealed partial class FiefdomSystem
             foreach (var site in world.Buildings.All)
             {
                 if (!site.Complete || site.Destroyed || site.WallParent is not null || !string.IsNullOrEmpty(site.Parent)) continue;
-                if (!NaturalRockBelongsToTown(world, town, site.Position.X, site.Position.Z)) continue;
+                if (!NaturalRockBelongsToTown(world, town, site.Position.X, site.Position.Z, site.Position.Y)) continue;
                 if (!IsFoliageResourceRecord(site.Record)) continue;
-                if (RockBlockedByExistingTown(world, town, site.Owner, site.Town, site.Position.X, site.Position.Z)) continue;
+                if (RockBlockedByExistingTown(world, town, site.Owner, site.Town, site.Position.X, site.Position.Z, site.Position.Y)) continue;
 
                 bool changedSite = false;
                 if (site.Owner != town.Owner) { site.Owner = town.Owner; changedSite = true; }
@@ -354,7 +356,7 @@ public sealed partial class FiefdomSystem
             {
                 var rock = near[i];
                 if (!rock.Operable || string.IsNullOrEmpty(rock.Record)) continue;
-                if (!NaturalRockBelongsToTown(world, town, rock.Position.X, rock.Position.Z)) continue;
+                if (!NaturalRockBelongsToTown(world, town, rock.Position.X, rock.Position.Z, rock.Position.Y)) continue;
                 if (_production.Data(rock.Record) is not { } rdata || !IsAssignableWorkMachine(rdata)) continue;
                 rawIds.Add(ProductionSystem.NaturalId(rock.Record, rock.Position));
             }
@@ -515,8 +517,8 @@ public sealed partial class FiefdomSystem
                 for (int ti = 0; ti < rockTowns.Count; ti++)
                 {
                     var pt = rockTowns[ti];
-                    if (NaturalRockBelongsToTown(world, pt, site.Position.X, site.Position.Z)
-                        && !RockBlockedByExistingTown(world, pt, site.Owner, site.Town, site.Position.X, site.Position.Z)
+                    if (NaturalRockBelongsToTown(world, pt, site.Position.X, site.Position.Z, site.Position.Y)
+                        && !RockBlockedByExistingTown(world, pt, site.Owner, site.Town, site.Position.X, site.Position.Z, site.Position.Y)
                         && idx.ByTown.TryGetValue(pt.Number, out var rockBucket))
                     {
                         rockBucket.CompleteMachines.Add((m, site));

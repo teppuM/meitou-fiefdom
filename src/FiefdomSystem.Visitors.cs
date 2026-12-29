@@ -1541,7 +1541,7 @@ public sealed partial class FiefdomSystem
         {
             foreach (var site in GetWorldIndex(world).ForTown(town.Number).CompleteSites)
             {
-                if (site.Ruined || string.IsNullOrEmpty(site.Parent)) continue;
+                if (site.Ruined || string.IsNullOrEmpty(site.Parent) || _refusedBeds.Contains(site.Id)) continue;
                 string? bldId = ResolveCanonicalParentKey(world, site);
                 if (string.IsNullOrEmpty(bldId) || (_rules.GetValueOrDefault(bldId) & BuildingRule.Guests) == 0) continue;
                 string fixtureId = site.Id + "@bed0";

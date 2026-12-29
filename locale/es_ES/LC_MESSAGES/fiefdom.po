@@ -5962,3 +5962,6 @@ msgstr "Bolsa del escuadrón (compartida): c.{1}"
 
 msgid "home"
 msgstr "hogar"
+
+msgid "kept by another mod"
+msgstr "retenido por otro mod"
